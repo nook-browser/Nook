@@ -29,7 +29,9 @@ public class SearchManager {
     /// The last results each leg produced. Held rather than re-derived from `suggestions`, and
     /// kept across a keystroke so a leg that is still running does not blank its own rows.
     private var historyRows: [SearchSuggestion] = []
+    private var remoteRows: [SearchSuggestion] = []
     private var webRows: [SearchSuggestion] = []
+    private var remoteTabsProvider: (() -> [RemoteTabMatch])?
     private var textRows: [SearchSuggestion] = []
     private var tabRows: [SearchSuggestion] = []
     /// The space the local rows are for, and the query the web rows or their pending request are for.
@@ -56,6 +58,18 @@ public class SearchManager {
         }
     }
 
+    public struct RemoteTabMatch: Equatable {
+        public let url: URL
+        public let title: String
+        public let deviceName: String
+
+        public init(url: URL, title: String, deviceName: String) {
+            self.url = url
+            self.title = title
+            self.deviceName = deviceName
+        }
+    }
+
     public struct SearchSuggestion: Identifiable, Equatable {
         public let id = UUID()
         public let text: String
@@ -79,6 +93,7 @@ public class SearchManager {
             case url
             case tab(TabMatch)
             case history(HistoryEntry)
+            case remoteTab(RemoteTabMatch)
         }
         
         public static func == (lhs: SearchSuggestion, rhs: SearchSuggestion) -> Bool {
@@ -89,6 +104,8 @@ public class SearchManager {
                 return lhs.text == rhs.text && lhsTab.itemID == rhsTab.itemID
             case (.history(let lhsHistory), .history(let rhsHistory)):
                 return lhs.text == rhs.text && lhsHistory.id == rhsHistory.id
+            case (.remoteTab(let lhsRemote), .remoteTab(let rhsRemote)):
+                return lhsRemote == rhsRemote
             default:
                 return false
             }
@@ -104,6 +121,11 @@ public class SearchManager {
     
     public func setHistoryManager(_ historyManager: HistoryManager?) {
         self.historyManager = historyManager
+    }
+
+    /// Tabs published by the user's other devices, matched like local tabs.
+    public func setRemoteTabs(_ provider: (() -> [RemoteTabMatch])?) {
+        remoteTabsProvider = provider
     }
 
     @MainActor public func updateSpaceContext() {
@@ -139,6 +161,7 @@ public class SearchManager {
             autofillTask?.cancel()
             autofillHost = nil
             historyRows = []
+            remoteRows = []
             textRows = []
             webRows = []
             updateSuggestionsIfNeeded([])
@@ -156,6 +179,7 @@ public class SearchManager {
         }
 
         tabRows = Array(searchTabs(for: query).prefix(3))
+        remoteRows = Array(searchRemoteTabs(for: query).prefix(2))
         // Paint what is already known for this keystroke, carrying each leg's last rows. The
         // palette puts its own row for the typed text above these.
         compose()
@@ -217,7 +241,8 @@ public class SearchManager {
             if case .history(let entry) = row.type { return !shown.contains(Self.pageKey(entry.url)) }
             return false
         }
-        updateSuggestionsIfNeeded(Array((tabRows + history + Array(text.prefix(3)) + webRows).prefix(5)))
+        // Tabs from other devices follow this device's tabs.
+        updateSuggestionsIfNeeded(Array((tabRows + remoteRows + history + Array(text.prefix(3)) + webRows).prefix(5)))
     }
 
     /// Whether an open tab or a history page has every word of `query`. Leaves the rows alone.
@@ -261,6 +286,7 @@ public class SearchManager {
         isLoading = false
         autofillHost = nil
         historyRows = []
+        remoteRows = []
         textRows = []
         webRows = []
         updateSpaceContext()
@@ -319,6 +345,17 @@ public class SearchManager {
             return lhs.title.count < rhs.title.count
         }
         return sorted.prefix(limit).map { SearchSuggestion(text: $0.title, type: .tab($0)) }
+    }
+
+    @MainActor private func searchRemoteTabs(for query: String) -> [SearchSuggestion] {
+        guard let matches = remoteTabsProvider?(), !matches.isEmpty else { return [] }
+        let lowercaseQuery = query.lowercased()
+        return matches
+            .filter {
+                $0.title.lowercased().contains(lowercaseQuery)
+                    || $0.url.absoluteString.lowercased().contains(lowercaseQuery)
+            }
+            .map { SearchSuggestion(text: $0.title, type: .remoteTab($0)) }
     }
 
     @MainActor private func searchHistory(for query: String) async -> [SearchSuggestion] {
@@ -422,6 +459,7 @@ public class SearchManager {
         autofillTask?.cancel()
         autofillHost = nil
         historyRows = []
+        remoteRows = []
         textRows = []
         webRows = []
         searchGeneration = UUID()

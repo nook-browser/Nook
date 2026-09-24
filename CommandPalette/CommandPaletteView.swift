@@ -144,7 +144,7 @@ struct CommandPaletteView: View {
         let rest = found.filter { row in
             guard row.id != leadTab?.id else { return false }
             switch row.type {
-            case .tab, .history: return true
+            case .tab, .history, .remoteTab: return true
             case .url, .search: return row.text.caseInsensitiveCompare(primary.text) != .orderedSame
             }
         }
@@ -507,6 +507,14 @@ struct CommandPaletteView: View {
                     ? nil : browserManager.aiService?.configService.searchSelection?.provider
                 searchManager.setTabs(browserManager.tabs, window: windowState)
                 searchManager.setHistoryManager(browserManager.historyManager)
+                searchManager.setRemoteTabs { [weak browserManager] in
+                    guard let devices = browserManager?.tabs.syncEngine?.otherDevices else { return [] }
+                    return devices.flatMap { device in
+                        device.tabs.map {
+                            SearchManager.RemoteTabMatch(url: $0.url, title: $0.title, deviceName: device.name)
+                        }
+                    }
+                }
                 searchManager.updateSpaceContext()
 
                 text = commandPalette.prefilledText
@@ -653,6 +661,8 @@ struct CommandPaletteView: View {
                 }
             case .tab(let tab):
                 TabSuggestionItem(tab: tab, isSelected: isSelected)
+            case .remoteTab(let remote):
+                RemoteTabSuggestionItem(tab: remote, isSelected: isSelected)
             case .history(let entry):
                 HistorySuggestionItem(entry: entry, isSelected: isSelected)
             case .url:
@@ -804,6 +814,8 @@ struct CommandPaletteView: View {
         switch suggestion.type {
         case .tab(let match):
             browserManager.tabs.select(match.itemID, in: windowState)
+        case .remoteTab(let remote):
+            open(remote.url)
         case .history(let historyEntry):
             open(historyEntry.url)
         case .url, .search:
@@ -883,6 +895,8 @@ struct CommandPaletteView: View {
         switch suggestion.type {
         case .tab(let tab):
             return stripScheme(tab.url.absoluteString)
+        case .remoteTab(let remote):
+            return stripScheme(remote.url.absoluteString)
         case .history(let entry):
             return stripScheme(entry.url.absoluteString)
         case .url, .search:
