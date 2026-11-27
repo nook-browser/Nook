@@ -601,6 +601,11 @@
         return o;
       });
     });
+    // Nook hosts the offscreen document and each side panel as a tab in no window.
+    var offscreen = !!(root.offscreen && T.bridged.offscreen);
+    var panels = !!(root.sidePanel && T.bridged.sidePanel && declared.indexOf('sidePanel') >= 0);
+    // Before the per-tab pass of tabGroups below, which would read that tab.
+    if (offscreen || panels) noCurrentTab(root);
     // Chrome answers this one at once, with the address a provider sends the person back to.
     if (root.identity && T.bridged.identity && declared.indexOf('identity') >= 0) {
       root.identity.getRedirectURL = function (path) {
@@ -614,26 +619,33 @@
     Object.keys(T.bridgedEvents).forEach(function (path) {
       if (declared.indexOf(T.bridgedEvents[path]) >= 0) add(root, path, function () { return tabEvent(root, path); });
     });
-    // runtime.getContexts answers for the offscreen document, the one context only Nook knows of.
-    if (root.offscreen && T.bridged.offscreen) {
+    if (offscreen || panels) {
       windowlessTabs(root);
-      workerClients(root);
-      workerLink(root);
-      add(root, 'runtime.getContexts', function () {
-        return function (filter) {
-          var wanted = filter && typeof filter === 'object' ? filter : {};
-          function allows(key, value) { return !Array.isArray(wanted[key]) || wanted[key].indexOf(value) >= 0; }
-          return settle(root, arguments, native('offscreen', 'document').then(function (doc) {
-            if (!doc || wanted.incognito === true) return [];
-            var context = { contextType: 'OFFSCREEN_DOCUMENT', contextId: doc.documentId, documentId: doc.documentId, documentUrl: doc.url,
-                            documentOrigin: doc.url.split('/').slice(0, 3).join('/'), frameId: 0, tabId: -1, windowId: -1, incognito: false };
-            var keys = { contextTypes: 'contextType', contextIds: 'contextId', documentIds: 'documentId', documentUrls: 'documentUrl',
-                         documentOrigins: 'documentOrigin', frameIds: 'frameId', tabIds: 'tabId', windowIds: 'windowId' };
-            return Object.keys(keys).every(function (k) { return allows(k, context[keys[k]]); }) ? [context] : [];
-          }));
-        };
-      });
+      if (offscreen) { workerClients(root); workerLink(root); }
+      add(root, 'runtime.getContexts', function () { return getContexts(root, offscreen, panels); });
     }
+  }
+
+  // runtime.getContexts answers for the contexts only Nook knows of: the offscreen document, and each open side panel,
+  // which the Claude worker finds by its type and the Claude panel by its own address (measured).
+  function getContexts(root, offscreen, panels) {
+    var keys = { contextTypes: 'contextType', contextIds: 'contextId', documentIds: 'documentId', documentUrls: 'documentUrl',
+                 documentOrigins: 'documentOrigin', frameIds: 'frameId', tabIds: 'tabId', windowIds: 'windowId' };
+    function context(type, doc) {
+      return { contextType: type, contextId: doc.documentId, documentId: doc.documentId, documentUrl: doc.url,
+               documentOrigin: doc.url.split('/').slice(0, 3).join('/'), frameId: 0, tabId: -1, windowId: -1, incognito: false };
+    }
+    return function (filter) {
+      var wanted = filter && typeof filter === 'object' ? filter : {};
+      function allows(key, value) { return !Array.isArray(wanted[key]) || wanted[key].indexOf(value) >= 0; }
+      var found = Promise.all([offscreen ? native('offscreen', 'document') : null, panels ? native('sidePanel', 'contexts') : null]);
+      return settle(root, arguments, found.then(function (docs) {
+        if (wanted.incognito === true) return [];
+        var all = (docs[0] ? [context('OFFSCREEN_DOCUMENT', docs[0])] : [])
+          .concat((docs[1] || []).map(function (doc) { return context('SIDE_PANEL', doc); }));
+        return all.filter(function (c) { return Object.keys(keys).every(function (k) { return allows(k, c[keys[k]]); }); });
+      }));
+    };
   }
 
   // chrome.debugger. Nook knows a tab by its handle, which a probe learns: between beginProbe and endProbe the shim asks
@@ -1124,10 +1136,23 @@
     };
   }
 
-  // WebKit routes runtime messages to the offscreen document only as a tab, so Nook announces it as one that sits in
-  // no window. The extension must not see that tab: its tab events are dropped, and its messages carry no sender.tab.
+  // WebKit routes runtime messages to the offscreen document and to a side panel only as a tab, so Nook announces each as
+  // one that sits in no window. The extension must not see that tab: its tab events are dropped, and its messages carry
+  // no sender.tab.
+  function windowless(info) { return !!info && info.windowId === -1; }
+  // WebKit's tabs.getCurrent answers that tab, Chrome's undefined: the Claude panel starts only then (measured).
+  function noCurrentTab(root) {
+    var tabs = root.tabs, getCurrent = tabs && tabs.getCurrent;
+    if (typeof getCurrent !== 'function') return;
+    keep.push(tabs);
+    function current(tab) { return windowless(tab) ? undefined : tab; }
+    tabs.getCurrent = function () {
+      var args = Array.prototype.slice.call(arguments), cb = typeof args[args.length - 1] === 'function' ? args.pop() : null;
+      if (!cb) return Promise.resolve(getCurrent.apply(tabs, args)).then(current);
+      return getCurrent.apply(tabs, args.concat(function (tab) { return cb.call(this, current(tab)); }));
+    };
+  }
   function windowlessTabs(root) {
-    function windowless(info) { return !!info && info.windowId === -1; }
     function dropping(position) {
       return function (f, args) { return windowless(args[position]) ? undefined : f.apply(this, args); };
     }
@@ -1148,7 +1173,7 @@
       var port = args[0];
       // The link to the worker is the shim's own port.
       if (isLink(port)) return f.nookLink ? f.apply(this, args) : undefined;
-      if (f.nookLink) return undefined;
+      if (f.nookLink) return void closeUnheard(port);
       try { if (port && windowless(port.sender && port.sender.tab)) delete port.sender.tab; } catch (e) {}
       return f.apply(this, args);
     });
@@ -1262,20 +1287,24 @@
     try { open(); } catch (e) {}
   }
 
+  // Nobody but the shim listens, under either name of the namespace: the port closes, as with no listener at all.
+  function closeUnheard(port) {
+    if (!roots.some(function (r) { return r.runtime.onConnect.hasListeners(); })) { try { port.disconnect(); } catch (e) {} }
+  }
+
   // Chrome counts an extension's open pages among its worker's clients. Here each top-level page holds a port to the
   // worker for as long as it shows, and the worker lists it.
   // ponytail: a page that outlives its worker is listed again only once it is next shown.
   function shownPages(root) {
     var event = root.runtime.onConnect, doc = g.document, port = null;
     if (inBackground(root)) {
-      // With an offscreen document, windowlessTabs has already kept the shim's ports from the extension's listeners.
+      // With an offscreen document or a side panel, windowlessTabs has already kept the shim's ports from the
+      // extension's listeners.
       if (keep.indexOf(event) < 0) {
         rewire(event, function (f, args) {
           if (isLink(args[0])) return f.nookLink ? f.apply(this, args) : undefined;
           if (!f.nookLink) return f.apply(this, args);
-          // Nobody but the shim listens, under either name of the namespace: the port closes, as with no listener at all.
-          if (!roots.some(function (r) { return r.runtime.onConnect.hasListeners(); })) { try { args[0].disconnect(); } catch (e) {} }
-          return undefined;
+          return void closeUnheard(args[0]);
         });
       }
       workerClients(root);

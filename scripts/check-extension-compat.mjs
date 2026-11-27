@@ -25,7 +25,7 @@ const webkit = `
     } } },
   };
   // Nook on the other end of the channel: answers requests, and posts events down any open port.
-  globalThis.nook = { requests: [], ports: [], granted: false, document: null, post(m) { this.ports.forEach(p => p.deliver(m)); } };
+  globalThis.nook = { requests: [], ports: [], granted: false, document: null, panels: [], post(m) { this.ports.forEach(p => p.deliver(m)); } };
   if (KIND === 'extension') {
     chrome.runtime.getManifest = () => ({ name: 'N', version: '1.2', permissions: PERMISSIONS });
     chrome.runtime.sendNativeMessage = (application, request, callback) => {
@@ -44,6 +44,8 @@ const webkit = `
       if (key === 'offscreen.document') return Promise.resolve({ result: nook.document });
       if (key === 'offscreen.hasDocument') return Promise.resolve({ result: !!nook.document });
       if (key === 'offscreen.link') return Promise.resolve({ result: false });
+      // Every open side panel of the extension. With panels set to null Nook fails the call.
+      if (key === 'sidePanel.contexts' && nook.panels) return Promise.resolve({ result: nook.panels });
       if (key === 'notifications.create') return Promise.resolve({ result: typeof request.args[0] === 'string' ? request.args[0] : 'made-up-id' });
       if (key === 'idle.queryState') return Promise.resolve(typeof request.args[0] === 'number' ? { result: 'active' } : { error: 'A detection interval in seconds is required.' });
       if (key === 'nook.nativeMessagingGranted') return Promise.resolve({ result: nook.granted });
@@ -1097,6 +1099,131 @@ const navigatingGroups = grouping(groupNook, { permissions: ['tabGroups', 'webNa
 navigatingGroups.run('chrome.webNavigation.onHistoryStateUpdated.addListener(() => {})');
 await pause(5);
 assert.equal(navigatingGroups.run('nook.ports[0].posted.at(-1).subscribe.join()'), 'webNavigation.onHistoryStateUpdated');
+
+// The side panel. Nook hosts the panel page as it hosts the offscreen document, as a tab in no window, and names each
+// open panel. To the extension it is a panel, not a tab (measured on stock 1.7.0: the Claude panel starts only when
+// tabs.getCurrent() answers undefined, or runtime.getContexts lists it as a SIDE_PANEL with tabId -1).
+const panelUrl = tabId => `webkit-extension://abc/sidepanel.html?tabId=${tabId}`;
+// The panel's tab as WebKit gives it, measured in the real app.
+const panelTab = `{ id: 138, windowId: -1, active: false, url: '${panelUrl(14)}' }`;
+// getCurrentUndefinedForWindowlessTab: the panel page and the offscreen document read no current tab, in either form and
+// under either name of the namespace, and Nook is asked nothing about the tab WebKit gave.
+for (const permissions of [['tabGroups', 'sidePanel'], ['tabGroups', 'offscreen'], ['tabs', 'sidePanel']]) {
+    const panelNook = groupsNook();
+    const panelPage = grouping(panelNook, { permissions, before: `tabs.getCurrent = function () { return reply(arguments, Promise.resolve(${panelTab})); };
+      globalThis.browser = Object.assign({}, chrome, { tabs: Object.assign({}, chrome.tabs) });` });
+    assert.equal(await panelPage.run('chrome.tabs.getCurrent()'), undefined, permissions.join());
+    assert.equal(await panelPage.run('new Promise(done => chrome.tabs.getCurrent(t => done(String(t) + " " + chrome.runtime.lastError)))'), 'undefined undefined');
+    assert.equal(await panelPage.run('browser.tabs.getCurrent()'), undefined);
+    assert.equal(JSON.stringify(panelNook.asked), '[]');
+}
+// getCurrentKeepsARealTab: a page of the extension in a tab, as an options page that closes itself by it, reads its tab
+// with its group. A page that is no tab reads none, as before.
+const optionsNook = groupsNook();
+optionsNook.groupOf[7] = 3;
+const optionsPage = grouping(optionsNook, { permissions: ['tabGroups', 'sidePanel', 'offscreen'], before: `globalThis.CURRENT_TAB = 7;` });
+assert.equal(await optionsPage.run('chrome.tabs.getCurrent().then(t => t.id + ":" + t.windowId + ":" + t.groupId)'), '7:1:3');
+assert.equal(await optionsPage.run('new Promise(done => chrome.tabs.getCurrent(t => done(t.id + ":" + t.groupId)))'), '7:3');
+optionsPage.run('CURRENT_TAB = undefined');
+assert.equal(await optionsPage.run('chrome.tabs.getCurrent()'), undefined);
+
+// getContextsListsSidePanels: besides the offscreen document, each panel Nook names is a SIDE_PANEL context, in no tab and
+// no window.
+const openPanels = `[{ url: '${panelUrl(14)}', documentId: 'panel-1' }, { url: '${panelUrl(15)}', documentId: 'panel-2' }]`;
+const sided = load('chrome', 'extension', { permissions: ['offscreen', 'sidePanel'] });
+await sided.run(`chrome.offscreen.createDocument({ url: 'off.html', reasons: ['DOM_PARSER'], justification: 'x' })`);
+sided.run(`nook.panels = ${openPanels}`);
+const contextOf = (type, id, url) => ({ contextType: type, contextId: id, documentId: id, documentUrl: url, documentOrigin: 'webkit-extension://abc',
+                                        frameId: 0, tabId: -1, windowId: -1, incognito: false });
+assert.equal(JSON.stringify(await sided.run('chrome.runtime.getContexts({})')), JSON.stringify([contextOf('OFFSCREEN_DOCUMENT', 'doc-1', 'webkit-extension://abc/off.html'),
+    contextOf('SIDE_PANEL', 'panel-1', panelUrl(14)), contextOf('SIDE_PANEL', 'panel-2', panelUrl(15))]));
+// No panel open, in the callback form.
+sided.run('nook.panels = []');
+assert.equal(await sided.run(`new Promise(done => chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'] }, cs => done(JSON.stringify(cs))))`), '[]');
+// A call Nook fails is the caller's failure: a rejection, or runtime.lastError for the length of the callback.
+sided.run('nook.panels = null');
+await assert.rejects(sided.run('chrome.runtime.getContexts({})'), /^Error: sidePanel\.contexts is not available$/);
+assert.equal(await sided.run(`new Promise(done => chrome.runtime.getContexts({}, cs => done(String(cs) + ' ' + (chrome.runtime.lastError && nook.raised))))`),
+             'undefined sidePanel.contexts is not available');
+assert.equal(sided.run('chrome.runtime.lastError'), undefined);
+// getContextsFiltersByTypeAndUrl: the panel asks for its own address, the worker for every SIDE_PANEL, by Chrome's enum.
+// Each key keeps the contexts it names, alone and together.
+sided.run(`nook.panels = ${openPanels}`);
+const contextIds = filter => sided.run(`chrome.runtime.getContexts(${filter}).then(cs => cs.map(c => c.contextId).join())`);
+const filterCases = {
+    [`{ documentUrls: ['${panelUrl(14)}'] }`]: 'panel-1',
+    '{ contextTypes: [chrome.runtime.ContextType.SIDE_PANEL] }': 'panel-1,panel-2',
+    "{ contextTypes: ['OFFSCREEN_DOCUMENT'] }": 'doc-1',
+    "{ contextTypes: ['TAB', 'POPUP', 'BACKGROUND'] }": '',
+    [`{ contextTypes: ['SIDE_PANEL'], documentUrls: ['webkit-extension://abc/off.html'] }`]: '',
+    [`{ contextTypes: ['SIDE_PANEL', 'OFFSCREEN_DOCUMENT'], documentUrls: ['webkit-extension://abc/off.html', '${panelUrl(15)}'] }`]: 'doc-1,panel-2',
+    [`{ documentUrls: ['${panelUrl(16)}'] }`]: '',
+    "{ contextIds: ['panel-2'] }": 'panel-2',
+    "{ documentIds: ['panel-1', 'doc-1'] }": 'doc-1,panel-1',
+    "{ documentOrigins: ['webkit-extension://abc'] }": 'doc-1,panel-1,panel-2',
+    "{ documentOrigins: ['https://claude.ai'] }": '',
+    '{ frameIds: [0], tabIds: [-1], windowIds: [-1] }': 'doc-1,panel-1,panel-2',
+    '{ frameIds: [1] }': '', '{ tabIds: [14] }': '', '{ windowIds: [1] }': '',
+    '{ incognito: false }': 'doc-1,panel-1,panel-2', '{ incognito: true }': '',
+    "{ contextIds: ['panel-1'], incognito: true }": '',
+    '': 'doc-1,panel-1,panel-2',
+};
+const filterMisses = [];
+for (const [filter, expected] of Object.entries(filterCases)) {
+    const got = await contextIds(filter);
+    if (got !== expected) filterMisses.push(`${filter || '(none)'} gave '${got}', not '${expected}'`);
+}
+assert.equal(filterMisses.length + ' misses: ' + filterMisses.join(' | '), '0 misses: ');
+// getContextsWithoutOffscreen: an extension with a side panel and no offscreen document lists its panels, and Nook is asked
+// of no offscreen document. One with an offscreen document and no side panel is never asked of panels, and one with
+// neither keeps the function a Chrome build gets, which finds nothing.
+const panelOnly = load('chrome', 'extension', { permissions: ['sidePanel'] });
+panelOnly.run(`nook.panels = ${openPanels}`);
+assert.equal(await panelOnly.run(`chrome.runtime.getContexts({ documentUrls: [${JSON.stringify(panelUrl(14))}] }).then(cs => cs.map(c => c.contextType + ' ' + c.tabId).join())`),
+             'SIDE_PANEL -1');
+assert.equal(await panelOnly.run(`new Promise(done => chrome.runtime.getContexts({}, cs => done(cs.map(c => c.contextId).join())))`), 'panel-1,panel-2');
+assert.equal(panelOnly.run(`nook.requests.filter(r => r.includes(' offscreen.')).length`), 0);
+const offscreenOnly = load('chrome', 'extension', { permissions: ['offscreen'] });
+await offscreenOnly.run(`chrome.offscreen.createDocument({ url: 'off.html', reasons: ['DOM_PARSER'], justification: 'x' })`);
+offscreenOnly.run(`nook.panels = ${openPanels}`);
+assert.equal(await offscreenOnly.run('chrome.runtime.getContexts({}).then(cs => cs.map(c => c.contextId).join())'), 'doc-1');
+assert.equal(offscreenOnly.run(`nook.requests.filter(r => r.includes(' sidePanel.')).length`), 0);
+const neither = load('chrome', 'extension');
+neither.run(`nook.panels = ${openPanels}`);
+assert.equal(JSON.stringify(await neither.run('chrome.runtime.getContexts({})')), '[]');
+assert.equal(neither.run('nook.requests.length'), 0);
+
+// sidePanelWithoutOffscreenStillHidesItsTab: with a side panel and no offscreen document the extension still hears nothing
+// of a tab in no window, and the panel's messages and ports carry no sender.tab.
+panelOnly.run(`globalThis.seen = [];
+  chrome.tabs.onCreated.addListener(t => seen.push('created ' + t.id));
+  chrome.tabs.onUpdated.addListener((id, change, t) => seen.push('updated ' + id));
+  chrome.tabs.onRemoved.addListener((id, info) => seen.push('removed ' + id));
+  chrome.runtime.onMessage.addListener((m, sender) => { seen.push(m + ' tab:' + (sender.tab ? sender.tab.id : 'none')); });
+  chrome.runtime.onConnect.addListener(p => seen.push(p.name + ' tab:' + (p.sender.tab ? p.sender.tab.id : 'none')));`);
+panelOnly.run(`chrome.tabs.onCreated.fire({ id: 1, windowId: 7 }); chrome.tabs.onCreated.fire(${panelTab});
+  chrome.tabs.onUpdated.fire(1, {}, { id: 1, windowId: 7 }); chrome.tabs.onUpdated.fire(138, {}, ${panelTab});
+  chrome.tabs.onRemoved.fire(1, { windowId: 7 }); chrome.tabs.onRemoved.fire(138, { windowId: -1 });
+  chrome.runtime.onMessage.fire('page', { tab: { id: 1, windowId: 7 } }, () => {});
+  chrome.runtime.onMessage.fire('panel', { url: '${panelUrl(14)}', tab: ${panelTab} }, () => {});
+  chrome.runtime.onConnect.fire({ name: 'page', sender: { tab: { id: 1, windowId: 7 } } });
+  chrome.runtime.onConnect.fire({ name: 'panel', sender: { url: '${panelUrl(14)}', tab: ${panelTab} } });`);
+assert.equal(panelOnly.run('seen.join()'), 'created 1,updated 1,removed 1,page tab:1,panel tab:none,page tab:1,panel tab:none');
+// In the worker the shim's own ports stay its own: the shown panel is a client, which no listener of the extension's hears.
+// A port no listener of the extension's hears still closes.
+const panelWorker = load('chrome', 'extension', { permissions: ['sidePanel'], globals: dom, before: `
+  globalThis.registration = {};
+  globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };` });
+const fromPanel = name => portPair(name, { url: panelUrl(14), tab: { id: 138, windowId: -1 } })[1];
+const unheard = fromPanel('own');
+panelWorker.context.chrome.runtime.onConnect.fire(unheard);
+assert.equal(unheard.closed, 1);
+panelWorker.run(`globalThis.ports = []; chrome.runtime.onConnect.addListener(p => ports.push(p.name + ' tab:' + (p.sender.tab ? p.sender.tab.id : 'none')));`);
+const heardPort = fromPanel('own'), shownPanel = fromPanel('nook.compat.worker.shown');
+panelWorker.context.chrome.runtime.onConnect.fire(heardPort);
+panelWorker.context.chrome.runtime.onConnect.fire(shownPanel);
+assert.equal(panelWorker.run('ports.join()') + ' ' + heardPort.closed + ' ' + shownPanel.closed, 'own tab:none 0 0');
+assert.equal(JSON.stringify((await panelWorker.run('clients.matchAll()')).map(c => c.url)), `["chrome-extension://abc/sidepanel.html?tabId=14"]`);
 
 // alarms: WebKit's create answers nothing (measured), and here calls no callback.
 const alarmed = load('chrome', 'extension', { before: `chrome.alarms = { made: [], create(name, info) {
