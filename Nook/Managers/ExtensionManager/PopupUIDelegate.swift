@@ -3,11 +3,12 @@
 //  PopupUIDelegate.swift
 //  Nook
 //
-//  UI delegate for extension popup webviews.
+//  UI delegate for extension pages outside a tab: the toolbar popup, popup windows and side panels.
 //  Includes clipboard bridge for extensions that use web Clipboard APIs.
 //
 
 import AppKit
+import NookWeb
 import os
 import WebKit
 
@@ -106,16 +107,75 @@ class PopupClipboardHandler: NSObject, WKScriptMessageHandler {
             webView?.evaluateJavaScript(polyfillSource, completionHandler: nil)
         }
     }
+
+    /// The bridge in a user content controller a view will own alone: the polyfill runs at the end of every document
+    /// it loads, so a slow or reloaded page keeps it.
+    static func install(in controller: WKUserContentController, retainedBy manager: ExtensionManager) {
+        let handler = manager.popupClipboardHandler ?? PopupClipboardHandler()
+        manager.popupClipboardHandler = handler
+        controller.add(handler, name: handlerName)
+        controller.addUserScript(WKUserScript(source: polyfillSource, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+    }
 }
 
 // MARK: - Popup UI Delegate
 
 class PopupUIDelegate: NSObject, WKUIDelegate {
     weak var webView: WKWebView?
+    /// Who the extension's own pages speak as in their dialogs.
+    var extensionName: String?
+    /// From the second dialog on, the person may stop them, so `while(1) alert()` cannot hold the window.
+    private var dialogCount = 0
+    private var dialogsSuppressed = false
 
     init(webView: WKWebView) {
         self.webView = webView
         super.init()
+    }
+
+    // MARK: - Dialogs and file pickers, as a tab's page has them
+
+    /// The app's presenter, while the person has not stopped this page's dialogs.
+    private var dialogs: AlertPresenter? { dialogsSuppressed ? nil : ExtensionSetRegistry.shared.browserManager }
+
+    /// The extension for its own frames, else the frame's host, so an embedded site cannot speak as the extension.
+    private func speaker(_ frame: WKFrameInfo) -> String {
+        ["webkit-extension", "safari-web-extension"].contains(frame.securityOrigin.protocol)
+            ? extensionName ?? "" : frame.securityOrigin.host
+    }
+
+    private func nextSuppressor() -> (() -> Void)? {
+        dialogCount += 1
+        return dialogCount > 1 ? { [weak self] in self?.dialogsSuppressed = true } : nil
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        guard let dialogs else { return completionHandler() }
+        dialogs.presentAlert(message: message, host: speaker(frame), over: webView, onSuppress: nextSuppressor(),
+                             completion: completionHandler)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        guard let dialogs else { return completionHandler(false) }
+        dialogs.presentConfirm(message: message, host: speaker(frame), over: webView, onSuppress: nextSuppressor(),
+                               completion: completionHandler)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+        guard let dialogs else { return completionHandler(nil) }
+        dialogs.presentPrompt(prompt: prompt, defaultText: defaultText, host: speaker(frame), over: webView,
+                              onSuppress: nextSuppressor(), completion: completionHandler)
+    }
+
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        guard let presenter = ExtensionSetRegistry.shared.browserManager else { return completionHandler(nil) }
+        presenter.presentOpenPanel(allowsMultipleSelection: parameters.allowsMultipleSelection,
+                                   allowsDirectories: parameters.allowsDirectories, over: webView,
+                                   completion: completionHandler)
     }
 
     #if os(macOS)

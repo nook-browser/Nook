@@ -48,6 +48,7 @@ final class ExtensionPopupWindow: NSObject, WKWebExtensionWindow, NSWindowDelega
 
         webView.isInspectable = true
         let delegate = PopupUIDelegate(webView: webView)
+        delegate.extensionName = title
         uiDelegate = delegate
         webView.uiDelegate = delegate
         PopupClipboardHandler.install(on: webView, retainedBy: .shared)
