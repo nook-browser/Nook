@@ -833,14 +833,23 @@ struct ExtensionCompatBridgeCheck {
         precondition(failure(call("ungroup", [[11]], from: b)) == nil && group(3)?["title"] as? String == "Claude")
         _ = took()
 
+        // membershipsListsOwnTabs: an extension's grouped tabs by id, its own only; a tab that leaves is gone from it.
+        precondition(value("group", [["tabIds": [30, 31], "windowId": 1]], from: b) as? Int == 6)
+        precondition(value("memberships", []) as? [String: Int] == ["11": 3])
+        precondition(value("memberships", [], from: b) as? [String: Int] == ["30": 6, "31": 6])
+        precondition(failure(call("ungroup", [[30]], from: b)) == nil)
+        precondition(value("memberships", [], from: b) as? [String: Int] == ["31": 6])
+        _ = took()
+
         // unloadForgets: an extension that goes takes its groups along, silently, and only its own.
-        precondition(value("group", [["tabIds": [20], "windowId": 1]], from: b) as? Int == 6)
+        precondition(value("group", [["tabIds": [20], "windowId": 1]], from: b) as? Int == 7)
         _ = took()
         groups.contextUnloaded(a)
         precondition(events.isEmpty)
         precondition(ids(value("query", [[String: Any]()])) == [] && value("groupsOf", [[11]]) as? [Int] == [-1])
-        precondition(ids(value("query", [[String: Any]()], from: b)) == [6])
-        precondition(value("group", [["tabIds": [11], "windowId": 1]]) as? Int == 7)
+        precondition(value("memberships", []) as? [String: Int] == [:])
+        precondition(ids(value("query", [[String: Any]()], from: b)) == [6, 7])
+        precondition(value("group", [["tabIds": [11], "windowId": 1]]) as? Int == 8)
         groups.contextUnloaded(b)
         precondition(ids(value("query", [[String: Any]()], from: b)) == [])
     }

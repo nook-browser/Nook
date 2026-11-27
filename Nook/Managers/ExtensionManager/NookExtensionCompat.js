@@ -26,8 +26,9 @@
     try { return root.extension.getBackgroundPage() === g.window; } catch (e) { return false; }
   }
 
-  // Replaces event.addListener so each listener runs through `through(listener, arguments)`. Answers a function that
-  // calls the listeners with an event the shim reports itself, as given to this layer, past `through`.
+  // Replaces event.addListener so each listener runs through `through(listener, arguments, live)`, where live() is
+  // false once the listener was removed. Answers a function that calls the listeners with an event the shim reports
+  // itself, as given to this layer, past `through`.
   function rewire(event, through) {
     if (!event || typeof event.addListener !== 'function') return;
     keep.push(event);
@@ -35,7 +36,8 @@
     function index(f) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === f) return i; return -1; }
     event.addListener = function (f) {
       if (typeof f !== 'function' || index(f) >= 0) return undefined;
-      var wrapped = function () { return through.call(this, f, Array.prototype.slice.call(arguments)); };
+      var live = function () { return index(f) >= 0; };
+      var wrapped = function () { return through.call(this, f, Array.prototype.slice.call(arguments), live); };
       pairs.push([f, wrapped]);
       return add.apply(event, [wrapped].concat(Array.prototype.slice.call(arguments, 1)));
     };
@@ -644,22 +646,29 @@
     };
   }
 
-  // Every tab the extension reads passes here, a whole result at a time: the tabs a function answers before the caller
-  // sees them, and the tab of tabs.onCreated and tabs.onUpdated before a listener does. Each rewrite, by name, changes
-  // the tabs in place and asks Nook at most once per result; one that fails leaves them as WebKit gave them.
+  // Every tab the extension reads passes here. A call's answer must be exact: each rewrite's `result` changes the tabs
+  // of one answer in place, asking Nook at most once, and a failure fails the call. An event's tab is a snapshot: each
+  // rewrite's `event` changes it from what the context holds already, in the turn WebKit delivers it.
   var tabRewrites = {}, tabPasses = [];
+  var TAB_EVENTS = ['onCreated', 'onUpdated', 'onActivated', 'onRemoved', 'onReplaced', 'onMoved', 'onAttached', 'onDetached', 'onHighlighted'];
   function readTabs(list) {
     var tabs = list.filter(function (t) { return !!t && typeof t === 'object'; });
     return Object.keys(tabRewrites).reduce(function (done, name) {
-      return done.then(function () { return tabs.length ? tabRewrites[name](tabs) : undefined; }).then(null, function () {});
+      var rewrite = tabRewrites[name].result;
+      return done.then(function () { return tabs.length && rewrite ? rewrite(tabs) : undefined; });
     }, Promise.resolve());
   }
-  // Adds a rewrite to the pass. Answers the function that calls the extension's tabs.onUpdated listeners with a change
-  // the shim reports itself.
+  function snapshot(tab) {
+    if (!tab || typeof tab !== 'object') return;
+    Object.keys(tabRewrites).forEach(function (name) { if (tabRewrites[name].event) tabRewrites[name].event(tab); });
+  }
+  // Adds a rewrite, {result, event}, to the pass of root.tabs, and answers that pass: update(args) tells the extension's
+  // tabs.onUpdated listeners of a change the shim learnt itself, and hold() keeps every tab event waiting, in the order
+  // it came, until the function it answers is called. A listener removed meanwhile is not called.
   function tabPass(root, name, rewrite) {
     tabRewrites[name] = rewrite;
     var tabs = root.tabs, windows = root.windows;
-    for (var i = 0; i < tabPasses.length; i++) if (tabPasses[i].tabs === tabs) return tabPasses[i].updated;
+    for (var i = 0; i < tabPasses.length; i++) if (tabPasses[i].tabs === tabs) return tabPasses[i];
     function asList(value) { return [].concat(value); }
     function windowTabs(value) { return [].concat(value).reduce(function (all, w) { return all.concat((w && w.tabs) || []); }, []); }
     keep.push(tabs);
@@ -668,21 +677,31 @@
       keep.push(windows);
       ['get', 'getAll', 'getCurrent', 'getLastFocused', 'create'].forEach(function (f) { passing(root, windows, f, windowTabs); });
     }
-    // Every listener of one event gets the same tab, which is read once.
-    var read = new WeakMap();
-    function after(at) {
-      return function (f, args) {
-        var self = this, tab = args[at];
-        if (!tab || typeof tab !== 'object') return f.apply(self, args);
-        if (!read.has(tab)) read.set(tab, readTabs([tab]));
-        read.get(tab).then(function () { try { f.apply(self, args); } catch (e) { console.error(e); } });
+    var waiting = null, fire = {};
+    function send(job) { if (waiting) waiting.push(job); else job(); }
+    TAB_EVENTS.forEach(function (event) {
+      var at = { onCreated: 0, onUpdated: 2 }[event];
+      fire[event] = rewire(tabs[event], function (f, args, live) {
+        var self = this;
+        if (!waiting) { snapshot(args[at]); return f.apply(self, args); }
+        waiting.push(function () { if (live()) { snapshot(args[at]); f.apply(self, args); } });
         return undefined;
-      };
-    }
-    rewire(tabs.onCreated, after(0));
-    var updated = rewire(tabs.onUpdated, after(2));
-    tabPasses.push({ tabs: tabs, updated: updated });
-    return updated;
+      });
+    });
+    var pass = {
+      tabs: tabs,
+      update: function (args) { send(function () { snapshot(args[2]); if (fire.onUpdated) fire.onUpdated(args); }); },
+      hold: function () {
+        waiting = waiting || [];
+        return function () {
+          var jobs = waiting || [];
+          waiting = null;
+          jobs.forEach(function (job) { try { job(); } catch (e) { console.error(e); } });
+        };
+      }
+    };
+    tabPasses.push(pass);
+    return pass;
   }
   // Replaces obj[name] so that the tabs of its answer pass first, in the form the caller asked for.
   function passing(root, obj, name, tabsOf) {
@@ -694,7 +713,7 @@
       return original.apply(obj, args.concat(function (value) {
         // runtime.lastError lasts as long as WebKit's callback: a failure goes on at once.
         if (root.runtime.lastError) return cb.apply(this, arguments);
-        readTabs(tabsOf(value)).then(function () { cb(value); });
+        settle(root, [cb], readTabs(tabsOf(value)).then(function () { return value; }));
       }));
     };
   }
@@ -702,6 +721,8 @@
   // chrome.tabGroups. Nook draws no groups: it keeps them for the extension, which names tabs and windows by its own
   // ids, so every context sees the same groups. The shim adds what only WebKit knows, and each tab's groupId.
   var NO_GROUP = -1, CURRENT_WINDOW = -2, groupedTabs = [];
+  // The extension's grouped tabs, tab id to group, as this context knows them: {of, heard}, or null.
+  var mirror = null;
   function tabGroupsAPI(root) {
     var tabs = root.tabs, groups = root.tabGroups;
     groups.TAB_GROUP_ID_NONE = NO_GROUP;
@@ -716,10 +737,13 @@
     if (groupedTabs.indexOf(tabs) >= 0) return;
     groupedTabs.push(tabs);
     var get = tabs.get;
-    var updated = tabPass(root, 'groupId', function (list) {
-      return native('tabGroups', 'groupsOf', [list.map(function (t) { return t.id; })]).then(function (ids) {
-        list.forEach(function (t, i) { t.groupId = ids[i]; });
-      });
+    var pass = tabPass(root, 'groupId', {
+      result: function (list) {
+        return native('tabGroups', 'groupsOf', [list.map(function (t) { return t.id; })]).then(function (ids) {
+          list.forEach(function (t, i) { t.groupId = ids[i]; });
+        });
+      },
+      event: function (tab) { var id = mirror ? mirror.of[tab.id] : undefined; tab.groupId = id === undefined ? NO_GROUP : id; }
     });
 
     // These replace the stubs surface() gives a Chrome build. Each tab must exist, and a new group goes to the window
@@ -751,18 +775,39 @@
       return cb ? query.call(tabs, rest, function (list) { cb(kept(list)); }) : query.call(tabs, rest).then(kept);
     };
 
-    // A tab that changes group is an update of the tab, as in Chrome. Nook is asked for the changes only while this
-    // context listens for updates, so it wakes no worker for nothing.
-    var changed = nativeEvent('tabGroups.memberChanged'), onUpdated = tabs.onUpdated;
+    // A tab event tells the tab's group from the memberships this context keeps while the extension listens for an event
+    // that carries a tab: loaded once, with the tab events waiting meanwhile, then kept by Nook's changes. A change is
+    // also an update of the tab, as in Chrome. With no such listener Nook is not asked, and wakes no worker for nothing.
+    var changed = nativeEvent('tabGroups.memberChanged');
     function member(tabId, groupId) {
-      Promise.resolve().then(function () { return tabs.get(tabId); }).then(function (tab) {
-        if (tab) updated([tabId, { groupId: groupId }, tab]);
+      if (!mirror) return;
+      mirror.heard[tabId] = true;
+      if (groupId === NO_GROUP) delete mirror.of[tabId]; else mirror.of[tabId] = groupId;
+      Promise.resolve().then(function () { return get.call(tabs, tabId); }).then(function (tab) {
+        if (tab) pass.update([tabId, { groupId: groupId }, tab]);
       }).then(null, function () {});
     }
-    var add = onUpdated.addListener, remove = onUpdated.removeListener;
-    function follow() { if (onUpdated.hasListeners()) changed.addListener(member); else changed.removeListener(member); }
-    onUpdated.addListener = function () { var out = add.apply(onUpdated, arguments); follow(); return out; };
-    onUpdated.removeListener = function () { var out = remove.apply(onUpdated, arguments); follow(); return out; };
+    function load() {
+      var m = mirror = { of: {}, heard: {} }, release = pass.hold();
+      changed.addListener(member);
+      native('tabGroups', 'memberships').then(function (found) {
+        // A change heard meanwhile is newer than the answer.
+        Object.keys(found || {}).forEach(function (id) { if (!m.heard[id]) m.of[id] = found[id]; });
+      }, function () {}).then(function () {
+        // A newer load, after the listeners went and came back, releases the events instead.
+        if (mirror === m || !mirror) release();
+      });
+    }
+    function follow() {
+      var wants = tabs.onCreated.hasListeners() || tabs.onUpdated.hasListeners();
+      if (wants && !mirror) load();
+      else if (!wants && mirror) { mirror = null; changed.removeListener(member); }
+    }
+    [tabs.onCreated, tabs.onUpdated].forEach(function (event) {
+      var addListener = event.addListener, removeListener = event.removeListener;
+      event.addListener = function () { var out = addListener.apply(event, arguments); follow(); return out; };
+      event.removeListener = function () { var out = removeListener.apply(event, arguments); follow(); return out; };
+    });
 
     // The background, which runs whenever a tab closes, tells Nook, so that no group keeps a tab that is gone.
     if (inBackground(root)) {
@@ -805,13 +850,16 @@
   function tabIds(root) {
     if (tabWatch) return tabWatch;
     var seen = [], waiting = [], resolved = new WeakMap();
-    root.tabs.onUpdated.addListener(function (id, change) {
+    var watch = function (id, change) {
       var url = change && change.url;
       if (!url) return;
       for (var i = 0; i < waiting.length; i++) if (waiting[i].url === url) { waiting.splice(i, 1)[0].done(id); return; }
       seen.push({ id: id, url: url, at: Date.now() });
       if (seen.length > 20) seen.shift();
-    });
+    };
+    // The shim's own: no listener of the extension's.
+    watch.nookLink = true;
+    root.tabs.onUpdated.addListener(watch);
     function find(details) {
       for (var i = seen.length - 1; i >= 0; i--) {
         if (seen[i].url === details.url && Date.now() - seen[i].at < 2000) return Promise.resolve(seen.splice(i, 1)[0].id);

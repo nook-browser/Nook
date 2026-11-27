@@ -112,6 +112,9 @@ final class ExtensionCompatTabGroups: ExtensionCompatAPI {
             result = group.info
         case "groupsOf":
             result = (arguments.first as? [Any] ?? []).map { ($0 as? Int).flatMap { state.groupOf[$0] } ?? Self.noGroup }
+        case "memberships":
+            // A context's copy of every grouped tab, which memberChanged then keeps. JSON keys are strings.
+            result = Dictionary(uniqueKeysWithValues: state.groupOf.map { (String($0.key), $0.value) })
         case "members":
             let id = arguments.first as? Int
             result = state.groupOf.filter { $0.value == id }.map(\.key).sorted()

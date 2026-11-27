@@ -797,13 +797,20 @@ await pause(50);
 assert.equal(restarted.run('heard.join(" ")'), '[{"tabId":7},"Network.one"] [{"tabId":7},"Network.two"] [{"tabId":7},"target_closed"]');
 
 // chrome.tabGroups. Nook keeps an extension's groups, which name its tabs and windows by its own ids, and outlives a
-// shim instance as it outlives the extension's worker. Its events are posted by the check.
+// shim instance as it outlives the extension's worker. Its events are posted by the check. While `holding`, the
+// memberships wait for release(); the method named `broken` fails once.
 function groupsNook() {
     return {
-        groups: {}, groupOf: {}, last: 0, asked: [],
+        groups: {}, groupOf: {}, last: 0, asked: [], holding: false, held: [], broken: null,
+        release() { this.holding = false; this.held.splice(0).forEach(f => f()); },
         call(method, [first, second]) {
             const ok = value => ({ result: value === undefined ? null : value }), missing = id => ({ error: 'No group with id: ' + id + '.' });
             this.asked.push(method + ' ' + JSON.stringify([first, second].filter(a => a !== undefined)));
+            if (method === this.broken) { this.broken = null; return { error: 'tabGroups.' + method + ' failed' }; }
+            if (method === 'memberships') {
+                const answer = ok(Object.fromEntries(Object.entries(this.groupOf)));
+                return this.holding ? new Promise(done => this.held.push(() => done(answer))) : answer;
+            }
             const move = (tabs, to) => tabs.forEach(t => { if (to === -1) delete this.groupOf[t]; else this.groupOf[t] = to; });
             if (method === 'group') {
                 if (first.groupId !== undefined && !this.groups[first.groupId]) return missing(first.groupId);
@@ -913,16 +920,56 @@ assert.equal(await pick('chrome.windows.create({})', windowGroups), '9:-1');
 assert.equal(groupsAsked(grouped, 'groupsOf'), asked + 5);
 assert.equal(await pick('chrome.windows.getCurrent()', 'w => w.id + " " + w.tabs'), '1 undefined');
 assert.equal(groupsAsked(grouped, 'groupsOf'), asked + 5);
-// A listener of tabs.onCreated and tabs.onUpdated hears the tab with its group; two listeners cost one question.
+// eventsAreSynchronousAfterLoad: a listener of tabs.onCreated and tabs.onUpdated hears the tab with its group in the turn
+// WebKit delivers it, from the memberships the context loaded once, when the first such listener came.
 grouped.run(`globalThis.heard = [];
   chrome.tabs.onCreated.addListener(t => heard.push('created ' + t.id + ':' + t.groupId));
   chrome.tabs.onUpdated.addListener((id, change, t) => heard.push('updated ' + id + ':' + t.groupId + ' ' + JSON.stringify(change)));
   chrome.tabs.onUpdated.addListener((id, change, t) => heard.push('again ' + id + ':' + t.groupId));`);
-asked = groupsAsked(grouped, 'groupsOf');
-grouped.run(`chrome.tabs.onCreated.fire({ id: 8, windowId: 1 }); chrome.tabs.onUpdated.fire(7, { status: 'complete' }, { id: 7, windowId: 1 })`);
 await pause(5);
-assert.equal(grouped.run('heard.join()'), 'created 8:1,updated 7:1 {"status":"complete"},again 7:1');
-assert.equal(groupsAsked(grouped, 'groupsOf'), asked + 2);
+asked = groupsAsked(grouped, 'groupsOf');
+assert.equal(grouped.run(`chrome.tabs.onCreated.fire({ id: 8, windowId: 1 }); chrome.tabs.onUpdated.fire(7, { status: 'complete' }, { id: 7, windowId: 1 }); heard.join()`),
+             'created 8:1,updated 7:1 {"status":"complete"},again 7:1');
+assert.equal(groupsAsked(grouped, 'groupsOf'), asked);
+assert.equal(groupsAsked(grouped, 'memberships'), 1);
+
+// eventsKeepOrderAcrossKinds: until the memberships are in, as in a worker WebKit just woke for a tab event, every tab
+// event waits, in the order it came; after, none does.
+groupNook.holding = true;
+const waking = grouping(groupNook, { before: `chrome.tabs.onActivated = liveEvent();` });
+waking.run(`globalThis.heard = [];
+  chrome.tabs.onCreated.addListener(t => heard.push('created ' + t.id + ':' + t.groupId));
+  chrome.tabs.onActivated.addListener(info => heard.push('activated ' + info.tabId));
+  globalThis.gone = t => heard.push('gone'); chrome.tabs.onCreated.addListener(gone);`);
+waking.run(`chrome.tabs.onCreated.fire({ id: 8, windowId: 1 }); chrome.tabs.onActivated.fire({ tabId: 8, windowId: 1 })`);
+// removedListenerNotCalled: a listener removed while its event waits is not called.
+waking.run('chrome.tabs.onCreated.removeListener(gone)');
+await pause(5);
+assert.equal(waking.run('heard.join()'), '');
+groupNook.release();
+await pause(5);
+assert.equal(waking.run('heard.join()'), 'created 8:1,activated 8');
+assert.equal(waking.run(`heard.length = 0; chrome.tabs.onCreated.fire({ id: 9, windowId: 2 }); chrome.tabs.onActivated.fire({ tabId: 9, windowId: 2 }); heard.join()`),
+             'created 9:-1,activated 9');
+// Memberships Nook fails to give hold nothing back: the tabs read as in no group.
+groupNook.broken = 'memberships';
+const unloaded = grouping(groupNook);
+unloaded.run(`globalThis.heard = []; chrome.tabs.onCreated.addListener(t => heard.push(t.id + ':' + t.groupId))`);
+unloaded.run(`chrome.tabs.onCreated.fire({ id: 8, windowId: 1 })`);
+await pause(5);
+assert.equal(unloaded.run('heard.join()'), '8:-1');
+// A change of group heard while events wait is told behind them.
+groupNook.holding = true;
+const behind = grouping(groupNook);
+behind.run(`globalThis.heard = []; chrome.tabs.onUpdated.addListener((id, change, t) => heard.push(JSON.stringify(change) + ' ' + t.groupId))`);
+behind.run(`chrome.tabs.onUpdated.fire(8, { title: 'B' }, { id: 8, windowId: 1 })`);
+await pause(5);
+behind.run(`nook.post({ event: 'tabGroups.memberChanged', args: [8, 1] })`);
+await pause(5);
+assert.equal(behind.run('heard.join()'), '');
+groupNook.release();
+await pause(5);
+assert.equal(behind.run('heard.join()'), '{"title":"B"} 1,{"groupId":1} 1');
 
 // queryByGroupId: WebKit never sees the key; the tabs are kept by the group the pass gave them.
 grouped.run('webkitQueries.length = 0');
@@ -942,11 +989,17 @@ const listening = grouping(groupNook);
 listening.run(`globalThis.heard = []; chrome.tabs.onUpdated.addListener((id, change, t) => heard.push(id + ' ' + JSON.stringify(change) + ' ' + t.groupId));`);
 await pause(5);
 grouped.run('heard.length = 0');
-groupNook.groupOf[9] = 2;
+// memberChangeUpdatesMirrorBeforeEvent: the change reaches the extension with the group in the change and in the tab,
+// and a later update of the tab carries it at once.
+assert.equal(await grouped.run('chrome.tabs.group({ tabIds: 9, groupId: 2 })'), 2);
 for (const shim of [grouped, listening, quiet]) shim.run(`nook.post({ event: 'tabGroups.memberChanged', args: [9, 2] })`);
 await pause(5);
 assert.equal(grouped.run('heard.join()'), 'updated 9:2 {"groupId":2},again 9:2');
 assert.equal(listening.run('heard.join()'), '9 {"groupId":2} 2');
+asked = groupsAsked(grouped, 'groupsOf');
+assert.equal(grouped.run(`heard.length = 0; chrome.tabs.onUpdated.fire(9, { status: 'loading' }, { id: 9, windowId: 2 }); heard.join()`),
+             'updated 9:2 {"status":"loading"},again 9:2');
+assert.equal(groupsAsked(grouped, 'groupsOf'), asked);
 // A tab that closed meanwhile is no update.
 grouped.run(`heard.length = 0; nook.post({ event: 'tabGroups.memberChanged', args: [99, -1] })`);
 await pause(5);
@@ -998,6 +1051,21 @@ assert.equal(await called('chrome.tabGroups.get(42, () => done(chrome.runtime.la
 assert.equal(await called('chrome.tabGroups.query({ windowId: chrome.windows.WINDOW_ID_CURRENT }, gs => done(gs.map(g => g.id).join()))'), '3');
 assert.equal(await called('chrome.tabGroups.update(2, { collapsed: true }, g => done(g.collapsed))'), true);
 assert.equal(grouped.run('chrome.runtime.lastError'), undefined);
+
+// failedGroupReadRejects: a call whose groups Nook could not give fails, and never answers wrongly.
+groupNook.broken = 'groupsOf';
+assert.equal(await refusal(grouped, 'chrome.tabs.query({ groupId: 1 })'), 'tabGroups.groupsOf failed');
+groupNook.broken = 'groupsOf';
+assert.equal(await called('chrome.tabs.query({ groupId: 1 }, tabs => done(String(tabs) + " " + (chrome.runtime.lastError && nook.raised)))'), 'undefined tabGroups.groupsOf failed');
+groupNook.broken = 'groupsOf';
+assert.equal(await called('chrome.tabs.get(7, t => done(String(t) + " " + (chrome.runtime.lastError && nook.raised)))'), 'undefined tabGroups.groupsOf failed');
+assert.equal(grouped.run('chrome.runtime.lastError'), undefined);
+
+// The shim's own watcher of tab updates, for webNavigation, is no listener of the extension's: nothing is kept for it.
+const navigatingGroups = grouping(groupNook, { permissions: ['tabGroups', 'webNavigation'] });
+navigatingGroups.run('chrome.webNavigation.onHistoryStateUpdated.addListener(() => {})');
+await pause(5);
+assert.equal(navigatingGroups.run('nook.ports[0].posted.at(-1).subscribe.join()'), 'webNavigation.onHistoryStateUpdated');
 
 console.log('extension compat shim: all checks passed');
 // The relay's message ports stay open, and would keep the process alive.
