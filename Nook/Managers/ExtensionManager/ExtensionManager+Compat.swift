@@ -94,6 +94,7 @@ extension ExtensionManager {
         // A service worker's WebSocket, which WebKit would freeze (E18). The shim opens one port per socket.
         let sockets = ExtensionCompatWebSocket()
         sockets.userAgent = PlatformUserAgent.custom
+        sockets.chromeIDVerified = { [weak self] in self?.hasStoreVerifiedChromeID($0) ?? false }
         sockets.log = { Self.logger.debug("\($0, privacy: .public)") }
         compatBridge.register(sockets)
 

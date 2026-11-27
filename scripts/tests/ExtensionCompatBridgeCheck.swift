@@ -46,6 +46,7 @@ struct ExtensionCompatBridgeCheck {
         socketSendsOriginAndProtocol()
         socketPortGoneClosesConnection()
         socketRefusedConnection()
+        socketRefusesRedirect()
         socketLargeMessage()
         socketLimit()
         downloadWritesUniqueFile()
@@ -1312,19 +1313,34 @@ struct ExtensionCompatBridgeCheck {
         precondition(fromClient.closed == "3999 client bye clean", "\(fromClient.posted)")
     }
 
-    /// The handshake carries the extension's Chrome origin, the browser's user agent and the protocols asked for, and no cookie.
+    /// The handshake carries the extension's origin, the browser's user agent and the protocols asked for, and no cookie.
+    /// The origin is the Chrome one only for an extension whose Chrome id a store proved; any other sends its own
+    /// WebKit origin, as WebKit would.
     @MainActor
     static func socketSendsOriginAndProtocol() {
         let (server, sockets, context) = socketHarness(id: "fcoeoabgfenejglbffodgkkbkcdhcgfn")
         sockets.userAgent = "Mozilla/5.0 NookCheck"
+        var asked: [String] = []
+        sockets.chromeIDVerified = { asked.append($0.uniqueIdentifier); return true }
         let port = openSocket(sockets, "ws://127.0.0.1:\(server.port)/", protocols: ["chat", "superchat"], context: context)
         spin(5) { port.opened != nil }
         precondition(server.seen.origin == "chrome-extension://fcoeoabgfenejglbffodgkkbkcdhcgfn", "\(server.seen.origin ?? "none")")
+        precondition(asked == ["fcoeoabgfenejglbffodgkkbkcdhcgfn"])
         precondition(server.seen.userAgent == "Mozilla/5.0 NookCheck", "\(server.seen.userAgent ?? "none")")
         precondition(server.seen.protocols == ["chat", "superchat"] && server.seen.cookie == nil, "\(server.seen.protocols)")
         precondition(port.opened == "superchat", "\(port.posted)")
         port.socket.receive(["close": [String: Any]()])
         spin(5) { port.ended }
+
+        // A Chrome-format id no store proved (a sideload can copy a store build's key) is only a claim.
+        sockets.chromeIDVerified = { _ in false }
+        let claimed = openSocket(sockets, "ws://127.0.0.1:\(server.port)/", context: context)
+        spin(5) { claimed.opened != nil }
+        let own = context.baseURL
+        precondition(own.scheme == "webkit-extension" && server.seen.origin == "webkit-extension://\(own.host ?? "?")",
+                     "\(server.seen.origin ?? "none") \(own)")
+        claimed.socket.receive(["close": [String: Any]()])
+        spin(5) { claimed.ended }
     }
 
     /// A port that goes (the worker stopped) closes its connection with 1001 and posts nothing more; so does the
@@ -1375,6 +1391,25 @@ struct ExtensionCompatBridgeCheck {
         early.socket.receive(["close": ["code": 1000]])
         spin(5) { early.ended }
         precondition(early.closed == "1006  unclean" && early.opened == nil, "\(early.posted)")
+    }
+
+    /// A handshake answered with a redirect fails as a browser's does, and the target hears nothing: otherwise a server the
+    /// policy allows could move the socket, and the worker's next message, anywhere.
+    @MainActor
+    static func socketRefusesRedirect() {
+        let (target, sockets, context) = socketHarness()
+        for status in ["302 Found", "307 Temporary Redirect"] {
+            let to = target.port
+            let (mover, at) = localServer { _ in
+                "HTTP/1.1 \(status)\r\nLocation: ws://127.0.0.1:\(to)/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            }
+            let port = openSocket(sockets, "ws://127.0.0.1:\(at)/", context: context)
+            spin(10) { port.ended || port.opened != nil }
+            spin(0.5) { false }
+            precondition(port.opened == nil && port.closed == "1006  unclean" && target.seen.connections == 0,
+                         "\(status): \(port.posted), target saw \(target.seen.connections)")
+            mover.cancel()
+        }
     }
 
     /// 8 MB each way, well under the 64 MB a message may hold.

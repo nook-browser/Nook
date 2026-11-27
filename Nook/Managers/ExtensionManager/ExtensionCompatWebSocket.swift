@@ -26,6 +26,8 @@ final class ExtensionCompatWebSocket: ExtensionCompatAPI {
 
     /// The browser's user agent, sent on each handshake.
     var userAgent: String?
+    /// Whether a store proved the extension's Chrome id. The app answers; without it, no id is proven.
+    var chromeIDVerified: (WKWebExtensionContext) -> Bool = { _ in false }
     /// Told, for the debug log, what a socket did: its origin, counts and close codes. Never its path or query (the
     /// Claude extension's path names the account and its first message carries a token), a header or a message.
     var log: ((String) -> Void)?
@@ -46,7 +48,8 @@ final class ExtensionCompatWebSocket: ExtensionCompatAPI {
 
     // MARK: - Rules
 
-    /// wss: anywhere, ws: to this machine only. The shim has applied the extension's own policy before it asks.
+    /// wss: anywhere, ws: to this machine only. The extension's own policy is applied by the shim alone: an extension
+    /// that opens a socket port itself skips only its own policy, and Nook's rules (these, and no redirect) hold here.
     static func mayConnect(to url: URL) -> Bool {
         guard let host = url.host?.lowercased(), !host.isEmpty, url.fragment == nil else { return false }
         switch url.scheme?.lowercased() {
@@ -95,8 +98,11 @@ final class ExtensionCompatWebSocket: ExtensionCompatAPI {
             return socket
         }
         var handshake = URLRequest(url: url)
-        // What the same extension sends in Chrome. A store build's context is known by its Chrome id.
-        handshake.setValue("chrome-extension://\(id)", forHTTPHeaderField: "Origin")
+        // What the same extension sends in Chrome, for an id a store proved; any other sends its own WebKit origin,
+        // as WebKit would. A Chrome-format id is otherwise only a claim: a sideload can copy a store build's key.
+        let base = context.baseURL
+        let origin = chromeIDVerified(context) ? "chrome-extension://\(id)" : "\(base.scheme ?? "webkit-extension")://\(base.host ?? id)"
+        handshake.setValue(origin, forHTTPHeaderField: "Origin")
         if let userAgent { handshake.setValue(userAgent, forHTTPHeaderField: "User-Agent") }
         if !protocols.isEmpty { handshake.setValue(protocols.joined(separator: ", "), forHTTPHeaderField: "Sec-WebSocket-Protocol") }
         let task = session.webSocketTask(with: handshake)
@@ -246,6 +252,13 @@ final class ExtensionCompatWebSocket: ExtensionCompatAPI {
         nonisolated func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
                                     didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
             MainActor.assumeIsolated { owner?.socket(for: webSocketTask)?.closeFrameArrived(closeCode.rawValue, reason) }
+        }
+
+        /// A browser fails a handshake that redirects: followed, it would take the worker's next message (the Claude
+        /// worker's is its access token) to an address the policy never allowed. Refused, the task fails (-1011).
+        nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
         }
 
         nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
