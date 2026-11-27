@@ -75,6 +75,7 @@ extension ExtensionManager {
         compatDebugger.page = { [weak self] itemID, context in self?.debuggerPage(itemID, for: context) }
         compatDebugger.setDriven = { [weak self] itemID, on in self?.setDebugged(itemID, on) }
         compatBridge.register(compatDebugger)
+        compatBridge.register(ExtensionCompatTabGroups(bridge: compatBridge))
 
         compatManagement.installed = { [weak self] in
             guard let self else { return [] }
