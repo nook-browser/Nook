@@ -29,6 +29,9 @@ struct ExtensionCompatBridgeCheck {
         sidePanel()
         consent()
         debuggerSessions()
+        debuggerAccess()
+        debuggerFocus()
+        debuggerCaptureEvents()
         print("ExtensionCompatBridgeCheck passed")
     }
 
@@ -618,5 +621,99 @@ struct ExtensionCompatBridgeCheck {
         precondition(failure(call("attach", [handle, "1.3"], from: b)) == nil)
         debugger.contextUnloaded(b)
         precondition(driven[tab]?.last == false && driven[other]?.last == false)
+    }
+
+    /// Which committed document a client may drive (ruling R14).
+    @MainActor
+    static func debuggerAccess() {
+        typealias D = ExtensionCompatDebugger
+        func url(_ text: String) -> URL { URL(string: text)! }
+        let granted: Set = ["https://a.test/", "http://127.0.0.1:47911/page.html"]
+        func drives(_ committed: String?, opener: Bool = false) -> Bool {
+            D.mayDrive(committed.map(url), hasOpener: opener) { granted.contains($0.absoluteString) }
+        }
+        // blankPageWithoutOpenerAllowed: a blank page, or a view's initial empty document, of a tab no page opened.
+        precondition(drives("about:blank") && drives(nil))
+        // blankPageWithOpenerRefused: a page another page opened shares its opener's origin while it is blank.
+        precondition(!drives("about:blank", opener: true) && !drives(nil, opener: true))
+        // Web pages the extension has host access to, whoever opened them; nothing else.
+        precondition(drives("https://a.test/") && drives("https://a.test/", opener: true) && drives("http://127.0.0.1:47911/page.html"))
+        for refused in ["https://b.test/", "about:blank#x", "about:srcdoc", "file:///etc/passwd", "nook://settings",
+                        "webkit-extension://abc/page.html", "data:text/html,hi", "blob:https://a.test/1"] {
+            precondition(!drives(refused), refused)
+        }
+    }
+
+    /// inputKeepsFocusOfAnotherResponder (ruling R32): in the key window a driven page takes first responder only from
+    /// the window, from nobody or from itself, unless the app's hook allows one other responder; elsewhere it takes it.
+    @MainActor
+    static func debuggerFocus() {
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: true)
+        let page = WKWebView(frame: .zero), other = WKWebView(frame: .zero), text = NSTextView(frame: .zero)
+        var asked: [NSResponder] = []
+        func takes(from responder: NSResponder?, key: Bool, allowing allowed: NSResponder? = nil) -> Bool {
+            ExtensionCompatDebugger.pageMayTakeFirstResponder(page, from: responder, of: window, isKey: key) { responder, view in
+                asked.append(responder)
+                return responder === allowed && view === page
+            }
+        }
+        // The person's field, or the other pane's page they type in, keeps the keyboard.
+        precondition(!takes(from: text, key: true) && !takes(from: other, key: true))
+        precondition(asked.count == 2 && asked[0] === text && asked[1] === other)
+        precondition(takes(from: window, key: true) && takes(from: nil, key: true) && takes(from: page, key: true))
+        // The hook may let the page take it from one responder it names.
+        precondition(takes(from: other, key: true, allowing: other) && !takes(from: text, key: true, allowing: other))
+        // A window that is not key gives it, without asking.
+        asked = []
+        precondition(takes(from: text, key: false) && takes(from: other, key: false) && asked.isEmpty)
+    }
+
+    /// The CDP events a page's console lines and requests become.
+    @MainActor
+    static func debuggerCaptureEvents() {
+        typealias D = ExtensionCompatDebugger
+        let date = Date(timeIntervalSince1970: 1_000)
+        func console(_ level: String, _ message: String, at location: String? = nil) -> (method: String, params: [String: Any])? {
+            D.consoleEvent(level: level, message: message, location: location, date: date)
+        }
+        let log = console("log", "hello")
+        let arg = (log?.params["args"] as? [[String: Any]])?.first
+        precondition(log?.method == "Runtime.consoleAPICalled" && log?.params["type"] as? String == "log", "\(String(describing: log))")
+        precondition(arg?["type"] as? String == "string" && arg?["value"] as? String == "hello")
+        precondition(log?.params["executionContextId"] as? Int == 1 && log?.params["timestamp"] as? Double == 1_000_000)
+        precondition(console("warn", "w")?.params["type"] as? String == "warning")
+        for level in ["info", "error", "debug"] { precondition(console(level, "x")?.params["type"] as? String == level) }
+        // Chrome reports a resource that failed to load elsewhere; Nook's own lines are not the page's.
+        precondition(console("loadError", "img x") == nil && console("input", "1 + 1") == nil && console("result", "2") == nil)
+
+        let thrown = console("uncaught", "Error: boom", at: "http://127.0.0.1:47911/page.html:12")
+        let details = thrown?.params["exceptionDetails"] as? [String: Any]
+        precondition(thrown?.method == "Runtime.exceptionThrown" && thrown?.params["timestamp"] as? Double == 1_000_000)
+        precondition(details?["text"] as? String == "Uncaught" && details?["url"] as? String == "http://127.0.0.1:47911/page.html")
+        precondition(details?["lineNumber"] as? Int == 11 && details?["columnNumber"] as? Int == 0, "\(String(describing: details))")
+        precondition((details?["exception"] as? [String: Any])?["description"] as? String == "Error: boom")
+        let rejected = console("unhandledRejection", "nope")?.params["exceptionDetails"] as? [String: Any]
+        precondition(rejected?["text"] as? String == "Uncaught (in promise)" && rejected?["lineNumber"] as? Int == 0)
+
+        func request(started: Bool, state: String, status: Int? = nil, type: String? = nil, error: String? = nil) -> [(method: String, params: [String: Any])] {
+            D.requestEvents(id: "f1", kind: "fetch", method: "POST", url: "http://127.0.0.1:47911/ping", started: started, state: state,
+                            status: status, contentType: type, error: error, timestamp: 5)
+        }
+        let sent = request(started: true, state: "pending")
+        precondition(sent.map(\.method) == ["Network.requestWillBeSent"])
+        precondition(sent[0].params["requestId"] as? String == "f1" && sent[0].params["type"] as? String == "Fetch")
+        precondition((sent[0].params["request"] as? [String: Any])?["url"] as? String == "http://127.0.0.1:47911/ping")
+        precondition((sent[0].params["request"] as? [String: Any])?["method"] as? String == "POST" && sent[0].params["timestamp"] as? Double == 5)
+        let received = request(started: false, state: "done", status: 201, type: "application/json; charset=utf-8")
+        let response = received.first?.params["response"] as? [String: Any]
+        precondition(received.map(\.method) == ["Network.responseReceived"] && received[0].params["requestId"] as? String == "f1")
+        precondition(response?["status"] as? Int == 201 && response?["mimeType"] as? String == "application/json")
+        precondition(response?["url"] as? String == "http://127.0.0.1:47911/ping")
+        // A Resource Timing row is reported done at once: both events.
+        precondition(request(started: true, state: "done", status: 200).map(\.method) == ["Network.requestWillBeSent", "Network.responseReceived"])
+        let failed = request(started: false, state: "failed", error: "TypeError: Load failed")
+        precondition(failed.map(\.method) == ["Network.loadingFailed"] && failed[0].params["errorText"] as? String == "TypeError: Load failed")
+        precondition(D.requestEvents(id: "r1", kind: "img", method: "GET", url: "https://a.test/x.png", started: true, state: "pending",
+                                     status: nil, contentType: nil, error: nil, timestamp: 0)[0].params["type"] as? String == "Image")
     }
 }

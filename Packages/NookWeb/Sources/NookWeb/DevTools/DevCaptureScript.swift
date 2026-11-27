@@ -45,9 +45,10 @@ enum DevCaptureScript {
     (function () {
       if (window.__nookDevCaptureLoaded) return;
       window.__nookDevCaptureLoaded = true;
-      const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(handlerName);
-      if (!handler) return;
-      const post = handler.postMessage.bind(handler);
+      const handler = () => window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(handlerName);
+      if (!handler()) return;
+      // Looked up at each post: a handler registered anew (a debugger attaching) leaves the old one dead.
+      const post = (batch) => handler().postMessage(batch);
       const now = performance.now.bind(performance);
       const LIMIT = 65536, QUEUE_MAX = 1000, BATCH = 200;
       let queue = [], timer = null, seq = 0, lost = 0;

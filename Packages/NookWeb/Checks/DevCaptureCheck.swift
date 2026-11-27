@@ -26,6 +26,7 @@ struct DevCaptureCheck {
         buffersAndParsing()
         onEntryFires()
         await forcedCaptureWithoutDeveloperMode()
+        await captureSurvivesHandlerReAdded()
         print("DevCaptureCheck passed")
         exit(0)
     }
@@ -112,6 +113,46 @@ struct DevCaptureCheck {
         await loaded.load("<script>console.log('after')</script>", in: view)
         let after = await wait(for: "after", seconds: 1)
         precondition(!after, "the next document is not captured")
+    }
+
+    /// A page Developer Mode captures already, or one a client detached from, still has the script when a client
+    /// attaches: PageSession then registers its handler anew, and the page's lines must reach that one.
+    @MainActor static func captureSurvivesHandlerReAdded() async {
+        let capture = DevCapture()
+        var lines: [String] = []
+        capture.onEntry = { if case .console(let line) = $0 { lines.append(line.message) } }
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let controller = view.configuration.userContentController
+        let feed = Feed(capture)
+        controller.add(feed, name: DevCaptureScript.handlerName)
+        DevCaptureScript.setInstalled(true, in: controller)
+        let loaded = Loaded()
+        view.navigationDelegate = loaded
+        await loaded.load("<p>captured from the start</p>", in: view)
+        func logged(_ line: String, seconds: TimeInterval = 3) async -> Bool {
+            _ = try? await view.evaluateJavaScript("console.log('\(line)'); 1")
+            let deadline = Date() + seconds
+            while !lines.contains(line), Date() < deadline { try? await Task.sleep(for: .milliseconds(50)) }
+            return lines.contains(line)
+        }
+        let before = await logged("before")
+        precondition(before, "Developer Mode's capture works")
+
+        // What attachDevCaptureHandler does, then the forced capture.
+        controller.removeScriptMessageHandler(forName: DevCaptureScript.handlerName)
+        controller.add(feed, name: DevCaptureScript.handlerName)
+        DevCaptureScript.setForced(true, in: view)
+        let after = await logged("after")
+        precondition(after, "the page's lines reach the handler registered anew")
+
+        // Detached (handler gone), then attached again in the same document.
+        controller.removeScriptMessageHandler(forName: DevCaptureScript.handlerName)
+        let gone = await logged("gone", seconds: 1)
+        precondition(!gone)
+        controller.add(feed, name: DevCaptureScript.handlerName)
+        DevCaptureScript.setForced(true, in: view)
+        let again = await logged("again")
+        precondition(again, "a client attaching again hears the same document")
     }
 
     @MainActor static func buffersAndParsing() {

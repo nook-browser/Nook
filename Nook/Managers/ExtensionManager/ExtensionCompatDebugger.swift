@@ -86,6 +86,65 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
         return ["result": error, "exceptionDetails": ["text": "Uncaught", "exception": error]]
     }()
 
+    /// Ruling R14: a client drives a web page it has host access to, or a blank page no other page opened. A blank
+    /// document, and a view's initial empty one (`committed` nil), takes the origin of the page that opened it.
+    static func mayDrive(_ committed: URL?, hasOpener: Bool, hasAccess: (URL) -> Bool) -> Bool {
+        guard let committed, committed.absoluteString != "about:blank" else { return !hasOpener }
+        let scheme = committed.scheme?.lowercased()
+        return (scheme == "http" || scheme == "https") && hasAccess(committed)
+    }
+
+    /// Ruling R32: in the key window a driven page takes first responder only from the window, from nobody or from
+    /// itself; any other responder keeps it unless `mayTake` allows it. A window that is not key gives it.
+    static func pageMayTakeFirstResponder(_ page: WKWebView, from responder: NSResponder?, of window: NSWindow, isKey: Bool,
+                                          mayTake: (NSResponder, WKWebView) -> Bool) -> Bool {
+        guard isKey, let responder, responder !== window, responder !== page else { return true }
+        return mayTake(responder, page)
+    }
+
+    /// A console line of the page as Chrome reports it: `Runtime.consoleAPICalled`, or `Runtime.exceptionThrown` for
+    /// an uncaught error or rejection, whose `location` is `file:line`, the line counted from 1. Nil for what Chrome
+    /// reports elsewhere (a resource that failed to load) or never (Nook's own lines).
+    static func consoleEvent(level: String, message: String, location: String?, date: Date) -> (method: String, params: [String: Any])? {
+        let timestamp = date.timeIntervalSince1970 * 1000
+        switch level {
+        case "log", "info", "warn", "error", "debug":
+            return ("Runtime.consoleAPICalled", ["type": level == "warn" ? "warning" : level, "args": [DebuggerProtocol.remoteObject(message)],
+                                                 "executionContextId": 1, "timestamp": timestamp])
+        case "uncaught", "unhandledRejection":
+            let at = location ?? ""
+            let colon = at.lastIndex(of: ":")
+            let error: [String: Any] = ["type": "object", "subtype": "error", "description": message]
+            return ("Runtime.exceptionThrown", ["timestamp": timestamp, "exceptionDetails": [
+                "text": level == "uncaught" ? "Uncaught" : "Uncaught (in promise)", "url": colon.map { String(at[..<$0]) } ?? at,
+                "lineNumber": colon.flatMap { Int(at[at.index(after: $0)...]) }.map { $0 - 1 } ?? 0, "columnNumber": 0,
+                "exception": error]])
+        default:
+            return nil
+        }
+    }
+
+    /// A request of the page as Chrome reports it: `Network.requestWillBeSent` when it `started`, then
+    /// `Network.responseReceived` once its `state` is "done", or `Network.loadingFailed` once "failed".
+    /// `timestamp` is in monotonic seconds, as CDP's network events count.
+    static func requestEvents(id: String, kind: String, method: String, url: String, started: Bool, state: String,
+                              status: Int?, contentType: String?, error: String?, timestamp: Double) -> [(method: String, params: [String: Any])] {
+        let type = ["fetch": "Fetch", "xhr": "XHR", "script": "Script", "img": "Image", "link": "Stylesheet", "css": "Stylesheet"][kind] ?? "Other"
+        var events: [(method: String, params: [String: Any])] = []
+        if started {
+            events.append(("Network.requestWillBeSent", ["requestId": id, "request": ["url": url, "method": method],
+                                                         "timestamp": timestamp, "type": type]))
+        }
+        if state == "done" {
+            let mimeType = contentType?.split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+            events.append(("Network.responseReceived", ["requestId": id, "type": type, "timestamp": timestamp,
+                                                        "response": ["url": url, "status": status ?? 0, "mimeType": mimeType]]))
+        } else if state == "failed" {
+            events.append(("Network.loadingFailed", ["requestId": id, "errorText": error ?? "", "timestamp": timestamp]))
+        }
+        return events
+    }
+
     // MARK: - ExtensionCompatAPI
 
     func call(_ method: String, _ arguments: [Any], from context: WKWebExtensionContext,

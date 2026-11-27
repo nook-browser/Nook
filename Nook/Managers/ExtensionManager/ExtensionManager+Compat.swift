@@ -117,29 +117,29 @@ extension ExtensionManager {
     // MARK: - chrome.debugger
 
     /// The tab as `context` may drive it (rulings R14, R17): a tab of this set with a web view, whose committed
-    /// document is a web page the extension has host access to, or a blank one; a private tab only for an extension
-    /// allowed in private windows. Never a Nook page, an extension's page or a file. Asked for every command, event
-    /// and dialog.
+    /// document is one `ExtensionCompatDebugger.mayDrive` allows; a private tab only for an extension allowed in
+    /// private windows. Asked for every command, event and dialog.
     private func debuggerPage(_ itemID: UUID, for context: WKWebExtensionContext) -> DebuggerPage? {
         guard let tabs = browserManagerRef?.tabs, let adapter = adapter(for: itemID), adapter.detached == nil,
               let session = tabs.ensureSession(for: itemID), !session.isPrivate || context.hasAccessToPrivateData
         else { return nil }
         // Only a command finds a tab unloaded: an event or a dialog comes from a live page.
         if session.isUnloaded { session.loadWebViewIfNeeded() }
-        guard let webView = session.webView else { return nil }
-        // Until its first commit a view shows its initial empty document.
-        let url = session.committedURL ?? URL(string: "about:blank")!
-        let isWeb = url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https"
-        guard url.absoluteString == "about:blank" || (isWeb && context.hasAccess(to: url, in: adapter)) else { return nil }
+        guard let webView = session.webView,
+              ExtensionCompatDebugger.mayDrive(session.committedURL, hasOpener: session.hasOpener,
+                                               hasAccess: { context.hasAccess(to: $0, in: adapter) })
+        else { return nil }
         return DebuggerPage(webView: webView, bringToFront: { adapter.activate(for: context) { _ in } },
-                            prepareInput: { [weak webView] in if let webView { Self.prepareInput(webView) } })
+                            prepareInput: { [weak self, weak webView] in if let webView { self?.prepareInput(webView) } })
     }
 
-    /// Keys type only into the first responder of their window. A page a browser window shows becomes it, unless that
-    /// window is key and the person is typing elsewhere in it. In its own panel the page is first responder already.
-    private static func prepareInput(_ webView: WKWebView) {
+    /// Keys type only into the first responder of their window: a page a browser window shows becomes it, as far as
+    /// ruling R32 lets it. In its own panel the page is first responder already.
+    private func prepareInput(_ webView: WKWebView) {
         guard let window = webView.window, !(window is DrivenPagePanel), window.firstResponder !== webView,
-              !(window.isKeyWindow && window.firstResponder is NSText) else { return }
+              ExtensionCompatDebugger.pageMayTakeFirstResponder(webView, from: window.firstResponder, of: window,
+                                                                isKey: window.isKeyWindow, mayTake: debuggerMayTakeFocus)
+        else { return }
         window.makeFirstResponder(webView)
     }
 
@@ -188,52 +188,16 @@ extension ExtensionManager {
     }
 
     /// A console line or request the page logged, as the CDP events Chrome sends for it.
-    private static func debuggerEvents(for entry: DevCapture.Entry) -> [(String, [String: Any])] {
+    private static func debuggerEvents(for entry: DevCapture.Entry) -> [(method: String, params: [String: Any])] {
         switch entry {
         case .console(let line):
-            let timestamp = line.date.timeIntervalSince1970 * 1000
-            switch line.level {
-            case "log", "info", "warn", "error", "debug":
-                return [("Runtime.consoleAPICalled", [
-                    "type": line.level == "warn" ? "warning" : line.level, "args": [DebuggerProtocol.remoteObject(line.message)],
-                    "executionContextId": 1, "timestamp": timestamp])]
-            case "uncaught", "unhandledRejection":
-                // `file:line`, the line counted from 1; CDP counts from 0.
-                let at = line.location ?? ""
-                let colon = at.lastIndex(of: ":")
-                let lineNumber = colon.flatMap { Int(at[at.index(after: $0)...]) }.map { $0 - 1 } ?? 0
-                let error: [String: Any] = ["type": "object", "subtype": "error", "description": line.message]
-                return [("Runtime.exceptionThrown", ["timestamp": timestamp, "exceptionDetails": [
-                    "text": line.level == "uncaught" ? "Uncaught" : "Uncaught (in promise)",
-                    "url": colon.map { String(at[..<$0]) } ?? at, "lineNumber": lineNumber, "columnNumber": 0,
-                    "exception": error]])]
-            default:
-                // A resource that failed to load, or a line Nook wrote itself.
-                return []
-            }
+            return ExtensionCompatDebugger.consoleEvent(level: line.level, message: line.message, location: line.location, date: line.date)
+                .map { [$0] } ?? []
         case .network(let request, let started):
-            let id = request.key ?? ""
-            let type = ["fetch": "Fetch", "xhr": "XHR", "script": "Script", "img": "Image", "link": "Stylesheet",
-                        "css": "Stylesheet"][request.kind] ?? "Other"
-            // CDP's network timestamps are monotonic seconds.
-            let timestamp = ProcessInfo.processInfo.systemUptime
-            var events: [(String, [String: Any])] = []
-            if started {
-                events.append(("Network.requestWillBeSent", ["requestId": id, "request": ["url": request.url, "method": request.method],
-                                                             "timestamp": timestamp, "type": type]))
-            }
-            switch request.state {
-            case .done:
-                let mimeType = request.responseHeaders["content-type"]?.split(separator: ";").first
-                    .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-                events.append(("Network.responseReceived", ["requestId": id, "type": type, "timestamp": timestamp,
-                                                            "response": ["url": request.url, "status": request.status ?? 0, "mimeType": mimeType]]))
-            case .failed:
-                events.append(("Network.loadingFailed", ["requestId": id, "errorText": request.error ?? "", "timestamp": timestamp]))
-            case .pending:
-                break
-            }
-            return events
+            return ExtensionCompatDebugger.requestEvents(
+                id: request.key ?? "", kind: request.kind, method: request.method, url: request.url, started: started,
+                state: request.state.rawValue, status: request.status, contentType: request.responseHeaders["content-type"],
+                error: request.error, timestamp: ProcessInfo.processInfo.systemUptime)
         }
     }
 

@@ -181,7 +181,10 @@ extension PageSession {
         if self.url.absoluteString != url.absoluteString {
             let previous = self.url
             self.url = url
-            if webView === primaryWebView { committedURL = url }
+            if webView === primaryWebView {
+                // The history item keeps the page's address while a pending load is what `webView.url` names.
+                committedURL = CommittedAddress.afterSameDocumentChange(to: webView.backForwardList.currentItem?.url ?? url, from: committedURL)
+            }
             // NOTE: Do NOT call syncTabAcrossWindows here. SPA navigations
             // (pushState/replaceState/popstate) happen inside the webview — the
             // content is already at the correct state. Calling syncTab would

@@ -51,8 +51,16 @@ extension PageSession: WKNavigationDelegate {
         _ webView: WKWebView,
         didCommit navigation: WKNavigation!
     ) {
-        // First: the observers told of this commit read it.
-        if webView === primaryWebView { committedURL = webView.url }
+        // First: the observers told of this commit read it, and the extensions' access to it is granted.
+        if webView === primaryWebView { committedURL = webView.backForwardList.currentItem?.url ?? webView.url }
+        if let newURL = webView.url {
+            // Grant extension access to the committed URL. This is critical for
+            // server-side redirects (e.g. appstoreconnect.apple.com → idmsa.apple.com)
+            // where decidePolicyFor only granted access to the initial URL, not the
+            // redirect target. Without this, content scripts can't inject on the
+            // redirected page and chrome.tabs.query() won't return the URL.
+            controller?.tabEvents?.grantAccess(to: newURL, for: self)
+        }
         loadingState = .didCommit
         loadError = nil
         nookBeganNavigation = false
@@ -84,12 +92,6 @@ extension PageSession: WKNavigationDelegate {
             controller?.sessionDelegate?.loadZoom(for: itemID)
             // Update website shortcut detector with new URL; it follows the window's tab, not Peek.
             if !isDetached { controller?.sessionDelegate?.shortcutDetectorDidNavigate(to: newURL) }
-            // Grant extension access to the committed URL. This is critical for
-            // server-side redirects (e.g. appstoreconnect.apple.com → idmsa.apple.com)
-            // where decidePolicyFor only granted access to the initial URL, not the
-            // redirect target. Without this, content scripts can't inject on the
-            // redirected page and chrome.tabs.query() won't return the URL.
-            controller?.tabEvents?.grantAccess(to: newURL, for: self)
             controller?.tabEvents?.tabPropertiesChanged(self, properties: [.URL])
         }
     }

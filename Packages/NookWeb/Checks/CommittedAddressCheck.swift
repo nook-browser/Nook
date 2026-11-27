@@ -1,0 +1,111 @@
+// Licensed under GPL-3.0. See LICENSE.
+//
+//  CommittedAddressCheck.swift
+//  Nook
+//
+//  The address of the document a page shows, which chrome.debugger decides access on, while the
+//  page changes it itself and while another load is pending. Real web views, a server on this Mac:
+//
+//    swiftc -parse-as-library Packages/NookWeb/Sources/NookWeb/CommittedAddress.swift \
+//           Packages/NookWeb/Checks/CommittedAddressCheck.swift -o /tmp/committed-address && /tmp/committed-address
+//
+
+import AppKit
+import Network
+import WebKit
+
+@main
+struct CommittedAddressCheck {
+    @MainActor static func main() async {
+        rules()
+        await sameDocumentChangeKeepsCommittedOrigin()
+        print("CommittedAddressCheck passed")
+        exit(0)
+    }
+
+    @MainActor static func rules() {
+        func after(_ new: String, from committed: String?) -> String? {
+            CommittedAddress.afterSameDocumentChange(to: URL(string: new)!, from: committed.map { URL(string: $0)! })?.absoluteString
+        }
+        precondition(after("https://bank.test/b#x", from: "https://bank.test/a") == "https://bank.test/b#x")
+        precondition(after("HTTPS://BANK.test/b", from: "https://bank.test/a") == "HTTPS://BANK.test/b")
+        precondition(after("about:blank#x", from: "about:blank") == "about:blank#x")
+        // Another origin is a load still pending, never the document.
+        for other in ["https://attacker.test/hang", "http://bank.test/a", "https://bank.test:8443/a", "https://sub.bank.test/a"] {
+            precondition(after(other, from: "https://bank.test/a") == "https://bank.test/a", other)
+        }
+        precondition(after("https://bank.test/a", from: nil) == nil, "nothing committed, nothing to follow")
+    }
+
+    /// sameDocumentChangeKeepsCommittedOrigin: a page that changes its own address while a load to another origin is
+    /// pending. WebKit then names the pending load as the view's address; the committed address keeps the page's origin.
+    @MainActor static func sameDocumentChangeKeepsCommittedOrigin() async {
+        _ = NSApplication.shared
+        let page = serve(), pending = serve()
+        while page.state != .ready || pending.state != .ready { try? await Task.sleep(for: .milliseconds(20)) }
+        let origin = "http://127.0.0.1:\(page.port!.rawValue)"
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300), configuration: configuration)
+        let loaded = Loaded()
+        view.navigationDelegate = loaded
+        await loaded.load(URL(string: origin + "/a")!, in: view)
+        var committed = loaded.committed
+        precondition(committed?.absoluteString == origin + "/a", "\(String(describing: committed))")
+
+        view.load(URLRequest(url: URL(string: "http://127.0.0.1:\(pending.port!.rawValue)/hang")!))
+        try? await Task.sleep(for: .milliseconds(300))
+        _ = try? await view.evaluateJavaScript("history.pushState({}, '', '/pushed'); 1")
+        precondition(view.isLoading && view.url?.port == Int(pending.port!.rawValue), "WebKit names the pending load: \(String(describing: view.url))")
+        // What PageSession hands the rule: the history item, else the view's address.
+        committed = CommittedAddress.afterSameDocumentChange(to: view.backForwardList.currentItem?.url ?? view.url!, from: committed)
+        precondition(committed?.absoluteString == origin + "/pushed", "\(String(describing: committed))")
+        committed = CommittedAddress.afterSameDocumentChange(to: view.url!, from: committed)
+        precondition(committed?.absoluteString == origin + "/pushed", "the pending load's address is ignored")
+        view.stopLoading()
+        page.cancel()
+        pending.cancel()
+    }
+
+    /// A server on 127.0.0.1 that answers every path with a page, except `/hang`, which it never answers.
+    @MainActor static func serve() -> NWListener {
+        let local = NWParameters.tcp
+        local.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try! NWListener(using: local)
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: .main)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                let path = String(decoding: data ?? Data(), as: UTF8.self).split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+                if path == "/hang" { return }
+                let body = "<p>\(path)"
+                let answer = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+                connection.send(content: Data(answer.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            }
+        }
+        listener.start(queue: .main)
+        return listener
+    }
+}
+
+@MainActor
+final class Loaded: NSObject, WKNavigationDelegate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    /// The address at the last commit, as PageSession reads it.
+    var committed: URL?
+
+    func load(_ url: URL, in view: WKWebView) async {
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            view.load(URLRequest(url: url))
+        }
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        committed = webView.backForwardList.currentItem?.url ?? webView.url
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        continuation?.resume()
+        continuation = nil
+    }
+}
