@@ -80,6 +80,9 @@ final class ExtensionSidePanelHost {
         // Handlers are keyed by name, so the view gets a controller of its own, as an extension tab does.
         configuration.userContentController = WKUserContentController()
         PopupClipboardHandler.install(in: configuration.userContentController, retainedBy: manager)
+        // While another tab is selected the page is in no window, where WebKit would suspend it, and an agent run
+        // lives in it (E15). This copy's preferences are its own.
+        configuration.preferences.inactiveSchedulingPolicy = .none
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 720), configuration: configuration)
         view.isInspectable = true
         let panel = Panel(view: view, context: context, set: manager.setID, window: window, itemID: perTab ? window.selectedItemID : nil,

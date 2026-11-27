@@ -127,6 +127,9 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
         }
         // AUDIO_PLAYBACK is a reason to have one of these, and nobody can click in it.
         configuration.mediaTypesRequiringUserActionForPlayback = []
+        // WebKit suspends a page in no window by default, and the document's timers stopped (E14). This copy's
+        // preferences are its own: the extension's other pages keep WebKit's policy.
+        configuration.preferences.inactiveSchedulingPolicy = .none
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 1024, height: 768), configuration: configuration)
         view.navigationDelegate = self
         view.uiDelegate = self

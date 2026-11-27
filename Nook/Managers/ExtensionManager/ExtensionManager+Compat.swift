@@ -51,15 +51,9 @@ extension ExtensionManager {
         identity.hiddenView = { [weak self] in
             // Never a private window's cookies: the extension may not be allowed in one.
             guard let profile = self?.authFlowSpace()?.profile, !profile.isEphemeral else { return nil }
-            // A configuration of its own, so no extension's scripts run in the page.
-            let configuration = WKWebViewConfiguration()
-            configuration.websiteDataStore = profile.dataStore
-            // Nobody can click in it, so nothing in it plays.
-            configuration.mediaTypesRequiringUserActionForPlayback = .all
-            let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 1024, height: 768), configuration: configuration)
-            view.customUserAgent = PlatformUserAgent.custom
-            return view
+            return ExtensionCompatSilentPage.view(dataStore: profile.dataStore, userAgent: PlatformUserAgent.custom)
         }
+        identity.log = { Self.logger.debug("\($0, privacy: .public)") }
         compatBridge.register(identity)
 
         // The panel docks in the browser window in front, as Chrome's does.
@@ -206,13 +200,17 @@ extension ExtensionManager {
 
     /// The space whose cookies a sign-in flow uses: the one in front when it runs this set, else
     /// another window's that does, else the set's first space. Never a profile of another set.
+    /// Before any window exists (an extension signs in again at launch), the space the first window
+    /// will show: windows reopen from their saved records, the first record first.
     private func authFlowSpace() -> (profile: Profile, window: BrowserWindowState?)? {
         guard let browserManager = browserManagerRef else { return nil }
         let registry = ExtensionSetRegistry.shared
         let front = browserManager.windowRegistry?.mostRecentRegularWindow
         let window = ((front.map { [$0] } ?? []) + browserManager.tabs.regularWindows)
             .first { $0.spaceID != nil && registry.setID(for: $0) == setID }
-        let space = window?.spaceID ?? browserManager.tabs.orderedSpaces
+        let saved = browserManager.tabs.device.windows.compactMap(\.spaceID)
+            .first { browserManager.tabs.tree.space($0) != nil && registry.setID(forSpace: $0) == setID }
+        let space = window?.spaceID ?? saved ?? browserManager.tabs.orderedSpaces
             .first { !$0.isAgent && registry.setID(forSpace: $0.id) == setID }?.id
         return space.flatMap { browserManager.tabs.profile(forSpace: $0) }.map { ($0, window) }
     }

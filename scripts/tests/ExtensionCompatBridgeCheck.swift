@@ -26,6 +26,8 @@ struct ExtensionCompatBridgeCheck {
         management()
         identity()
         silentFlow()
+        silentFlowReachesRedirect()
+        offscreenTimersRun()
         sidePanel()
         sidePanelPerTab()
         sidePanelContextsListsOpenPanels()
@@ -227,44 +229,18 @@ struct ExtensionCompatBridgeCheck {
             precondition(!I.mayLoadUnseen(at: URL(string: bad)!), bad)
         }
 
-        let back = "https://abcdef.chromiumapp.org/cb?code=1"
-        let local = NWParameters.tcp
-        local.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-        let listener = try! NWListener(using: local)
-        listener.newConnectionHandler = { connection in
-            connection.start(queue: .main)
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
-                let path = String(decoding: data ?? Data(), as: UTF8.self).split(separator: " ").dropFirst().first.map(String.init) ?? "/"
-                let moved = ["/go": back, "/hop": "/page", "/app": "nook://open?url=x"][path]
-                let body = path == "/late" ? "<script>setTimeout(function () { location.href = '\(back)' }, 200)</script>" : "<body>Sign in"
-                let answer = moved.map { "HTTP/1.1 302 Found\r\nLocation: \($0)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
-                    ?? "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
-                connection.send(content: Data(answer.utf8), completion: .contentProcessed { _ in connection.cancel() })
-            }
+        let back = silentRedirect
+        let (listener, port) = localServer { path in
+            let moved = ["/go": back, "/hop": "/page", "/app": "nook://open?url=x"][path]
+            let body = path == "/late" ? "<script>setTimeout(function () { location.href = '\(back)' }, 200)</script>" : "<body>Sign in"
+            return moved.map { "HTTP/1.1 302 Found\r\nLocation: \($0)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" } ?? htmlAnswer(body)
         }
-        listener.start(queue: .main)
-        spin(5) { listener.state == .ready }
-        guard listener.state == .ready, let port = listener.port?.rawValue else { preconditionFailure("no local server") }
 
         // The server here speaks plain http, so every case but `shipped` runs under the rule for a window.
         func expect(_ path: String, waits: Bool = false, limit: TimeInterval = 20, shipped: Bool = false,
                     atLimit: Bool = false, gives wanted: String) {
-            let configuration = WKWebViewConfiguration()
-            configuration.websiteDataStore = .nonPersistent()
-            var got: String?
             let started = Date()
-            let page = ExtensionCompatSilentPage(
-                view: WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: configuration),
-                extensionID: "abcdef", waitsAfterLoad: waits, limit: limit, mayLoad: shipped ? I.mayLoadUnseen : I.mayStart
-            ) { result in
-                switch result {
-                case .success(let value): got = value as? String ?? "no address"
-                case .failure(let error): got = "error: " + error.message
-                }
-            }
-            page.load(URL(string: "http://127.0.0.1:\(port)\(path)")!)
-            spin(30) { got != nil }
-            page.stop()
+            let got = silentAnswer("http://127.0.0.1:\(port)\(path)", waits: waits, limit: limit, mayLoad: shipped ? I.mayLoadUnseen : I.mayStart)
             precondition(got == wanted, "\(path): \(got ?? "no answer")")
             // The time limit gives the same answer as a page that stays, so say which of them answered.
             let waited = Date().timeIntervalSince(started)
@@ -285,6 +261,112 @@ struct ExtensionCompatBridgeCheck {
         expect("/app", gives: notLoaded)
         expect("/go", shipped: true, gives: notLoaded)
         listener.cancel()
+    }
+
+    static let silentRedirect = "https://abcdef.chromiumapp.org/cb?code=1"
+
+    /// What a flow without the person answers for `address`, in a view built as the app builds it, in no window.
+    @MainActor
+    static func silentAnswer(_ address: String, waits: Bool, limit: TimeInterval, mayLoad: @escaping (URL) -> Bool) -> String? {
+        var got: String?
+        let page = ExtensionCompatSilentPage(
+            view: ExtensionCompatSilentPage.view(dataStore: .nonPersistent(), userAgent: nil),
+            extensionID: "abcdef", waitsAfterLoad: waits, limit: limit, mayLoad: mayLoad
+        ) { result in
+            switch result {
+            case .success(let value): got = value as? String ?? "no address"
+            case .failure(let error): got = "error: " + error.message
+            }
+        }
+        page.load(URL(string: address)!)
+        spin(limit + 10) { got != nil }
+        page.stop()
+        return got
+    }
+
+    /// A provider whose script redirects a while after the page loaded is reached although nobody sees the view
+    /// (E13). Out of every window WebKit suspends a page about 3.2 s after it loaded unless told not to (measured), so
+    /// the script waits longer than that.
+    @MainActor
+    static func silentFlowReachesRedirect() {
+        let back = silentRedirect
+        let (listener, port) = localServer { _ in htmlAnswer("<script>setTimeout(function () { location.href = '\(back)' }, 8000)</script>") }
+        let started = Date()
+        let got = silentAnswer("http://127.0.0.1:\(port)/slow", waits: true, limit: 20, mayLoad: { _ in true })
+        print("silentFlowReachesRedirect: \(got ?? "no answer") after \(String(format: "%.1f", Date().timeIntervalSince(started))) s")
+        precondition(got == back, "a redirect 8 s after load: \(got ?? "no answer")")
+        listener.cancel()
+    }
+
+    /// The offscreen document's timers run although nobody sees it (E14), and the policy that lets them is the
+    /// document's own: the extension's other pages keep WebKit's.
+    @MainActor
+    static func offscreenTimersRun() {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("nook-offscreen-check-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let manifest: [String: Any] = ["manifest_version": 3, "name": "Offscreen", "version": "1.0",
+                                       "background": ["service_worker": "sw.js"], "permissions": ["offscreen"]]
+        try! JSONSerialization.data(withJSONObject: manifest).write(to: folder.appendingPathComponent("manifest.json"))
+        try! Data().write(to: folder.appendingPathComponent("sw.js"))
+        try! Data("<script src=\"timer.js\"></script>".utf8).write(to: folder.appendingPathComponent("offscreen.html"))
+        try! Data("globalThis.fired = []; setInterval(() => globalThis.fired.push(Date.now()), 250);".utf8)
+            .write(to: folder.appendingPathComponent("timer.js"))
+        var package: WKWebExtension?
+        Task { @MainActor in package = try? await WKWebExtension(resourceBaseURL: folder) }
+        spin(10) { package != nil }
+        guard let package else { preconditionFailure("the offscreen test extension did not load") }
+        let controller = WKWebExtensionController(configuration: .nonPersistent())
+        let context = WKWebExtensionContext(for: package)
+        try! controller.load(context)
+        defer { try? controller.unload(context) }
+
+        let offscreen = ExtensionCompatOffscreen()
+        var created: Result<Any?, ExtensionCompatError>?
+        offscreen.call("createDocument", [["url": "offscreen.html", "reasons": ["DOM_PARSER"], "justification": "check"]],
+                       from: context) { created = $0 }
+        spin(20) { created != nil }
+        guard case .success = created, let view = offscreen.view(for: context)
+        else { preconditionFailure("no offscreen document: \(String(describing: created))") }
+        spin(10) { false }
+        // All of them, and those of the last 5 s. Here the extension's worker keeps the process awake, so the timer
+        // runs under WebKit's default policy too (measured); in the app it stopped (E14), so the policy is checked below.
+        var fired: [Int]?
+        view.evaluateJavaScript("[fired.length, fired.filter(t => t > Date.now() - 5000).length]") { value, _ in
+            fired = (value as? [NSNumber])?.map(\.intValue) ?? []
+        }
+        spin(10) { fired != nil }
+        let counts = fired.map { "\($0)" } ?? "no answer"
+        print("offscreenTimersRun: a 250 ms timer fired [in 10 s, in the last 5 s] \(counts)")
+        // Chrome runs a hidden page's timers about once a second.
+        precondition((fired?.last ?? 0) >= 3, "offscreen timer fired [in 10 s, in the last 5 s] \(counts)")
+        precondition(view.configuration.preferences.inactiveSchedulingPolicy == .none)
+        precondition(context.webViewConfiguration?.preferences.inactiveSchedulingPolicy == .suspend)
+        precondition(controller.configuration.webViewConfiguration.preferences.inactiveSchedulingPolicy == .suspend)
+        offscreen.call("closeDocument", [], from: context) { _ in }
+    }
+
+    /// A plain-http server on 127.0.0.1 that answers each request with `answer(path)`, a whole HTTP response.
+    @MainActor
+    static func localServer(_ answer: @escaping @Sendable (String) -> String) -> (NWListener, UInt16) {
+        let local = NWParameters.tcp
+        local.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try! NWListener(using: local)
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: .main)
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                let path = String(decoding: data ?? Data(), as: UTF8.self).split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+                connection.send(content: Data(answer(path).utf8), completion: .contentProcessed { _ in connection.cancel() })
+            }
+        }
+        listener.start(queue: .main)
+        spin(5) { listener.state == .ready }
+        guard listener.state == .ready, let port = listener.port?.rawValue else { preconditionFailure("no local server") }
+        return (listener, port)
+    }
+
+    static func htmlAnswer(_ body: String) -> String {
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
     }
 
     /// `sidePanel`: which page a tab's panel is, and that it is the extension's own.
