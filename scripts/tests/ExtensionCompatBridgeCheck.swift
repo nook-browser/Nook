@@ -27,6 +27,11 @@ struct ExtensionCompatBridgeCheck {
         identity()
         silentFlow()
         sidePanel()
+        sidePanelPerTab()
+        sidePanelContextsListsOpenPanels()
+        sidePanelCloseOneTab()
+        sidePanelDisabledTabCloses()
+        sidePanelClosedByPageForgetsIt()
         consent()
         debuggerSessions()
         debuggerAccess()
@@ -304,6 +309,161 @@ struct ExtensionCompatBridgeCheck {
         for bad in ["https://example.com/panel.html", "//example.com/panel.html", "webkit-extension://other/panel.html", "file:///etc/passwd", "javascript:alert(1)"] {
             precondition(P.panelURL(bad, base: base) == nil, bad)
         }
+    }
+
+    /// The panels the app showed for a side panel class: each is a record of what happened to it.
+    @MainActor
+    final class PanelRecord {
+        let url: String
+        let tab: Int?
+        let documentId: String
+        /// The app's side ending it: the page closed itself, or its tab or window went.
+        let closedByApp: () -> Void
+        var focused = 0
+        var closed = 0
+        init(url: String, tab: Int?, documentId: String, closedByApp: @escaping () -> Void) {
+            self.url = url
+            self.tab = tab
+            self.documentId = documentId
+            self.closedByApp = closedByApp
+        }
+    }
+
+    /// A side panel class whose app is a list of records, an extension for it, and how to call it.
+    @MainActor
+    static func sidePanelHarness() -> (
+        call: (_ method: String, _ args: [Any], _ context: WKWebExtensionContext?) -> Result<Any?, ExtensionCompatError>,
+        shown: () -> [PanelRecord], context: WKWebExtensionContext, other: WKWebExtensionContext, panels: ExtensionCompatSidePanel
+    ) {
+        let package = testExtension(["manifest_version": 3, "name": "Panel", "version": "1.0", "background": ["service_worker": "sw.js"],
+                                     "permissions": ["sidePanel"], "side_panel": ["default_path": "panel.html"]])
+        let context = WKWebExtensionContext(for: package), other = WKWebExtensionContext(for: package)
+        let panels = ExtensionCompatSidePanel(defaults: UserDefaults(suiteName: "nook-side-panel-check-\(UUID().uuidString)")!)
+        var records: [PanelRecord] = []
+        panels.present = { url, _, tab, closed in
+            let record = PanelRecord(url: url.absoluteString, tab: tab, documentId: "doc\(records.count + 1)", closedByApp: closed)
+            records.append(record)
+            return ExtensionCompatSidePanel.Panel(documentId: record.documentId, focus: { record.focused += 1 }, close: { record.closed += 1 })
+        }
+        func call(_ method: String, _ args: [Any], from caller: WKWebExtensionContext?) -> Result<Any?, ExtensionCompatError> {
+            var answers: [Result<Any?, ExtensionCompatError>] = []
+            panels.call(method, args, from: caller ?? context) { answers.append($0) }
+            precondition(answers.count == 1, "\(method) \(args): \(answers.count) answers")
+            return answers[0]
+        }
+        return (call, { records }, context, other, panels)
+    }
+
+    /// The document ids `sidePanel.contexts` lists for `context`, sorted.
+    @MainActor
+    static func panelDocuments(_ reply: Result<Any?, ExtensionCompatError>) -> [String] {
+        ((try? reply.get()) as? [[String: Any]] ?? []).compactMap { $0["documentId"] as? String }.sorted()
+    }
+
+    /// Each tab has a panel of its own: two tabs give two, opening one again brings it forward, another page replaces it.
+    @MainActor
+    static func sidePanelPerTab() {
+        let (call, shown, _, _, _) = sidePanelHarness()
+        _ = call("setOptions", [["tabId": 1, "path": "a.html", "enabled": true]], nil)
+        _ = call("setOptions", [["tabId": 2, "path": "a.html", "enabled": true]], nil)
+        _ = call("open", [["tabId": 1]], nil)
+        _ = call("open", [["tabId": 2]], nil)
+        precondition(shown().map(\.tab) == [1, 2], "\(shown().map(\.tab))")
+        precondition(shown().allSatisfy { $0.url.hasSuffix("/a.html") && $0.closed == 0 })
+
+        // Open already, at that page: brought forward, not opened twice.
+        _ = call("open", [["tabId": 1]], nil)
+        precondition(shown().count == 2 && shown()[0].focused == 1 && shown()[1].focused == 0)
+
+        // Another page for the tab: its panel is closed and opened anew; the other tab's stays.
+        _ = call("setOptions", [["tabId": 1, "path": "b.html"]], nil)
+        _ = call("open", [["tabId": 1]], nil)
+        precondition(shown().count == 3 && shown()[0].closed == 1 && shown()[1].closed == 0)
+        precondition(shown()[2].tab == 1 && shown()[2].url.hasSuffix("/b.html"))
+
+        // No tab, a window, or a tab without options of its own: the one extension-wide panel, as in Chrome.
+        _ = call("open", [[String: Any]()], nil)
+        precondition(shown().count == 4 && shown()[3].tab == nil && shown()[3].url.hasSuffix("/panel.html"))
+        _ = call("open", [["windowId": 5]], nil)
+        _ = call("open", [["tabId": 9]], nil)
+        precondition(shown().count == 4 && shown()[3].focused == 2)
+    }
+
+    /// `contexts` lists every open panel of the extension that asks, with its page and document, and no other's.
+    @MainActor
+    static func sidePanelContextsListsOpenPanels() {
+        let (call, shown, _, other, _) = sidePanelHarness()
+        precondition(panelDocuments(call("contexts", [], nil)).isEmpty)
+        _ = call("setOptions", [["tabId": 3, "path": "sidepanel.html?tabId=3"]], nil)
+        _ = call("open", [["tabId": 3]], nil)
+        _ = call("open", [["windowId": 1]], nil)
+        let listed = (try? call("contexts", [], nil).get()) as? [[String: Any]] ?? []
+        precondition(panelDocuments(call("contexts", [], nil)) == ["doc1", "doc2"], "\(listed)")
+        let urls = Set(listed.compactMap { $0["url"] as? String })
+        precondition(urls == Set(shown().map(\.url)) && urls.contains { $0.hasSuffix("/sidepanel.html?tabId=3") }, "\(urls)")
+        precondition(panelDocuments(call("contexts", [], other)).isEmpty)
+    }
+
+    /// `close({tabId})` closes that tab's panel and nothing else; `close({})` the extension-wide one.
+    @MainActor
+    static func sidePanelCloseOneTab() {
+        let (call, shown, _, _, _) = sidePanelHarness()
+        for tab in [1, 2] {
+            _ = call("setOptions", [["tabId": tab, "path": "a.html"]], nil)
+            _ = call("open", [["tabId": tab]], nil)
+        }
+        _ = call("open", [[String: Any]()], nil)
+        precondition(panelDocuments(call("contexts", [], nil)) == ["doc1", "doc2", "doc3"])
+
+        guard case .success = call("close", [["tabId": 1]], nil) else { preconditionFailure("close") }
+        precondition(shown().map(\.closed) == [1, 0, 0], "\(shown().map(\.closed))")
+        precondition(panelDocuments(call("contexts", [], nil)) == ["doc2", "doc3"])
+        _ = call("close", [[String: Any]()], nil)
+        precondition(shown().map(\.closed) == [1, 0, 1] && panelDocuments(call("contexts", [], nil)) == ["doc2"])
+        // Closing what is not open is no error.
+        guard case .success = call("close", [["tabId": 1]], nil) else { preconditionFailure("close again") }
+        precondition(shown().map(\.closed) == [1, 0, 1])
+    }
+
+    /// Switching a tab's panel off closes that panel; switching the extension's off closes the extension-wide one.
+    @MainActor
+    static func sidePanelDisabledTabCloses() {
+        let (call, shown, _, _, _) = sidePanelHarness()
+        for tab in [1, 2] {
+            _ = call("setOptions", [["tabId": tab, "path": "a.html"]], nil)
+            _ = call("open", [["tabId": tab]], nil)
+        }
+        _ = call("open", [[String: Any]()], nil)
+        _ = call("setOptions", [["tabId": 1, "enabled": false]], nil)
+        precondition(shown().map(\.closed) == [1, 0, 0], "\(shown().map(\.closed))")
+        guard case .failure = call("open", [["tabId": 1]], nil) else { preconditionFailure("a disabled tab's panel opened") }
+        _ = call("setOptions", [["enabled": false]], nil)
+        precondition(shown().map(\.closed) == [1, 0, 1], "\(shown().map(\.closed))")
+        precondition(panelDocuments(call("contexts", [], nil)) == ["doc2"])
+    }
+
+    /// A panel the app ended (the page called `window.close()`, its tab or window closed) is forgotten: opening the
+    /// tab's panel again opens a new one. A replaced panel ending late leaves its successor alone.
+    @MainActor
+    static func sidePanelClosedByPageForgetsIt() {
+        let (call, shown, context, _, panels) = sidePanelHarness()
+        _ = call("setOptions", [["tabId": 1, "path": "a.html"]], nil)
+        _ = call("open", [["tabId": 1]], nil)
+        shown()[0].closedByApp()
+        precondition(panelDocuments(call("contexts", [], nil)).isEmpty)
+        _ = call("open", [["tabId": 1]], nil)
+        precondition(shown().count == 2 && shown()[0].focused == 0)
+
+        _ = call("setOptions", [["tabId": 1, "path": "b.html"]], nil)
+        _ = call("open", [["tabId": 1]], nil)
+        shown()[1].closedByApp()
+        precondition(panelDocuments(call("contexts", [], nil)) == ["doc3"])
+
+        // The extension going closes every panel it has.
+        _ = call("open", [[String: Any]()], nil)
+        panels.contextUnloaded(context)
+        precondition(shown()[2].closed == 1 && shown()[3].closed == 1)
+        precondition(panelDocuments(call("contexts", [], nil)).isEmpty)
     }
 
     /// Chrome's split between its two same-document events.

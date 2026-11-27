@@ -16,8 +16,8 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
     let permission: String? = "offscreen"
 
     /// WebKit delivers runtime messages only to pages it knows: the background, popups and tabs.
-    /// The document is a tab in no window, announced to its own extension and to no other.
-    private final class HiddenTab: NSObject, WKWebExtensionTab {
+    /// The document is a tab in no window, announced to its own extension and to no other. A side panel is one too.
+    final class HiddenTab: NSObject, WKWebExtensionTab {
         weak var view: WKWebView?
         let owner: String
         /// Names no page, so the debugger's probe never takes this tab for another.

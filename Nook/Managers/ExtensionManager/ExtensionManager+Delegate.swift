@@ -373,31 +373,21 @@ extension ExtensionManager {
         _ url: URL, configuration: WKWebExtension.WindowConfiguration,
         extensionContext: WKWebExtensionContext, controller: WKWebExtensionController
     ) -> ExtensionPopupWindow? {
-        openExtensionPopupWindow(url, frame: configuration.frame, focused: configuration.shouldBeFocused,
-                                 extensionContext: extensionContext, controller: controller)
-    }
-
-    /// The same window for a caller that is not WebKit: the side panel page. `closed` runs when it goes.
-    func openExtensionPopupWindow(
-        _ url: URL, frame: CGRect, focused: Bool, extensionContext: WKWebExtensionContext,
-        controller: WKWebExtensionController, closed: (() -> Void)? = nil
-    ) -> ExtensionPopupWindow? {
         guard let webConfig = extensionContext.webViewConfiguration else { return nil }
         let popup = ExtensionPopupWindow(
             url: url,
-            frame: frame,
+            frame: configuration.frame,
             configuration: webConfig,
             title: extensionContext.webExtension.displayName ?? "Extension",
             controller: controller,
             onClose: { [weak self] window in
                 self?.extensionPopupWindows.removeAll { $0 === window }
-                closed?()
             })
         popup.tab.sawTab = { [weak self] id, context in self?.compatDebugger.sawTab(id, in: context) }
         extensionPopupWindows.append(popup)
         controller.didOpenWindow(popup)
         controller.didOpenTab(popup.tab)
-        if focused { popup.show() } else { popup.window.orderFront(nil) }
+        if configuration.shouldBeFocused { popup.show() } else { popup.window.orderFront(nil) }
         Self.logger.info("Extension opened popup window \(url.lastPathComponent, privacy: .public)")
         return popup
     }

@@ -1,0 +1,204 @@
+// Licensed under GPL-3.0. See LICENSE.
+//
+//  ExtensionSidePanelHost.swift
+//  Nook
+//
+//  The side panels `chrome.sidePanel` opens, for every extension set: each one's page, the browser
+//  window and tab it belongs to, and where the person's keys go while an extension drives the page
+//  beside its panel. `ExtensionSidePanelColumn` shows them.
+//
+
+import AppKit
+import NookDesign
+import NookWeb
+import SwiftUI
+import WebKit
+
+@MainActor
+@Observable
+final class ExtensionSidePanelHost {
+    static let shared = ExtensionSidePanelHost()
+
+    /// One extension page docked in a browser window.
+    @MainActor
+    final class Panel {
+        let documentId = UUID().uuidString
+        let view: WKWebView
+        let extensionID: String
+        let set: UUID
+        weak var window: BrowserWindowState?
+        /// The tab it belongs to; nil for the whole window.
+        let itemID: UUID?
+        fileprivate let tab: ExtensionCompatOffscreen.HiddenTab
+        fileprivate weak var context: WKWebExtensionContext?
+        fileprivate let closed: () -> Void
+        fileprivate let uiDelegate: PanelUIDelegate
+        /// Takes first responder the first time it shows, as a panel the person just opened does.
+        fileprivate var isNew = true
+
+        fileprivate init(view: WKWebView, context: WKWebExtensionContext, set: UUID, window: BrowserWindowState, itemID: UUID?,
+                         sawTab: @escaping (UUID, WKWebExtensionContext) -> Void, closed: @escaping () -> Void) {
+            self.view = view
+            extensionID = context.uniqueIdentifier
+            self.set = set
+            self.window = window
+            self.itemID = itemID
+            tab = ExtensionCompatOffscreen.HiddenTab(view: view, owner: context.uniqueIdentifier, sawTab: sawTab)
+            self.context = context
+            self.closed = closed
+            uiDelegate = PanelUIDelegate(webView: view)
+        }
+    }
+
+    /// Oldest first.
+    private(set) var panels: [Panel] = []
+    /// By window id: the panel where the person last clicked in that window, or that they just opened.
+    @ObservationIgnored private var typingInPanel: [UUID: String] = [:]
+    @ObservationIgnored private var monitor: Any?
+
+    private init() {
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] note in
+            let closing = note.object as? NSWindow
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.panels.filter { $0.window == nil || $0.window?.window === closing }.forEach(self.close)
+            }
+        }
+    }
+
+    // MARK: - Opening and closing
+
+    /// Opens `url` as a panel of the browser window in front, and of the tab selected there when `perTab`. The page is
+    /// hosted as the offscreen document is: a tab in no window, announced to its own extension only, so WebKit routes
+    /// its messages and ports and no window or tab list shows it. Nil when no window of the set may show it.
+    func open(_ url: URL, context: WKWebExtensionContext, perTab: Bool, manager: ExtensionManager,
+              closed: @escaping () -> Void) -> ExtensionCompatSidePanel.Panel? {
+        guard let window = frontWindow(set: manager.setID, context: context),
+              let configuration = context.webViewConfiguration else { return nil }
+        // Handlers are keyed by name, so the view gets a controller of its own, as an extension tab does.
+        configuration.userContentController = WKUserContentController()
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 720), configuration: configuration)
+        view.isInspectable = true
+        let panel = Panel(view: view, context: context, set: manager.setID, window: window, itemID: perTab ? window.selectedItemID : nil,
+                          sawTab: { [weak manager] id, context in manager?.compatDebugger.sawTab(id, in: context) }, closed: closed)
+        panel.uiDelegate.closed = { [weak self, weak panel] in if let panel { self?.close(panel) } }
+        view.uiDelegate = panel.uiDelegate
+        PopupClipboardHandler.install(on: view, retainedBy: manager)
+        withAnimation(NookDesign.Motion.standard) { panels.append(panel) }
+        typingInPanel[window.id] = panel.documentId
+        watchInput()
+        // The context's own call, where the controller's would tell every extension of the tab.
+        context.didOpenTab(panel.tab)
+        view.load(URLRequest(url: url))
+        return ExtensionCompatSidePanel.Panel(
+            documentId: panel.documentId,
+            focus: { [weak self, weak panel] in if let panel { self?.focus(panel) } },
+            close: { [weak self, weak panel] in if let panel { self?.close(panel) } })
+    }
+
+    /// The window in front when it runs the set, else another that does; a private one only for an extension
+    /// allowed in private windows.
+    private func frontWindow(set: UUID, context: WKWebExtensionContext) -> BrowserWindowState? {
+        let registry = ExtensionSetRegistry.shared
+        guard let windows = registry.browserManager?.windowRegistry else { return nil }
+        return ((windows.activeWindow.map { [$0] } ?? []) + windows.allWindows).first {
+            $0.window != nil && registry.setID(for: $0) == set && (!$0.isIncognito || context.hasAccessToPrivateData)
+        }
+    }
+
+    /// Ends a panel: the compat class asked, the page called `window.close()`, or its tab, window or extension went.
+    func close(_ panel: Panel) {
+        guard let index = panels.firstIndex(where: { $0 === panel }) else { return }
+        // The view leaves the window with the column, so the panel slides out with its page.
+        withAnimation(NookDesign.Motion.standard) { _ = panels.remove(at: index) }
+        if let window = panel.window, typingInPanel[window.id] == panel.documentId { typingInPanel[window.id] = nil }
+        if panels.isEmpty, let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+        panel.context?.didCloseTab(panel.tab, windowIsClosing: false)
+        panel.view.uiDelegate = nil
+        panel.view.stopLoading()
+        panel.closed()
+    }
+
+    func tabClosed(_ itemID: UUID) {
+        panels.filter { $0.itemID == itemID }.forEach(close)
+    }
+
+    // MARK: - Showing
+
+    /// The panel `window` shows: its selected tab's before the window's own, the one opened last first.
+    func panel(in window: BrowserWindowState) -> Panel? {
+        let mine = panels.filter { $0.window === window }
+        return mine.last { $0.itemID != nil && $0.itemID == window.selectedItemID } ?? mine.last { $0.itemID == nil }
+    }
+
+    /// The column put the panel's page in its window.
+    func didShow(_ panel: Panel) {
+        guard panel.isNew, let window = panel.view.window else { return }
+        panel.isNew = false
+        window.makeFirstResponder(panel.view)
+    }
+
+    /// Brings the panel's page keyboard focus while it shows. It selects no tab.
+    func focus(_ panel: Panel) {
+        panel.view.window?.makeFirstResponder(panel.view)
+    }
+
+    /// Whether `responder` is in a panel of `set`: the agent's keys may take first responder from it (ruling R32).
+    func isPanel(_ responder: NSResponder, of set: UUID) -> Bool {
+        guard let view = responder as? NSView else { return false }
+        return panels.contains { $0.set == set && view.isDescendant(of: $0.view) }
+    }
+
+    // MARK: - Keyboard (ruling R30)
+
+    /// A window has one first responder, which the agent takes for the page it drives. The person's own keys go where
+    /// they last clicked: into the panel when that was the panel, or when they just opened it.
+    private func watchInput() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) { [weak self] event in
+            if let self, let window = event.window {
+                if event.type == .keyDown { self.keyDown(in: window) } else { self.mouseDown(event, in: window) }
+            }
+            return event
+        }
+    }
+
+    /// The browser window state of a window that has panels.
+    private func state(of window: NSWindow) -> BrowserWindowState? {
+        panels.lazy.compactMap(\.window).first { $0.window === window }
+    }
+
+    private func mouseDown(_ event: NSEvent, in window: NSWindow) {
+        guard let state = state(of: window) else { return }
+        let hit = window.contentView?.hitTest(event.locationInWindow)
+        typingInPanel[state.id] = panels.first { $0.view.window === window && hit?.isDescendant(of: $0.view) == true }?.documentId
+    }
+
+    /// Only a panel that shows in the window takes the keys, and only from a driven page.
+    private func keyDown(in window: NSWindow) {
+        guard let id = state(of: window).flatMap({ typingInPanel[$0.id] }),
+              let panel = panels.first(where: { $0.documentId == id }), panel.view.window === window,
+              let responder = window.firstResponder, isDrivenPage(responder) else { return }
+        window.makeFirstResponder(panel.view)
+    }
+
+    /// Whether `responder` is the page of a tab a debugger client is attached to.
+    private func isDrivenPage(_ responder: NSResponder) -> Bool {
+        let registry = ExtensionSetRegistry.shared
+        guard let view = responder as? NSView,
+              let page = sequence(first: view, next: \.superview).first(where: { $0 is WKWebView }) as? WKWebView,
+              let session = registry.browserManager?.tabs.session(for: page) else { return false }
+        return registry.loadedManagers.contains { $0.compatDebugger.isAttached(session.itemID) }
+    }
+}
+
+/// The panel page's UI is an extension popup's; `window.close()` closes the panel, as the Claude panel does when its
+/// toolbar button is clicked again.
+private final class PanelUIDelegate: PopupUIDelegate {
+    var closed: (() -> Void)?
+
+    func webViewDidClose(_ webView: WKWebView) { closed?() }
+}

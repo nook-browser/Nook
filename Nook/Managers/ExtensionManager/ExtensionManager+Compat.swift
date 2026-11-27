@@ -61,16 +61,15 @@ extension ExtensionManager {
         }
         compatBridge.register(identity)
 
-        // Nook has no side panel: the page gets the window `windows.create({type: "popup"})` gets, at a panel's proportions.
-        compatSidePanel.present = { [weak self] url, context, closed in
-            guard let self, let controller = self.extensionController,
-                  let popup = self.openExtensionPopupWindow(
-                      url, frame: CGRect(x: CGFloat.nan, y: CGFloat.nan, width: 400, height: 720), focused: true,
-                      extensionContext: context, controller: controller, closed: closed)
-            else { return nil }
-            return ExtensionCompatSidePanel.Panel(focus: { [weak popup] in popup?.show() }, close: { [weak popup] in popup?.window.close() })
+        // The panel docks in the browser window in front, as Chrome's does.
+        compatSidePanel.present = { [weak self] url, context, tab, closed in
+            self.flatMap { ExtensionSidePanelHost.shared.open(url, context: context, perTab: tab != nil, manager: $0, closed: closed) }
         }
         compatBridge.register(compatSidePanel)
+        // The agent's keys reach the page it drives while the person's focus was in this set's side panel.
+        debuggerMayTakeFocus = { [weak self] responder, _ in
+            self.map { ExtensionSidePanelHost.shared.isPanel(responder, of: $0.setID) } ?? false
+        }
 
         compatDebugger.page = { [weak self] itemID, context in self?.debuggerPage(itemID, for: context) }
         compatDebugger.setDriven = { [weak self] itemID, on in self?.setDebugged(itemID, on) }
