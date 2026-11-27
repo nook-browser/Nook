@@ -423,9 +423,11 @@
           return out.catch(function (e) {
             var at = /rule at index (\d+)/.exec(message(e));
             if (!at || !rules.length) throw e;
-            var before = rules.length;
+            var before = rules.length, header = /The header `([^`]+)` is not recognized/.exec(message(e));
+            var kept = header && n < SINGLE_DROPS ? withoutHeader(rules[+at[1]], header[1]) : null;
             // ponytail: one call per bad rule, capped. Past the cap the two kinds WebKit rejects most go at once, then the batch. Checking rules before the call would be exact.
-            if (n < SINGLE_DROPS) rules.splice(+at[1], 1);
+            if (kept) rules[+at[1]] = kept;
+            else if (n < SINGLE_DROPS) rules.splice(+at[1], 1);
             else if (n === SINGLE_DROPS) rules = rules.filter(function (r) { return !(r.condition && r.condition.regexFilter) && !(r.action && r.action.type === 'modifyHeaders'); });
             else rules = [];
             dropped += before - rules.length;
@@ -441,6 +443,31 @@
         return undefined;
       };
     });
+  }
+  // WebKit knows few header names and refuses a rule that names another (measured: Claude 1.0.109's
+  // anthropic-client-platform, beside a User-Agent WebKit takes). The rule without that header, or null when no header
+  // would be left, or when the rule never named it.
+  function withoutHeader(rule, name) {
+    var action = rule && rule.action, out = Object.assign({}, action), removed = false;
+    ['requestHeaders', 'responseHeaders'].forEach(function (key) {
+      if (!action || !Array.isArray(action[key])) return;
+      var left = action[key].filter(function (h) { return !(h && String(h.header).toLowerCase() === name.toLowerCase()); });
+      removed = removed || left.length < action[key].length;
+      if (left.length) out[key] = left; else delete out[key];
+    });
+    return removed && (out.requestHeaders || out.responseHeaders) ? Object.assign({}, rule, { action: out }) : null;
+  }
+
+  // WebKit's alarms.create answers nothing. Chrome's answers a promise, which Claude 1.0.109's worker calls .catch on
+  // while it starts: it died there. A callback is called here, once WebKit has made the alarm.
+  function alarms(root) {
+    var a = root.alarms, create = a && a.create;
+    if (typeof create !== 'function') return;
+    keep.push(a);
+    a.create = function () {
+      var args = Array.prototype.slice.call(arguments), cb = typeof args[args.length - 1] === 'function' ? args.pop() : null;
+      return settle(root, cb ? [cb] : [], Promise.resolve(create.apply(a, args)));
+    };
   }
 
   // Namespaces Nook implements natively, each for an extension whose manifest asks for it. Nook checks the same thing.
@@ -652,10 +679,11 @@
   var TAB_EVENTS = ['onCreated', 'onUpdated', 'onActivated', 'onRemoved', 'onReplaced', 'onMoved', 'onAttached', 'onDetached', 'onHighlighted'];
   function readTabs(list) {
     var tabs = list.filter(function (t) { return !!t && typeof t === 'object'; });
-    return Object.keys(tabRewrites).reduce(function (done, name) {
+    // All at once: one rewrite's wait adds nothing to another's.
+    return Promise.all(Object.keys(tabRewrites).map(function (name) {
       var rewrite = tabRewrites[name].result;
-      return done.then(function () { return tabs.length && rewrite ? rewrite(tabs) : undefined; });
-    }, Promise.resolve());
+      return Promise.resolve().then(function () { return tabs.length && rewrite ? rewrite(tabs) : undefined; });
+    }));
   }
   function snapshot(tab) {
     if (!tab || typeof tab !== 'object') return;
@@ -814,6 +842,70 @@
       closed.nookLink = true;
       tabs.onRemoved.addListener(closed);
     }
+  }
+
+  // A build told it runs in Chrome or Edge opens its new tabs at the browser's new-tab address (Claude 1.0.109 opens its
+  // placeholder tabs and windows at chrome://newtab), and Nook refuses chrome URLs. The tab opens at about:blank, which
+  // Nook lets an extension open, and reads at Chrome's address while it shows about:blank: in memory, per context.
+  var NEW_TAB = ['chrome://newtab', 'chrome://newtab/', 'chrome://new-tab-page/', 'edge://newtab/', 'brave://newtab/'];
+  var NEW_TAB_READ = 'chrome://newtab/', blankTabs = {}, blankRemoved = null;
+  function blankGone(tabId) { forgetBlank(tabId); }
+  blankGone.nookLink = true;
+  // The shim listens for removed tabs only while it holds one, so WebKit wakes no worker for nothing.
+  function rememberBlank(event, id) {
+    if (!Object.keys(blankTabs).length) (blankRemoved = event).addListener(blankGone);
+    blankTabs[id] = true;
+  }
+  function forgetBlank(id) {
+    if (!blankTabs[id]) return;
+    delete blankTabs[id];
+    if (!Object.keys(blankTabs).length) blankRemoved.removeListener(blankGone);
+  }
+  // A tab with no address yet still shows about:blank. One that reads at Chrome's address already passed here.
+  function readBlank(tab) {
+    if (!tab || !blankTabs[tab.id]) return;
+    var at = tab.pendingUrl || tab.url;
+    if (at && at !== 'about:blank' && at !== NEW_TAB_READ) return forgetBlank(tab.id);
+    tab.url = tab.pendingUrl = NEW_TAB_READ;
+  }
+  function newTabs(root) {
+    var tabs = root.tabs;
+    if ((IDENTITY !== 'chrome' && IDENTITY !== 'edge') || !tabs || !tabs.onRemoved) return;
+    tabPass(root, 'newTab', { result: function (list) { list.forEach(readBlank); }, event: readBlank });
+    function one(tab) { return [tab]; }
+    opening(root, tabs, 'create', function () { return 0; }, one);
+    // The tab id may be left out.
+    opening(root, tabs, 'update', function (args) { return args[0] && typeof args[0] === 'object' ? 0 : 1; }, one);
+    // A list of addresses opens a tab for each, in order.
+    opening(root, root.windows, 'create', function () { return 0; }, function (w) { return (w && w.tabs) || []; });
+  }
+  // Replaces obj[name] so that a new-tab address in the properties at propsAt(args) opens about:blank, and each tab of
+  // tabsOf(answer) opened so is remembered, in the form the caller asked for.
+  function opening(root, obj, name, propsAt, tabsOf) {
+    var original = obj && obj[name];
+    if (typeof original !== 'function') return;
+    obj[name] = function () {
+      var args = Array.prototype.slice.call(arguments), at = propsAt(args), props = args[at], url = props && props.url;
+      var blank = [].concat(url).map(function (u) { return NEW_TAB.indexOf(u) >= 0; });
+      if (blank.indexOf(true) < 0) return original.apply(obj, arguments);
+      var urls = [].concat(url).map(function (u, i) { return blank[i] ? 'about:blank' : u; });
+      args[at] = Object.assign({}, props, { url: Array.isArray(url) ? urls : urls[0] });
+      function opened(value) {
+        tabsOf(value).forEach(function (tab, i) {
+          if (!tab || !blank[i]) return;
+          rememberBlank(root.tabs.onRemoved, tab.id);
+          readBlank(tab);
+        });
+        return value;
+      }
+      var cb = typeof args[args.length - 1] === 'function' ? args.pop() : null;
+      if (!cb) return Promise.resolve(original.apply(obj, args)).then(opened);
+      return original.apply(obj, args.concat(function (value) {
+        // runtime.lastError lasts as long as WebKit's callback: a failure goes on at once.
+        if (!root.runtime.lastError) opened(value);
+        return cb.apply(this, arguments);
+      }));
+    };
   }
 
   // Chrome's UrlFilter, for a listener added with { url: [...] }: any one filter, every key of it.
@@ -1164,6 +1256,7 @@
   [identity, globals, imports].forEach(function (part) { try { part(); } catch (e) {} });
   var roots = g.browser && g.browser !== g.chrome ? [g.chrome, g.browser] : [g.chrome];
   roots.forEach(function (root) {
-    [channel, startup, answers, ownChannel, surface].forEach(function (part) { try { part(root); } catch (e) {} });
+    // newTabs after surface: tabGroups keeps WebKit's own tabs.get, from before the per-tab pass newTabs adds.
+    [channel, startup, answers, ownChannel, surface, alarms, newTabs].forEach(function (part) { try { part(root); } catch (e) {} });
   });
 })();

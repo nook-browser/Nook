@@ -99,8 +99,13 @@ const webkit = `
     } } },
     declarativeNetRequest: { calls: 0, updateSessionRules(options) {
       this.calls++;
-      const i = options.addRules.findIndex(r => r.bad);
-      if (i >= 0) return Promise.reject(invalid('declarativeNetRequest.updateSessionRules', "The 'addRules' value is invalid, because an error with rule at index " + i + ': Rule with id ' + options.addRules[i].id + ' is invalid.'));
+      // WebKit knows these header names (measured) and refuses a rule that names any other, in either list.
+      const known = ['user-agent', 'authorization', 'accept-language', 'cookie', 'origin', 'referer'];
+      const unknown = r => [].concat((r.action && r.action.requestHeaders) || [], (r.action && r.action.responseHeaders) || [])
+          .map(h => h.header).find(h => !known.includes(h.toLowerCase()));
+      const i = options.addRules.findIndex(r => r.bad || unknown(r));
+      if (i >= 0) return Promise.reject(invalid('declarativeNetRequest.updateSessionRules', "The 'addRules' value is invalid, because an error with rule at index " + i + ': Rule with id ' + options.addRules[i].id + ' is invalid.' +
+          (unknown(options.addRules[i]) ? ' The header \`' + unknown(options.addRules[i]) + '\` is not recognized.' : '')));
       this.rules = options.addRules; return Promise.resolve();
     } },
   });
@@ -174,6 +179,23 @@ await run(`chrome.declarativeNetRequest.updateSessionRules({ addRules: Array.fro
 assert.ok(run('chrome.declarativeNetRequest.calls') <= 43, 'retries are capped');
 assert.equal(run('chrome.declarativeNetRequest.rules.length'), 250);
 assert.equal(await run(`new Promise(done => chrome.declarativeNetRequest.updateSessionRules({ addRules: [{ id: 9, bad: true }] }, () => done('called')))`), 'called');
+// headerRuleKeepsKnownHeaders: a header WebKit does not know leaves its rule, and the rule keeps the headers WebKit knows.
+// Claude 1.0.109 sets User-Agent and anthropic-client-platform in one rule.
+const headers = 'rs => JSON.stringify(rs.map(r => [r.id, ...["requestHeaders", "responseHeaders"].map(k => r.action && r.action[k] && r.action[k].map(h => h.header))]))';
+run(`globalThis.claudeRule = { id: 1, action: { type: 'modifyHeaders', requestHeaders: [{ header: 'User-Agent', operation: 'set', value: 'Chrome' },
+  { header: 'anthropic-client-platform', operation: 'set', value: 'extension' }] }, condition: { urlFilter: '|https://claude.ai/' } }`);
+await run(`chrome.declarativeNetRequest.updateSessionRules({ addRules: [claudeRule, { id: 2 }] })`);
+assert.equal(run(`(${headers})(chrome.declarativeNetRequest.rules)`), '[[1,["User-Agent"],null],[2,null,null]]');
+// The extension's rule is its own, and stays as it gave it.
+assert.equal(run('claudeRule.action.requestHeaders.length'), 2);
+// headerRuleWithOnlyUnknownHeadersDropped: a rule left with no header in either list leaves the batch; a rule with several
+// unknown headers keeps its known one; a good rule stays.
+await run(`chrome.declarativeNetRequest.updateSessionRules({ addRules: [
+  { id: 3, action: { type: 'modifyHeaders', requestHeaders: [{ header: 'x-a', operation: 'set', value: '1' }], responseHeaders: [{ header: 'x-b', operation: 'remove' }] } },
+  { id: 4, action: { type: 'modifyHeaders', requestHeaders: [{ header: 'x-c', operation: 'remove' }, { header: 'Origin', operation: 'remove' }],
+                     responseHeaders: [{ header: 'x-d', operation: 'remove' }] } },
+  { id: 5 }] })`);
+assert.equal(run(`(${headers})(chrome.declarativeNetRequest.rules)`), '[[4,["Origin"],null],[5,null,null]]');
 
 // Enums and events Chrome defines, added where the namespace exists and only there.
 assert.equal(run('chrome.runtime.OnInstalledReason.INSTALL'), 'install');
@@ -268,8 +290,8 @@ assert.equal(bridged.run('seen.slice(3).join()'), 'page tab:1,async tab:none');
 // A listener is added once, is found again, and comes off.
 assert.equal(bridged.run(`chrome.tabs.onCreated.addListener(onCreated); chrome.tabs.onCreated.count() + ' ' + chrome.tabs.onCreated.hasListener(onCreated)`), '1 true');
 assert.equal(bridged.run(`chrome.tabs.onCreated.removeListener(onCreated); chrome.tabs.onCreated.count() + ' ' + chrome.tabs.onCreated.hasListener(onCreated)`), '0 false');
-// An extension without the offscreen API keeps WebKit's events as they are.
-assert.equal(run(`chrome.tabs.onCreated.addListener.toString().includes('listeners.push')`), true);
+// An extension without the offscreen API hears every tab WebKit tells it of.
+assert.equal(run(`globalThis.windowless = []; chrome.tabs.onCreated.addListener(t => windowless.push(t.id)); chrome.tabs.onCreated.fire({ id: 2, windowId: -1 }); windowless.join()`), '2');
 
 // Every request went to Nook's own application and nowhere else.
 assert.ok(bridged.run('nook.requests.length > 0 && nook.requests.every(r => r.startsWith("com.gstudios.nook.compat "))'));
@@ -890,6 +912,10 @@ assert.equal(groupNook.asked.at(-1), 'group [{"tabIds":[8],"windowId":1,"groupId
 const groupCalls = groupsAsked(grouped, 'group');
 assert.equal(await refusal(grouped, 'chrome.tabs.group({ tabIds: [7, 99] })'), 'No tab with id: 99.');
 assert.equal(groupsAsked(grouped, 'group'), groupCalls);
+// Each tab is looked up as WebKit gives it, past the per-tab pass: its group is not asked for.
+const groupReads = groupsAsked(grouped, 'groupsOf');
+assert.equal(await grouped.run('chrome.tabs.group({ tabIds: [8], groupId: 1 })'), 1);
+assert.equal(groupsAsked(grouped, 'groupsOf'), groupReads);
 assert.equal(await refusal(grouped, 'chrome.tabs.group({ tabIds: 7, groupId: 5 })'), 'No group with id: 5.');
 assert.equal(await grouped.run('chrome.tabs.ungroup(9)'), undefined);
 assert.equal(groupNook.asked.at(-1), 'ungroup [[9]]');
@@ -1066,6 +1092,108 @@ const navigatingGroups = grouping(groupNook, { permissions: ['tabGroups', 'webNa
 navigatingGroups.run('chrome.webNavigation.onHistoryStateUpdated.addListener(() => {})');
 await pause(5);
 assert.equal(navigatingGroups.run('nook.ports[0].posted.at(-1).subscribe.join()'), 'webNavigation.onHistoryStateUpdated');
+
+// alarms: WebKit's create answers nothing (measured), and here calls no callback.
+const alarmed = load('chrome', 'extension', { before: `chrome.alarms = { made: [], create(name, info) { this.made.push(typeof name === 'string' ? name : ''); } };` });
+// alarmsCreateReturnsPromise: Chrome answers a promise, which Claude 1.0.109's worker calls .catch on while it starts.
+assert.equal(await alarmed.run(`chrome.alarms.create('a', { when: 1 }).catch(() => 'failed')`), undefined);
+// alarmsCreateCallbackForm: a callback is called once the alarm is made, and the call answers nothing. Each alarm is made once.
+assert.equal(await Promise.race([alarmed.run(`new Promise(done => { globalThis.answered = chrome.alarms.create('b', { periodInMinutes: 1 }, () => done('called')); })`),
+                                 pause(50).then(() => 'never called')]), 'called');
+assert.equal(alarmed.run('answered'), undefined);
+assert.equal(alarmed.run('chrome.alarms.made.join()'), 'a,b');
+
+// The new-tab address. A Chrome build opens its placeholder tabs and windows at Chrome's (Claude 1.0.109), which Nook
+// refuses as it refuses every chrome URL. WebKit gives a fresh copy of a tab on every read.
+const newTabWebKit = `
+  globalThis.opened = []; globalThis.TABS = []; let next = 20;
+  const copy = t => t && Object.assign({}, t);
+  const reply = (args, promise) => {
+    const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
+    if (!cb) return promise;
+    promise.then(v => cb(v), e => { chrome.runtime.lastError = { message: e.message }; cb(); delete chrome.runtime.lastError; });
+  };
+  const allow = url => { if (!/^(https?:|about:blank$)/.test(url)) throw new Error('Extensions cannot open chrome URLs'); opened.push(url); return url; };
+  const made = (url, windowId) => { const tab = { id: next++, windowId, url: allow(url) }; TABS.push(tab); return copy(tab); };
+  const tabs = chrome.tabs;
+  tabs.get = function (id) { return reply(arguments, Promise.resolve(copy(TABS.find(t => t.id === id)))); };
+  tabs.create = function (props) { return reply(arguments, new Promise(done => done(made(props.url, props.windowId || 1)))); };
+  tabs.update = function (id, props) {
+    const tab = TABS.find(t => t.id === (typeof id === 'object' ? CURRENT_TAB : id));
+    return reply(arguments, new Promise(done => { tab.url = allow((typeof id === 'object' ? id : props).url); done(copy(tab)); }));
+  };
+  chrome.windows = { create: function (data) { return reply(arguments, new Promise(done => done({ id: 5, tabs: [].concat(data.url).map(u => made(u, 5)) }))); } };`;
+const newTabs = load('chrome', 'extension', { before: newTabWebKit });
+// newTabAddressOpensBlank: each new-tab address opens about:blank, which Nook lets an extension open, in tabs.create,
+// tabs.update with and without a tab id, and windows.create with one address or a list.
+newTabs.run(`globalThis.asked = { windowId: 1, url: 'chrome://newtab', active: false }`);
+await newTabs.run(`Promise.all([chrome.tabs.create(asked), chrome.tabs.create({ url: 'chrome://newtab/' }), chrome.tabs.create({ url: 'chrome://new-tab-page/' }),
+  chrome.tabs.create({ url: 'edge://newtab/' }), chrome.tabs.create({ url: 'brave://newtab/' })])`);
+await newTabs.run(`chrome.tabs.update(20, { url: 'chrome://newtab' })`);
+newTabs.run('globalThis.CURRENT_TAB = 21');
+await newTabs.run(`new Promise(done => chrome.tabs.update({ url: 'chrome://newtab/' }, done))`);
+await newTabs.run(`chrome.windows.create({ url: 'chrome://newtab', focused: true, type: 'normal' })`);
+await newTabs.run(`chrome.windows.create({ url: ['chrome://newtab/', 'https://a.test/'] })`);
+await newTabs.run(`chrome.tabs.create({ url: 'https://b.test/' })`);
+assert.equal(newTabs.run('opened.join()'), 'about:blank,'.repeat(9) + 'https://a.test/,https://b.test/');
+// The extension's properties stay as it gave them, and any other chrome URL is still Nook's to refuse.
+assert.equal(newTabs.run('asked.url'), 'chrome://newtab');
+assert.equal(await refusal(newTabs, `chrome.tabs.create({ url: 'chrome://settings/' })`), 'Extensions cannot open chrome URLs');
+// An Edge build opens its new tabs so too; a Firefox build is left as it is, with WebKit's tab events.
+const edgeTabs = load('edge', 'extension', { before: newTabWebKit });
+await edgeTabs.run(`chrome.tabs.create({ url: 'edge://newtab/' })`);
+assert.equal(edgeTabs.run('opened.join()'), 'about:blank');
+const firefoxTabs = load('firefox', 'extension', { before: newTabWebKit });
+assert.equal(await refusal(firefoxTabs, `chrome.tabs.create({ url: 'chrome://newtab' })`), 'Extensions cannot open chrome URLs');
+assert.equal(firefoxTabs.run(`chrome.tabs.onCreated.addListener.toString().includes('listeners.push')`), true);
+
+// newTabReadsBackUntilNavigated: a tab this context opened so reads at the new-tab address, in a call's answer and in an
+// event, until it is seen at any other address or is removed. A tab it opened elsewhere reads as it is.
+const reading = load('chrome', 'extension', { before: newTabWebKit });
+const read = (id, how = 'promise') => reading.run(how === 'promise' ? `chrome.tabs.get(${id}).then(t => t.url + ' ' + t.pendingUrl)`
+                                                                     : `new Promise(done => chrome.tabs.get(${id}, t => done(t.url + ' ' + t.pendingUrl)))`);
+const shimRemoved = () => reading.run('chrome.tabs.onRemoved.count() + " " + chrome.tabs.onRemoved.hasListeners()');
+assert.equal(reading.run('chrome.tabs.onRemoved.count()'), 0);
+const placeholder = await reading.run(`chrome.tabs.create({ windowId: 1, url: 'chrome://newtab', active: false })`);
+assert.equal(placeholder.id + ' ' + placeholder.url + ' ' + placeholder.pendingUrl, '20 chrome://newtab/ chrome://newtab/');
+assert.equal(await reading.run(`new Promise(done => chrome.windows.create({ url: ['chrome://newtab', 'https://a.test/'] }, w => done(w.tabs.map(t => t.url).join())))`),
+             'chrome://newtab/,https://a.test/');
+assert.equal(await reading.run(`new Promise(done => chrome.tabs.create({ url: 'about:blank' }, t => done(t.url + ' ' + t.pendingUrl)))`), 'about:blank undefined');
+assert.equal(await read(20), 'chrome://newtab/ chrome://newtab/');
+assert.equal(await read(21, 'callback'), 'chrome://newtab/ chrome://newtab/');
+assert.equal(await read(22), 'https://a.test/ undefined');
+assert.equal(await read(23), 'about:blank undefined');
+// The shim listens for removed tabs while it holds one, and the extension is not told of it.
+assert.equal(shimRemoved(), '1 false');
+// WebKit hands every listener of one event the same tab.
+reading.run(`globalThis.heard = [];
+  chrome.tabs.onUpdated.addListener((id, change, t) => heard.push(id + ' ' + t.url));
+  chrome.tabs.onUpdated.addListener((id, change, t) => heard.push('again ' + t.pendingUrl));`);
+reading.run(`chrome.tabs.onUpdated.fire(20, { status: 'complete' }, { id: 20, windowId: 1, url: 'about:blank' })`);
+assert.equal(reading.run('heard.join()'), '20 chrome://newtab/,again chrome://newtab/');
+assert.equal(await read(20), 'chrome://newtab/ chrome://newtab/');
+// Seen elsewhere in an event, tab 20 reads as it is from then on, also back at about:blank.
+reading.run(`heard.length = 0; TABS[0].url = 'https://c.test/'; chrome.tabs.onUpdated.fire(20, { url: 'https://c.test/' }, { id: 20, windowId: 1, url: 'https://c.test/' })`);
+assert.equal(reading.run('heard.join()'), '20 https://c.test/,again undefined');
+reading.run(`TABS[0].url = 'about:blank'`);
+assert.equal(await read(20), 'about:blank undefined');
+// Seen elsewhere in a call's answer, tab 21 too.
+reading.run(`TABS[1].url = 'https://d.test/'`);
+assert.equal(await read(21), 'https://d.test/ undefined');
+reading.run(`TABS[1].url = 'about:blank'`);
+assert.equal(await read(21), 'about:blank undefined');
+assert.equal(shimRemoved(), '0 false');
+// A removed tab is forgotten.
+const removed = (await reading.run(`chrome.tabs.create({ url: 'chrome://newtab' })`)).id;
+assert.equal(shimRemoved(), '1 false');
+reading.run(`chrome.tabs.onRemoved.fire(${removed}, { windowId: 1, isWindowClosing: false })`);
+assert.equal(shimRemoved(), '0 false');
+// The tabs this context opened so are one set, under either name of the namespace.
+const twoRoots = load('chrome', 'extension', { before: newTabWebKit + `globalThis.browser = Object.assign({}, chrome, { tabs: Object.assign({}, chrome.tabs) });` });
+const viaBrowser = (await twoRoots.run(`browser.tabs.create({ url: 'chrome://newtab' })`)).id;
+assert.equal(await twoRoots.run(`Promise.all([chrome.tabs.get(${viaBrowser}), browser.tabs.get(${viaBrowser})]).then(ts => ts.map(t => t.url).join())`),
+             'chrome://newtab/,chrome://newtab/');
+assert.equal(twoRoots.run('opened.join()'), 'about:blank');
 
 console.log('extension compat shim: all checks passed');
 // The relay's message ports stay open, and would keep the process alive.
