@@ -29,8 +29,9 @@
 //
 //  Measured too, and handled below: a key the page leaves unhandled goes on to NSApp.sendEvent,
 //  which hands it to the key window (the person's text view typed it; Cmd-letters fired menu
-//  items); a right press makes WebKit open a native context menu whose tracking loop holds the
-//  main thread until dismissed; and a plain mouseMoved never reaches the page (see mouse()).
+//  items); a right press or Control-click makes WebKit open a native context menu whose tracking
+//  loop holds the main thread until dismissed; and a plain mouseMoved never reaches the page (see
+//  mouse()).
 //
 
 import Foundation
@@ -51,7 +52,7 @@ enum DebuggerProtocol {
             case "Page.captureScreenshot": return try await screenshot(params, view)
             case "Page.getFrameTree": return try await frameTree(view)
             case "Runtime.evaluate": return try await evaluate(params, view)
-            case "Input.dispatchMouseEvent": try mouse(params, view)
+            case "Input.dispatchMouseEvent": try await mouse(params, view)
             case "Input.dispatchKeyEvent": try key(params, view)
             case "Input.insertText": view.insertText(params["text"] as? String ?? "")
             case "Page.enable", "Runtime.enable", "Network.enable", "Network.disable", "Network.setBypassServiceWorker",
@@ -99,11 +100,17 @@ enum DebuggerProtocol {
         if let clip = params["clip"] as? [String: Any] {
             // Chrome's clip is in document CSS px; the snapshot rect is in the view's points.
             let scroll = try await view.callAsyncJavaScript("return [scrollX, scrollY]", contentWorld: world) as? [Double] ?? [0, 0]
-            let zoom = view.pageZoom
-            configuration.rect = CGRect(x: (number(clip["x"]) - scroll[0]) * zoom, y: (number(clip["y"]) - scroll[1]) * zoom,
-                                        width: number(clip["width"]) * zoom, height: number(clip["height"]) * zoom)
-            // In points; the image comes back at the backing scale, as Chrome's at devicePixelRatio.
-            configuration.snapshotWidth = NSNumber(value: configuration.rect.width * number(clip["scale"] ?? 1))
+            let origin = viewPoint(number(clip["x"]) - scroll[0], number(clip["y"]) - scroll[1], view)
+            let scale = view.pageZoom * view.magnification
+            let rect = CGRect(x: origin.x, y: origin.y, width: number(clip["width"]) * scale, height: number(clip["height"]) * scale)
+                .intersection(view.bounds)
+            guard !rect.isNull, rect.width >= 1, rect.height >= 1 else {
+                throw DebuggerProtocolError(code: -32000, message: "Unable to capture screenshot")
+            }
+            configuration.rect = rect
+            // In points; the image comes back at the backing scale, as Chrome's at devicePixelRatio,
+            // which pinch magnification leaves alone.
+            configuration.snapshotWidth = NSNumber(value: rect.width / view.magnification * number(clip["scale"] ?? 1))
         }
         let image = try await view.takeSnapshot(configuration: configuration)
         let jpeg = params["format"] as? String == "jpeg"
@@ -127,13 +134,13 @@ enum DebuggerProtocol {
 
     // MARK: - Input
 
-    private static func mouse(_ params: [String: Any], _ view: WKWebView) throws {
-        let zoom = view.pageZoom
-        // CSS px times page zoom are view points; convert(_:to: nil) flips and places them in the window.
-        let point = view.convert(NSPoint(x: number(params["x"]) * zoom, y: number(params["y"]) * zoom), to: nil)
+    private static func mouse(_ params: [String: Any], _ view: WKWebView) async throws {
+        // convert(_:to: nil) flips the view point and places it in the window.
+        let point = view.convert(viewPoint(number(params["x"]), number(params["y"]), view), to: nil)
         let flags = modifiers(params)
         if params["type"] as? String == "mouseWheel" {
-            return try wheel(at: point, dx: number(params["deltaX"]) * zoom, dy: number(params["deltaY"]) * zoom, flags, view)
+            let scale = view.pageZoom * view.magnification
+            return try wheel(at: point, dx: number(params["deltaX"]) * scale, dy: number(params["deltaY"]) * scale, flags, view)
         }
         let button = buttons[params["button"] as? String ?? "none"]
         let kind: NSEvent.EventType? = switch params["type"] as? String {
@@ -146,20 +153,34 @@ enum DebuggerProtocol {
         case "mouseMoved": button?.dragged ?? .leftMouseDragged
         default: nil
         }
-        let pressed = kind == button?.down
-        // WebKit sends no click for a press counted zero.
-        let clicks = kind == button?.down || kind == button?.up ? max(1, params["clickCount"] as? Int ?? 1) : 0
+        // CDP's clickCount defaults to 0, and WebKit fires no click for a press counted 0.
         guard let kind, let event = NSEvent.mouseEvent(
             with: kind, location: point, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
-            windowNumber: view.window?.windowNumber ?? 0, context: nil, eventNumber: 0, clickCount: clicks, pressure: pressed ? 1 : 0)
+            windowNumber: view.window?.windowNumber ?? 0, context: nil, eventNumber: 0,
+            clickCount: max(0, params["clickCount"] as? Int ?? 0), pressure: kind == button?.down ? 1 : 0)
         else { throw invalidParameters }
-        switch kind {
+        if kind == .rightMouseDown || (kind == .leftMouseDown && flags.contains(.control)) {
+            await pressOpeningMenu(event, view)
+        } else {
+            send(event, to: view)
+        }
+    }
+
+    /// CSS px of the viewport to view points, as DevPick measures them: page zoom times pinch
+    /// magnification, below the top inset a mini window's page scrolls under.
+    private static func viewPoint(_ x: Double, _ y: Double, _ view: WKWebView) -> NSPoint {
+        let scale = view.pageZoom * view.magnification
+        var top = 0.0
+        if #available(macOS 26, *) { top = view.obscuredContentInsets.top }
+        return NSPoint(x: x * scale, y: y * scale + top)
+    }
+
+    private static func send(_ event: NSEvent, to view: WKWebView) {
+        switch event.type {
         case .leftMouseDown: view.mouseDown(with: event)
         case .leftMouseUp: view.mouseUp(with: event)
         case .leftMouseDragged: view.mouseDragged(with: event)
-        case .rightMouseDown:
-            menuDeadline = Date() + 2
-            view.rightMouseDown(with: event)
+        case .rightMouseDown: view.rightMouseDown(with: event)
         case .rightMouseUp: view.rightMouseUp(with: event)
         case .rightMouseDragged: view.rightMouseDragged(with: event)
         case .otherMouseDown: view.otherMouseDown(with: event)
@@ -174,6 +195,42 @@ enum DebuggerProtocol {
         "right": (.rightMouseDown, .rightMouseUp, .rightMouseDragged),
         "middle": (.otherMouseDown, .otherMouseUp, .otherMouseDragged),
     ]
+
+    /// A right press or Control-click, after which WebKit opens its context menu unless the page
+    /// prevents contextmenu. The menu guard is armed only until the page has handled the press, at
+    /// most 500 ms, so it never closes a menu of the person's; the press returns once it is off
+    /// and any menu it caught has closed.
+    private static func pressOpeningMenu(_ event: NSEvent, _ view: WKWebView) async {
+        let fired: Bool? = await withCheckedContinuation { done in
+            // Sent before the press, so the page listens by the time the press arrives.
+            view.callAsyncJavaScript(watchContextMenu, arguments: [:], in: nil, in: world) {
+                done.resume(returning: (try? $0.get()) as? Bool)
+            }
+            menuDeadline = Date() + 0.5
+            send(event, to: view)
+        }
+        var handled = fired == false
+        if fired == true {
+            // The page finished handling the press before this runs, so defaultPrevented is final.
+            handled = (try? await view.callAsyncJavaScript("return nookContextMenu.defaultPrevented", contentWorld: world)) as? Bool == true
+        }
+        // No contextmenu came, or the page prevented it: WebKit opens no menu.
+        if handled { menuDeadline = .distantPast }
+        // WebKit drops mouse events while its menu is up, so the press ends once that menu has closed.
+        let limit = Date() + 2
+        while Date() < menuDeadline || closingMenu != nil, Date() < limit {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    /// True once the page has dispatched contextmenu, false when none came within 500 ms.
+    private static let watchContextMenu = #"""
+        return await new Promise(resolve => {
+          const seen = e => { clearTimeout(timer); removeEventListener('contextmenu', seen, true); window.nookContextMenu = e; resolve(true); };
+          const timer = setTimeout(() => { removeEventListener('contextmenu', seen, true); resolve(false); }, 500);
+          addEventListener('contextmenu', seen, true);
+        });
+        """#
 
     /// NSEvent has no wheel constructor, so this goes through CGEvent. A windowless event reports
     /// its screen location as locationInWindow, which is what WebKit reads, so the window point
@@ -239,8 +296,10 @@ enum DebuggerProtocol {
 
     /// The last key-downs made here, so the monitor below can tell them from the person's.
     private static var sentKeys: [NSEvent] = []
-    /// Until when a context menu that starts tracking belongs to a right press made here.
+    /// Until when a context menu that starts tracking belongs to a press made here.
     private static var menuDeadline = Date.distantPast
+    /// That menu, from when it is cancelled until it has closed.
+    private static var closingMenu: NSMenu?
 
     private static let guards: Void = {
         // A key the page leaves unhandled comes back through NSApp.sendEvent, to the person's key
@@ -248,12 +307,19 @@ enum DebuggerProtocol {
         _ = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             sentKeys.contains { $0 === event } ? nil : event
         }
-        _ = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { note in
+        _ = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { note in
             MainActor.assumeIsolated {
                 guard Date() < menuDeadline, let menu = note.object as? NSMenu else { return }
                 menuDeadline = .distantPast
-                // Cancelled from inside this notification the menu stays up; a turn later it closes.
-                DispatchQueue.main.async { menu.cancelTrackingWithoutAnimation() }
+                closingMenu = menu
+                // Cancelled now, or on the next main-queue turn, the menu can stay up; from inside
+                // its own tracking loop it closes.
+                menu.perform(#selector(NSMenu.cancelTrackingWithoutAnimation), with: nil, afterDelay: 0, inModes: [.eventTracking])
+            }
+        }
+        _ = NotificationCenter.default.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: nil) { note in
+            MainActor.assumeIsolated {
+                if note.object as? NSMenu === closingMenu { closingMenu = nil }
             }
         }
     }()
@@ -299,33 +365,39 @@ enum DebuggerProtocol {
           value = (0, eval)(expression);
         } catch (e) {
           // CSP refusing eval, or in replMode code eval cannot parse (top-level await, return): no
-          // code ran, so it runs again as an async function. `throw 0` first parses it all and runs none.
+          // code ran, so it runs again as an async function. CSP refuses the Function constructor
+          // too, which a page does not replace; `throw 0` first parses it all and runs none.
+          const cspRefuses = () => { try { new ((() => {}).constructor)(''); } catch (p) { return p instanceof EvalError; } };
           const unparsed = () => { try { (0, eval)('throw 0;\n' + expression); } catch (p) { return p instanceof SyntaxError; } };
-          if (e instanceof EvalError || (replMode && e instanceof SyntaxError && unparsed())) return {retry: true, ...failure(e)};
+          if ((e instanceof EvalError && cspRefuses()) || (replMode && e instanceof SyntaxError && unparsed())) return {retry: true, ...failure(e)};
           return failure(e);
         }
         try { return plain(awaitPromise ? await value : value); } catch (e) { return failure(e); }
         """#
 
     /// The code as an async function body that returns its completion value: `return (…)` around
-    /// the last expression statement, ahead of a tail of `break label` and closing braces like the
-    /// block the extension wraps code in. The longest such expression wins, so a line continuing
-    /// the one above stays in it. Null when the code is no async function body at all.
+    /// the last expression statement, ahead of a `break label` and the braces closing its block, as
+    /// in the block the extension wraps code in. A statement that cannot be an expression statement
+    /// (a block, function or class declaration) is never wrapped, and braces closing a loop or block
+    /// are not a tail, so a trailing loop runs whole. The longest such expression wins, so a line
+    /// continuing the one above stays in it. Null when the code is no async function body at all.
     private static let rewrite = #"""
         const AsyncFunction = (async () => {}).constructor;
         const parses = body => { try { new AsyncFunction(body); return true; } catch { return false; } };
         if (!parses(code)) return null;
-        const tail = /^[\s;]*(break\s+[\w$]+[\s;]*)?(\}[\s;]*)*$/;
+        const tail = /^[\s;]*(break\s+[\w$]+[\s;]*(\}[\s;]*)*)?$/;
+        const declaration = /^(\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*(\{|function\b|async\s+function\b|class\b|let\s*\[)/;
         // shortcut: 300 parses at most; past that, long code returns undefined instead of its last value.
         let tries = 300;
-        for (let end = code.search(/[\s;]*(break\s+[\w$]+[\s;]*)?(\}[\s;]*)*$/); end <= code.length && tries > 0; end++) {
+        for (let end = code.search(/[\s;]*(break\s+[\w$]+[\s;]*(\}[\s;]*)*)?$/); end <= code.length && tries > 0; end++) {
           if (!tail.test(code.slice(end))) continue;
           let best = null;
           for (let i = end; i >= 0 && tries > 0; i--) {
             if (i > 0 && !';{}\n'.includes(code[i - 1])) continue;
             tries--;
-            const body = `${code.slice(0, i)}return (${code.slice(i, end)}\n)${code.slice(end)}`;
-            if (parses(body)) best = body; else if (best) break;
+            const statement = code.slice(i, end);
+            const body = `${code.slice(0, i)}return (${statement}\n)${code.slice(end)}`;
+            if (!declaration.test(statement) && parses(body)) best = body; else if (best) break;
           }
           if (best) return best;
         }

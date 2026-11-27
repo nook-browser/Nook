@@ -60,13 +60,15 @@ struct DebuggerProtocolCheck {
           #target { position: absolute; left: 40px; top: 500px; width: 120px; height: 60px; background: #c00; border: 0 }
           #mark { position: absolute; left: 300px; top: 450px; width: 200px; height: 100px; background: #00c }
           #field { position: absolute; left: 40px; top: 600px; width: 200px; height: 24px }
+          #quiet { position: absolute; left: 300px; top: 600px; width: 100px; height: 40px; background: #0c0 }
         </style>
         <button id=target>target</button>
         <div id=mark></div>
+        <div id=quiet oncontextmenu="event.preventDefault()"></div>
         <form onsubmit="event.preventDefault(); log.push(['submit'])"><input id=field></form>
         <script>
           window.log = [];
-          for (const type of ['click', 'mousemove', 'contextmenu', 'keydown', 'input', 'wheel'])
+          for (const type of ['click', 'mousedown', 'mouseup', 'mousemove', 'contextmenu', 'keydown', 'input', 'wheel'])
             addEventListener(type, e => log.push([type, e.target.id, e.isTrusted, e.clientX, e.clientY, e.key]), true);
         </script>
         """
@@ -130,6 +132,7 @@ struct DebuggerProtocolCheck {
 
         await routing(panel: web, hidden: hidden, person: person, text: text)
         await clickLandsAtCSSPoint(web)
+        await personsMenuStaysOpen(web, text: text)
         await typesIntoFocusedInput(web)
         await insertTextFillsValue(web)
         await screenshotNotBlank(web)
@@ -168,26 +171,64 @@ struct DebuggerProtocolCheck {
 
     @MainActor static func clickLandsAtCSSPoint(_ web: WKWebView) async {
         web.pageZoom = 1.25
-        await js("document.activeElement.blur(); scrollTo(0, 400); log.length = 0", web)
-        await expect("scrollY == 400 && innerWidth == 640", web, "zoom and scroll did not apply")
-        let hit = await js("return document.elementFromPoint(100, 130).id", web) as? String
-        precondition(hit == "target", "elementFromPoint(100, 130) is \(hit ?? "nil")")
-        await click(100, 130, web)
-        await expect("log.some(e => e[0] == 'mousemove' && e[2] && Math.abs(e[3] - 100) <= 1 && Math.abs(e[4] - 130) <= 1)",
-                     web, "no trusted mousemove at (100, 130)")
-        await expect("log.some(e => e[0] == 'click' && e[1] == 'target' && e[2] && Math.abs(e[3] - 100) <= 1 && Math.abs(e[4] - 130) <= 1)",
-                     web, "the click did not land on #target at (100, 130)")
-
-        // A right press reaches the page; the native menu WebKit then opens must not stay up.
-        await click(100, 130, button: "right", web)
-        await expect("log.some(e => e[0] == 'contextmenu' && e[1] == 'target' && e[2])", web, "no trusted contextmenu")
-
+        // Page zoom alone, then with pinch magnification and a mini window's top inset.
+        for (magnification, inset) in [(1.0, 0.0), (1.3, 0.0), (1.0, 60.0), (1.3, 60.0)] {
+            let setup = "magnification \(magnification), inset \(inset)"
+            web.magnification = magnification
+            if #available(macOS 26, *) { web.obscuredContentInsets = NSEdgeInsets(top: inset, left: 0, bottom: 0, right: 0) }
+            await js("document.activeElement.blur(); scrollTo(0, 400); log.length = 0", web)
+            await expect("scrollY == 400", web, "scroll at \(setup)")
+            let hit = await js("return document.elementFromPoint(100, 130).id", web) as? String
+            precondition(hit == "target", "elementFromPoint(100, 130) is \(hit ?? "nil") at \(setup)")
+            await click(100, 130, web)
+            await expect("log.some(e => e[0] == 'mousemove' && e[2] && Math.abs(e[3] - 100) <= 1 && Math.abs(e[4] - 130) <= 1)",
+                         web, "no trusted mousemove at (100, 130) at \(setup)")
+            await expect("log.some(e => e[0] == 'click' && e[1] == 'target' && e[2] && Math.abs(e[3] - 100) <= 1 && Math.abs(e[4] - 130) <= 1)",
+                         web, "the click did not land on #target at (100, 130) at \(setup)")
+        }
         _ = await cdp("Input.dispatchMouseEvent", ["type": "mouseWheel", "x": 100, "y": 130, "deltaX": 0, "deltaY": 200], web)
         // WebKit scrolls first, so the wheel event targets what is under the point afterwards.
         await expect("log.some(e => e[0] == 'wheel' && e[2]) && Math.abs(scrollY - 600) <= 2", web,
-                     "the wheel did not scroll 200 CSS px")
-        await js("scrollTo(0, 400)", web)
+                     "the wheel did not scroll 200 CSS px at magnification 1.3, inset 60")
+        web.magnification = 1
+        if #available(macOS 26, *) { web.obscuredContentInsets = NSEdgeInsets() }
+        await js("scrollTo(0, 400); log.length = 0", web)
         await expect("scrollY == 400", web, "scroll back")
+
+        // Without clickCount, which CDP defaults to 0, a press and release are no click.
+        for type in ["mousePressed", "mouseReleased"] {
+            _ = await cdp("Input.dispatchMouseEvent", ["type": type, "x": 100, "y": 130, "button": "left"], web)
+        }
+        await expect("log.some(e => e[0] == 'mouseup' && e[1] == 'target')", web, "no mouseup")
+        await pause(0.2)
+        let clicked = await js("return log.some(e => e[0] == 'click')", web) as? Bool
+        precondition(clicked == false, "a press counted 0 clicked")
+
+        // A right press and a Control-click reach the page; the menu WebKit then opens must not stay up.
+        await click(100, 130, button: "right", web)
+        await expect("log.some(e => e[0] == 'contextmenu' && e[1] == 'target' && e[2])", web, "no trusted contextmenu")
+        await js("log.length = 0", web)
+        await click(100, 130, modifiers: 2, web)
+        await expect("log.some(e => e[0] == 'contextmenu' && e[1] == 'target' && e[2])", web, "no contextmenu on Control-click")
+    }
+
+    /// The menu guard is off as soon as the page has handled a right press itself: the press
+    /// returns at once, and a menu the app opens 100 ms later stays open.
+    @MainActor static func personsMenuStaysOpen(_ web: WKWebView, text: NSTextView) async {
+        await js("log.length = 0", web)
+        let pressed = Date()
+        await click(350, 220, button: "right", web)
+        let took = Date().timeIntervalSince(pressed)
+        precondition(took < 0.4, "a right press the page prevented held the guard \(took) s")
+        await expect("log.some(e => e[0] == 'contextmenu' && e[1] == 'quiet' && e[2])", web, "no contextmenu on #quiet")
+        await pause(0.1)
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Person's menu", action: nil, keyEquivalent: "")
+        menu.perform(#selector(NSMenu.cancelTracking), with: nil, afterDelay: 0.4, inModes: [.eventTracking])
+        let opened = Date()
+        menu.popUp(positioning: nil, at: .zero, in: text)
+        let open = Date().timeIntervalSince(opened)
+        precondition(open >= 0.35, "the person's menu closed after \(open) s")
     }
 
     @MainActor static func typesIntoFocusedInput(_ web: WKWebView) async {
@@ -219,14 +260,27 @@ struct DebuggerProtocolCheck {
         }
         precondition(colors.count > 1, "the background page captured blank")
 
-        // clip is in document CSS px (the extension sends scrollX/scrollY); #mark covers it.
+        // clip is in document CSS px (the extension sends scrollX/scrollY); #mark covers it. Also
+        // with pinch magnification and a top inset, which leave devicePixelRatio alone.
         let ratio = await js("return devicePixelRatio", web) as! Double
-        let clipped = image(await cdp("Page.captureScreenshot", [
-            "format": "png", "clip": ["x": 320, "y": 470, "width": 100, "height": 50, "scale": 0.5]], web))
-        precondition(abs(Double(clipped.pixelsWide) - 100 * ratio * 0.5) <= 1 && abs(Double(clipped.pixelsHigh) - 50 * ratio * 0.5) <= 1,
-                     "clip is \(clipped.pixelsWide)x\(clipped.pixelsHigh), expected 100x50 CSS px at \(ratio) x 0.5")
-        let center = pixel(clipped, clipped.pixelsWide / 2, clipped.pixelsHigh / 2)
-        precondition(center[0] < 60 && center[2] > 150, "clip missed #mark: \(center)")
+        for (magnification, inset) in [(1.0, 0.0), (1.3, 60.0)] {
+            web.magnification = magnification
+            if #available(macOS 26, *) { web.obscuredContentInsets = NSEdgeInsets(top: inset, left: 0, bottom: 0, right: 0) }
+            await js("scrollTo(0, 400)", web)
+            await expect("scrollY == 400", web, "scroll")
+            let clipped = image(await cdp("Page.captureScreenshot", [
+                "format": "png", "clip": ["x": 320, "y": 470, "width": 100, "height": 50, "scale": 0.5]], web))
+            precondition(abs(Double(clipped.pixelsWide) - 100 * ratio * 0.5) <= 1 && abs(Double(clipped.pixelsHigh) - 50 * ratio * 0.5) <= 1,
+                         "clip is \(clipped.pixelsWide)x\(clipped.pixelsHigh), expected 100x50 CSS px at \(ratio) x 0.5, magnification \(magnification)")
+            let center = pixel(clipped, clipped.pixelsWide / 2, clipped.pixelsHigh / 2)
+            precondition(center[0] < 60 && center[2] > 150, "clip missed #mark at magnification \(magnification): \(center)")
+        }
+        web.magnification = 1
+        if #available(macOS 26, *) { web.obscuredContentInsets = NSEdgeInsets() }
+        // A clip past the viewport's right edge keeps only what is on screen.
+        let edge = image(await cdp("Page.captureScreenshot", [
+            "format": "png", "clip": ["x": 640 - 50, "y": 420, "width": 100, "height": 50, "scale": 1]], web))
+        precondition(abs(Double(edge.pixelsWide) - 50 * ratio) <= 1, "edge clip is \(edge.pixelsWide) px wide")
 
         let jpeg = await cdp("Page.captureScreenshot", ["format": "jpeg", "quality": 50], web)
         precondition(Data(base64Encoded: jpeg["data"] as! String)!.starts(with: [0xFF, 0xD8]), "not a JPEG")
@@ -262,6 +316,18 @@ struct DebuggerProtocolCheck {
         precondition(exception(parse)["className"] as? String == "SyntaxError", "\(parse)")
         let runs = await js("return runs", web) as? Int
         precondition(runs == 1, "code ran \(runs ?? 0) times")
+        // An EvalError the code throws, or a page's own eval throws, is no CSP refusal either.
+        let thrownEval = await evaluate("window.evalRuns = (window.evalRuns || 0) + 1; throw new EvalError('x')")
+        precondition(exception(thrownEval)["className"] as? String == "EvalError", "\(thrownEval)")
+        await js("window.realEval = eval; window.eval = c => { realEval(c); throw new EvalError('page'); }", web)
+        _ = await evaluate("window.evalRuns++")
+        await js("window.eval = realEval", web)
+        let evalRuns = await js("return evalRuns", web) as? Int
+        precondition(evalRuns == 2, "code ran \(evalRuns ?? 0) times for 2 evaluations")
+        // A trailing loop in an async function body runs whole.
+        _ = await evaluate("await 0;\nwindow.w = 0;\nwhile (w < 3) {\n  w++\n}", await: true, repl: true)
+        let w = await js("return w", web) as? Int
+        precondition(w == 3, "the trailing while loop ran to \(w ?? 0)")
 
         r = result(await evaluate("undefined"))
         precondition(r["type"] as? String == "undefined" && r["value"] == nil, "\(r)")
@@ -288,6 +354,14 @@ struct DebuggerProtocolCheck {
         precondition(r["value"] as? Int == 21, "under CSP: \(r)")
         r = result(await evaluate(wrap("await Promise.resolve(5)"), await: true, repl: true, in: strict))
         precondition(r["value"] as? Int == 5, "under CSP with await: \(r)")
+        // A trailing loop runs every iteration; a trailing function declaration stays one.
+        _ = await evaluate("window.loops = 0; for (const n of [1, 2, 3]) {\n  loops += n\n}", in: strict)
+        let loops = await js("return loops", strict) as? Int
+        precondition(loops == 6, "under CSP the trailing for loop summed \(loops ?? 0)")
+        let declared = await evaluate("window.callSeven = () => seven();\nfunction seven() {\n  7\n}", in: strict)
+        precondition(declared["exceptionDetails"] == nil, "\(declared)")
+        r = result(await evaluate("callSeven()", in: strict))
+        precondition(r["type"] as? String == "undefined", "the declared function returns \(r)")
     }
 
     @MainActor static func unknownMethod(_ web: WKWebView) async {
@@ -359,10 +433,11 @@ struct DebuggerProtocolCheck {
         preconditionFailure("\(what); page log: \(log)")
     }
 
-    @MainActor static func click(_ x: Double, _ y: Double, button: String = "left", _ view: WKWebView) async {
+    @MainActor static func click(_ x: Double, _ y: Double, button: String = "left", modifiers: Int = 0, _ view: WKWebView) async {
         _ = await cdp("Input.dispatchMouseEvent", ["type": "mouseMoved", "x": x, "y": y, "button": "none"], view)
         for type in ["mousePressed", "mouseReleased"] {
-            _ = await cdp("Input.dispatchMouseEvent", ["type": type, "x": x, "y": y, "button": button, "clickCount": 1], view)
+            _ = await cdp("Input.dispatchMouseEvent", ["type": type, "x": x, "y": y, "button": button, "clickCount": 1,
+                                                       "modifiers": modifiers], view)
         }
     }
 
