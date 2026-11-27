@@ -29,12 +29,16 @@ extension ExtensionManager {
     /// extension is disabled or removed. Verified for MV2 and MV3: MAIN world -> ISOLATED world
     /// -> background -> reply round trip works.
     ///
-    /// Trust note: the background receives these on `runtime.onMessage` as if from its own
-    /// content script, not on `onMessageExternal`. Any script on a listed origin can therefore
-    /// send them. Exposure is limited to the sane scheme and host patterns the extension itself
-    /// declared as externally connectable. In a store build the bridge wraps the page's message, and
-    /// the compat shim hands it to the extension's `onMessageExternal` listeners, with a web page's
-    /// sender, when it has one (`scripts/extension-compat/shim.js`).
+    /// Trust note: any script on a listed origin can send these. Exposure is limited to the sane
+    /// scheme and host patterns the extension itself declared as externally connectable.
+    /// - Without the compat shim, the background receives them on `runtime.onMessage` as if from
+    ///   its own content script, stamped `sender: "page"`.
+    /// - With it (a store build), the bridge wraps the page's message and the shim
+    ///   (`scripts/extension-compat/shim.js`) takes the wrapper as a page's only when the sender's
+    ///   own address matches the bridge's `matches`. A context of the extension with
+    ///   `onMessageExternal` listeners gives it to them, with a web page's sender; one with none
+    ///   gives its `onMessage` listeners the stamped message. A wrapper from any other address is
+    ///   the content script's own message, delivered on `onMessage` as sent.
     nonisolated static func externallyConnectablePolyfill(runtimeId: String) -> String {
         let runtimeIdLiteral = (try? JSONSerialization.data(withJSONObject: runtimeId, options: [.fragmentsAllowed]))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "null"
@@ -659,8 +663,8 @@ extension ExtensionManager {
                     }
                 } catch (_) {}
                 var bridgePorts = Object.create(null);
-                // A store build has Nook's compat shim in its background, which unwraps the page's message.
-                var wrapForShim = \(store != nil);
+                // A store build that got Nook's compat shim unwraps the page's message in its background.
+                var wrapForShim = \(store != nil && Self.compatShim != nil);
 
                 function currentRuntimeId() {
                     try {

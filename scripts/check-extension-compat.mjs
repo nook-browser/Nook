@@ -1251,10 +1251,15 @@ function fromPage(shim, message, sender = claudeSender) {
       setTimeout(() => done('still open'), 200);
     })`);
 }
+// The package as Nook patches it: the bridge is the content script entry that holds nook_bridge.js, on the patterns
+// Nook accepted, beside the extension's own content scripts.
+const bridgeOn = patterns => `{ const manifest = chrome.runtime.getManifest; chrome.runtime.getManifest = () => Object.assign(manifest(), { content_scripts: [
+  { js: ['nook_compat.js', 'content.js'], matches: ['<all_urls>'] },
+  { all_frames: true, js: ['nook_bridge.js'], matches: ${JSON.stringify(patterns)}, run_at: 'document_start' }] }); }`;
 // A worker in which the shim rewires runtime.onMessage twice already: for its own question, and for the offscreen tab.
-const backgroundWith = (extra = '') => load('chrome', 'extension', { permissions: ['offscreen'], globals: dom, before: `
+const backgroundWith = (extra = '', patterns = ['https://claude.ai/*', 'https://*.claude.com/*']) => load('chrome', 'extension', { permissions: ['offscreen'], globals: dom, before: `
   globalThis.registration = {};
-  globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };` + extra });
+  globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };` + bridgeOn(patterns) + extra });
 // pageMessageReachesOnMessageExternal: the extension's onMessageExternal listeners get the page's message as the page
 // sent it, with a web page's sender: no extension id, and the page's origin. Its onMessage listeners hear nothing.
 const outside = backgroundWith();
@@ -1269,9 +1274,9 @@ assert.equal(outside.run('JSON.stringify(got[0].sender)'),
              '{"tab":{"id":14,"windowId":1,"url":"https://claude.ai/login"},"frameId":0,"documentId":"doc-9","url":"https://claude.ai/login","origin":"https://claude.ai"}');
 assert.equal(outside.run(`'id' in got[0].sender`), false);
 assert.equal(outside.run('own.length + " " + replies.length'), '0 1');
-// An origin WebKit gives is kept: a frame at about:blank has its parent's.
-await fromPage(outside, { type: 'framed' }, `{ id: 'abc', url: 'about:blank', origin: 'https://claude.ai', frameId: 3, tab: { id: 14 } }`);
-assert.equal(outside.run('JSON.stringify(got[1].sender)'), '{"tab":{"id":14},"frameId":3,"url":"about:blank","origin":"https://claude.ai"}');
+// An origin WebKit gives is kept: a sandboxed frame's is opaque.
+await fromPage(outside, { type: 'framed' }, `{ id: 'abc', url: 'https://claude.ai/sandboxed', origin: 'null', frameId: 3, tab: { id: 14 } }`);
+assert.equal(outside.run('JSON.stringify(got[1].sender)'), '{"tab":{"id":14},"frameId":3,"url":"https://claude.ai/sandboxed","origin":"null"}');
 // A string, a number, and an object shaped like Nook's wrapper each arrive as the page sent them.
 await fromPage(outside, 'hello');
 await fromPage(outside, 42);
@@ -1343,7 +1348,7 @@ twoNames.run(`globalThis.calls = 0; browser.runtime.onMessageExternal.addListene
   globalThis.own = []; browser.runtime.onMessage.addListener(m => { own.push(m); });`);
 assert.equal(await fromPage(twoNames, { type: 'both' }), '"both"');
 assert.equal(twoNames.run('calls + " " + own.length + " " + chrome.runtime.onMessageExternal.hasListeners()'), '1 0 true');
-const extensionPage = load('chrome', 'extension');
+const extensionPage = load('chrome', 'extension', { before: bridgeOn(['https://claude.ai/*']) });
 extensionPage.run(`globalThis.own = []; chrome.runtime.onMessage.addListener(m => { own.push(m); });`);
 assert.equal(await fromPage(extensionPage, { type: 'seen' }), undefined);
 assert.equal(extensionPage.run('JSON.stringify(own)'), '[{"type":"seen","sender":"page","version":"1.2"}]');
@@ -1352,6 +1357,69 @@ assert.equal(extensionPage.run('JSON.stringify(own)'), '[{"type":"seen","sender"
 assert.equal(extensionPage.run(`globalThis.ext = () => {}; const before = chrome.runtime.onMessage.count();
   chrome.runtime.onMessageExternal.addListener(ext); const during = chrome.runtime.onMessage.count();
   chrome.runtime.onMessageExternal.removeListener(ext); before + ' ' + during + ' ' + chrome.runtime.onMessage.count()`), '1 2 1');
+// envelopeFromUnlistedSenderIsNotExternal: any content script of the extension can send an object shaped like the
+// bridge's wrapper, and many forward what a page posts. A message is a page's only from an address the bridge runs on;
+// from anywhere else it is the content script's own, and the onMessage listeners hear it as it was sent, as in Chrome.
+const forwarded = backgroundWith();
+forwarded.run(`globalThis.own = []; chrome.runtime.onMessage.addListener(m => { own.push(m); });
+  globalThis.got = []; chrome.runtime.onMessageExternal.addListener((m, s, reply) => { got.push(m); reply('external'); });`);
+const contentAt = (url, tabUrl = url) => `{ id: 'abc', url: '${url}', frameId: 0, tab: { id: 5, url: '${tabUrl}' } }`;
+assert.equal(await fromPage(forwarded, { type: 'token', value: 't' }, contentAt('https://evil.test/')), undefined);
+assert.equal(forwarded.run('got.length + " " + JSON.stringify(own)'), '0 [{"__nookExternalMessage":1,"message":{"type":"token","value":"t"}}]');
+// The same with no onMessageExternal listener: not stamped as the page's either.
+const forwardedAlone = backgroundWith();
+forwardedAlone.run(`globalThis.own = []; chrome.runtime.onMessage.addListener(m => { own.push(m); });`);
+await fromPage(forwardedAlone, { type: 'x' }, contentAt('https://evil.test/'));
+assert.equal(forwardedAlone.run('JSON.stringify(own)'), '[{"__nookExternalMessage":1,"message":{"type":"x"}}]');
+// envelopeFromListedFrameIsExternal: the frame's own address decides, not the tab's. A listed frame in an unlisted tab is
+// a page; an unlisted frame in a listed tab is not.
+forwarded.run('own.length = 0');
+assert.equal(await fromPage(forwarded, { type: 'framed' }, contentAt('https://claude.ai/embed', 'https://news.test/')), '"external"');
+assert.equal(forwarded.run('JSON.stringify(got) + " " + own.length'), '[{"type":"framed"}] 0');
+assert.equal(await fromPage(forwarded, { type: 'ad' }, contentAt('https://ads.test/frame', 'https://claude.ai/login')), undefined);
+assert.equal(forwarded.run('got.length + " " + JSON.stringify(own)'), '1 [{"__nookExternalMessage":1,"message":{"type":"ad"}}]');
+// matchPatternCases: Chrome's match patterns, by scheme, host with or without a leading `*.`, port, and path with query
+// as a glob. A pattern the shim cannot read matches nothing.
+const patternCases = {
+    'https://claude.ai/*': { 'https://claude.ai/login': true, 'https://claude.ai': true, 'https://claude.ai/a?b=1#c': true, 'https://claude.ai:8443/x': true,
+                             'http://claude.ai/login': false, 'https://www.claude.ai/': false, 'https://claude.ai.evil.test/': false, 'https://evilclaude.ai/': false },
+    'https://*.claude.com/*': { 'https://claude.com/x': true, 'https://a.claude.com/x': true, 'https://a.b.claude.com/': true,
+                                'https://aclaude.com/': false, 'https://claude.com.evil.test/': false, 'http://a.claude.com/': false },
+    '*://claude.ai/path*': { 'http://claude.ai/path': true, 'https://claude.ai/pathway?q=1': true, 'https://claude.ai/other': false, 'ws://claude.ai/path': false },
+    'https://claude.ai/exact': { 'https://claude.ai/exact': true, 'https://claude.ai/exact?x=1': false, 'https://claude.ai/exactly': false },
+    'https://claude.ai/a.c': { 'https://claude.ai/a.c': true, 'https://claude.ai/abc': false },
+    'https://*/*': { 'https://any.test/x': true, 'http://any.test/x': false },
+    'https://CLAUDE.ai/*': { 'https://claude.ai/': true },
+    'http://localhost:3000/*': { 'http://localhost:3000/a': true, 'http://localhost:4000/a': false, 'http://localhost/a': false },
+    'http://localhost:*/*': { 'http://localhost:9/': true, 'http://localhost/': true },
+    'https://claude.ai:443/*': { 'https://claude.ai/': true, 'https://claude.ai:8443/': false },
+    'http://[::1]/*': { 'http://[::1]:8080/x': true, 'http://127.0.0.1/': false },
+    'file:///home/*': { 'file:///home/a': true, 'file:///etc/a': false },
+    '<all_urls>': { 'https://any.test/': true, 'http://a.test:81/b': true, 'webkit-extension://abc/page.html': false, 'about:blank': false },
+    'claude.ai': { 'https://claude.ai/': false },
+    'https://claude.ai': { 'https://claude.ai/': false },
+    'https://*claude.ai/*': { 'https://xclaude.ai/': false, 'https://claude.ai/': false },
+    'https://claude.*/*': { 'https://claude.ai/': false },
+    'chrome://newtab/*': { 'chrome://newtab/': false },
+    '': { 'https://claude.ai/': false },
+};
+const patternMisses = [];
+for (const [pattern, urls] of Object.entries(patternCases)) {
+    const shim = backgroundWith('', [pattern]);
+    shim.run(`globalThis.got = 0; chrome.runtime.onMessageExternal.addListener(() => { got++; });`);
+    for (const [url, external] of Object.entries(urls)) {
+        const before = shim.run('got');
+        await fromPage(shim, 'm', contentAt(url));
+        if ((shim.run('got') > before) !== external) patternMisses.push(`${pattern} ${external ? 'misses' : 'matches'} ${url}`);
+    }
+}
+assert.equal(patternMisses.length + " misses: " + patternMisses.join(" | "), "0 misses: ");
+// The bridge's patterns only: the extension's other content scripts, here on <all_urls>, add no address.
+const bridgeless = load('chrome', 'extension', { before: `{ const manifest = chrome.runtime.getManifest;
+  chrome.runtime.getManifest = () => Object.assign(manifest(), { content_scripts: [{ js: ['content.js'], matches: ['<all_urls>'] }] }); }` });
+bridgeless.run(`globalThis.got = 0; chrome.runtime.onMessageExternal.addListener(() => { got++; });`);
+await fromPage(bridgeless, 'm');
+assert.equal(bridgeless.run('got'), 0);
 
 console.log('extension compat shim: all checks passed');
 // The relay's message ports stay open, and would keep the process alive.

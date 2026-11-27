@@ -303,12 +303,38 @@
   }
 
   // A page listed in externally_connectable messages the extension through Nook's bridge content script, so WebKit
-  // delivers it on runtime.onMessage. Chrome delivers it on onMessageExternal, where Claude 1.0.109 finishes signing in
-  // (measured: its oauth_redirect from claude.ai went unheard, and the page got undefined). The bridge wraps what the
-  // page sent. A context hands it to its own onMessageExternal listeners, with a web page's sender; a context with none
-  // gives its onMessage listeners the message as the bridge stamped it before.
-  var EXTERNAL = '__nookExternalMessage', outside = [], inside = [], routed = null;
-  function wrapped(m) { return !!m && typeof m === 'object' && m[EXTERNAL] === 1; }
+  // delivers it on runtime.onMessage. Chrome delivers it on onMessageExternal, where Claude 1.0.109 listens (measured:
+  // claude.ai's ping reached runtime.onMessage, nothing answered it, and the page got undefined). The bridge wraps what
+  // the page sent. Any content script of the extension can send that shape, and many forward what a page posts, so it
+  // is a page's message only from an address the bridge runs on: a context hands it to its own onMessageExternal
+  // listeners, with a web page's sender, and a context with none gives its onMessage listeners the message as the bridge
+  // stamped it before. From any other address it is the content script's own message, delivered as sent.
+  var EXTERNAL = '__nookExternalMessage', BRIDGE_SCRIPT = 'nook_bridge.js', outside = [], inside = [], routed = null, listedAt = [];
+  // The sender's own address, not its tab's: the bridge runs in every frame of a listed page.
+  function wrapped(m, sender) {
+    var url = sender && sender.url;
+    return !!m && typeof m === 'object' && m[EXTERNAL] === 1 && typeof url === 'string' &&
+      listedAt.some(function (pattern) { return matchesPattern(pattern, url); });
+  }
+  // Chrome's match pattern: scheme, host with an optional leading `*.`, an optional port, then path and query as a glob.
+  // A pattern it cannot read matches nothing.
+  var MATCH = /^(\*|https?|wss?|ftp|file):\/\/(\*|(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*|\[[0-9a-f:.]+\])?(?::(\*|\d+))?(\/.*)$/i;
+  var DEFAULT_PORT = { 'http:': '80', 'https:': '443', 'ws:': '80', 'wss:': '443', 'ftp:': '21' };
+  function matchesPattern(pattern, href) {
+    var u, p = MATCH.exec(String(pattern));
+    try { u = new URL(href); } catch (e) { return false; }
+    if (pattern === '<all_urls>') return /^(https?|wss?|ftp|file):$/.test(u.protocol);
+    if (!p) return false;
+    var scheme = p[1].toLowerCase(), host = (p[2] || '').toLowerCase(), wild = host.indexOf('*.') === 0;
+    if (scheme === '*' ? !/^https?:$/.test(u.protocol) : u.protocol !== scheme + ':') return false;
+    // Only a file address has no host.
+    if (!host !== (scheme === 'file')) return false;
+    var base = wild ? host.slice(2) : host;
+    if (host && host !== '*' && u.hostname !== base && !(wild && u.hostname.slice(-base.length - 1) === '.' + base)) return false;
+    if (p[3] !== undefined && p[3] !== '*' && p[3] !== (u.port || DEFAULT_PORT[u.protocol])) return false;
+    var glob = p[4].split('*').map(function (part) { return part.replace(/[\\^$.+?()[\]{}|]/g, '\\$&'); }).join('.*');
+    return new RegExp('^' + glob + '$').test(u.pathname + u.search);
+  }
   function heard() { return outside.some(function (o) { return o.event.hasListeners(); }); }
   // Chrome's sender for a web page: no extension id, and the page's origin.
   function pageSender(s) {
@@ -320,7 +346,7 @@
   // The shim's onMessage listener for the page's message. It is there only while the context has an onMessageExternal
   // listener: a page of the extension that listens for nothing keeps WebKit's refusal of a message nobody hears.
   function route(m, sender, reply) {
-    if (!wrapped(m) || !heard()) return undefined;
+    if (!wrapped(m, sender) || !heard()) return undefined;
     var answered = false, open = false, from = pageSender(sender);
     function respond(value) { if (answered) return; answered = true; try { reply(value); } catch (e) {} }
     outside.forEach(function (o) {
@@ -346,7 +372,12 @@
     var runtime = root.runtime, onMessage = runtime.onMessage, onExternal = runtime.onMessageExternal;
     if (!inExtensionOrigin || !onMessage || typeof onMessage.addListener !== 'function') return;
     // Read before anything changes: a part that stops halfway would leave the wrapper to the extension's listeners.
-    var version = runtime.getManifest().version || null;
+    var manifest = runtime.getManifest(), version = manifest.version || null;
+    var bridges = (manifest.content_scripts || []).filter(function (c) { return !!c && Array.isArray(c.js) && c.js.indexOf(BRIDGE_SCRIPT) >= 0; });
+    // Without the bridge no page messages the extension this way.
+    if (!bridges.length) return;
+    // The addresses Nook put the bridge on, which it chose from externally_connectable.
+    listedAt = bridges.reduce(function (all, c) { return all.concat(Array.isArray(c.matches) ? c.matches : []); }, []);
     keep.push(runtime);
     // Both names of the namespace may share an event: each event is rewired once.
     if (onExternal && outside.every(function (o) { return o.event !== onExternal; })) {
@@ -366,7 +397,7 @@
     if (!routed) routed = { event: onMessage, add: onMessage.addListener, remove: onMessage.removeListener, on: false };
     rewire(onMessage, function (f, args) {
       var m = args[0];
-      if (!wrapped(m)) return f.apply(this, args);
+      if (!wrapped(m, args[1])) return f.apply(this, args);
       if (heard()) return undefined;
       m = m.message;
       // A sender the page supplied must not win: it could pose as one of the extension's own contexts.
