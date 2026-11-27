@@ -26,7 +26,8 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
     let name = "debugger"
     let permission: String? = "debugger"
 
-    /// The tab with this item id as this extension may drive it; nil when there is none or it may not.
+    /// The tab with this item id as this extension may drive it; nil when there is none or it may not. The one
+    /// place access is decided: called for every command, event and dialog, so it must stay O(1).
     var page: (UUID, WKWebExtensionContext) -> DebuggerPage? = { _, _ in nil }
     /// On while a client is attached to the tab: the app keeps its page loaded where input reaches it.
     var setDriven: (UUID, Bool) -> Void = { _, _ in }
@@ -145,17 +146,20 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
 
     func tabClosed(_ itemID: UUID) { end(itemID, reason: "target_closed") }
 
-    /// An event of the page, for the client that enabled its domain.
+    /// An event of the page, for the client that enabled its domain. Dropped while the app refuses it the page;
+    /// the session stays.
     func pageEvent(_ itemID: UUID, method: String, params: [String: Any]) {
-        guard let session = sessions[itemID] else { return }
+        guard let session = sessions[itemID], let context = session.context, page(itemID, context) != nil else { return }
         event(method, params, in: session, of: itemID)
     }
 
-    /// A JavaScript dialog of the page. True when the client takes it: it enabled `Page`, is told,
-    /// and `respond` waits for its `Page.handleJavaScriptDialog`, or for the session to end.
+    /// A JavaScript dialog of the page. True when the client takes it: it enabled `Page`, the app lets it see the
+    /// page, it is told, and `respond` waits for its `Page.handleJavaScriptDialog`, or for the session to end.
+    /// False leaves the dialog to the browser, and `respond` untouched.
     func interceptDialog(_ itemID: UUID, type: String, message: String, defaultPrompt: String?, url: String,
                          respond: @escaping (Bool, String?) -> Void) -> Bool {
-        guard let session = sessions[itemID], session.domains.contains("Page") else { return false }
+        guard let session = sessions[itemID], session.domains.contains("Page"), let context = session.context,
+              page(itemID, context) != nil else { return false }
         // One left waiting would never be answered, and its page would hang.
         session.pendingDialog?(false, nil)
         session.pendingDialog = respond

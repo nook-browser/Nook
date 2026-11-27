@@ -472,6 +472,19 @@ struct ExtensionCompatBridgeCheck {
         debugger.pageEvent(tab, method: "Network.requestWillBeSent", params: ["requestId": "2"])
         precondition(events.count == 2 && (events[1].args[2] as? [String: Any])?["requestId"] as? String == "1")
 
+        // eventsGatedByAccess: while the app refuses the extension the page, it hears nothing of it, and keeps its session.
+        events = []
+        debugger.pageEvent(tab, method: "Runtime.consoleAPICalled", params: console)
+        precondition(events.count == 1 && events[0].event == "debugger.onEvent")
+        refused = [a.uniqueIdentifier]
+        debugger.pageEvent(tab, method: "Runtime.consoleAPICalled", params: console)
+        // No event and no onDetach.
+        precondition(events.count == 1)
+        precondition(failure(command(handle, "Runtime.evaluate", ["expression": "1"])) == targetClosed)
+        refused = []
+        debugger.pageEvent(tab, method: "Runtime.consoleAPICalled", params: console)
+        precondition(events.count == 2 && events[1].event == "debugger.onEvent" && events[1].args[0] as? String == handle)
+
         // dialogRoundTrip: a client with Page enabled answers the page's dialog.
         var answered: [(accept: Bool, text: String?)] = []
         func dialog(on itemID: UUID = tab) -> Bool {
@@ -486,6 +499,10 @@ struct ExtensionCompatBridgeCheck {
         precondition(failure(command(handle, "Page.handleJavaScriptDialog")) == invalid)
         precondition(failure(command(handle, "Page.enable")) == nil)
         events = []
+        // dialogNotInterceptedWithoutAccess: the dialog of a page the extension may not see is the browser's to show.
+        refused = [a.uniqueIdentifier]
+        precondition(!dialog() && answered.isEmpty && events.isEmpty)
+        refused = []
         precondition(dialog())
         let opening = events.last?.args[2] as? [String: Any]
         precondition(events.count == 1 && events[0].args[1] as? String == "Page.javascriptDialogOpening")
