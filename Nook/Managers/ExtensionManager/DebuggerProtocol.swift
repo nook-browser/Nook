@@ -31,7 +31,9 @@
 //  which hands it to the key window (the person's text view typed it; Cmd-letters fired menu
 //  items); a right press or Control-click makes WebKit open a native context menu whose tracking
 //  loop holds the main thread until dismissed; and a plain mouseMoved never reaches the page (see
-//  mouse()).
+//  mouse()). Key and mouse events wait in WebKit until the page has handled the one before, while
+//  inserted text and scripts go at once, so input commands answer once the page has handled them
+//  (see waitUntilHandled()).
 //
 
 import Foundation
@@ -52,8 +54,8 @@ enum DebuggerProtocol {
             case "Page.captureScreenshot": return try await screenshot(params, view)
             case "Page.getFrameTree": return try await frameTree(view)
             case "Runtime.evaluate": return try await evaluate(params, view)
-            case "Input.dispatchMouseEvent": try await mouse(params, view)
-            case "Input.dispatchKeyEvent": try key(params, view)
+            case "Input.dispatchMouseEvent": try await mouse(params, view); await waitUntilHandled(view)
+            case "Input.dispatchKeyEvent": try key(params, view); await waitUntilHandled(view)
             case "Input.insertText": view.insertText(params["text"] as? String ?? "")
             case "Page.enable", "Runtime.enable", "Network.enable", "Network.disable", "Network.setBypassServiceWorker",
                  "Page.startScreencast", "Page.stopScreencast", "Input.cancelDragging", "Emulation.setFocusEmulationEnabled":
@@ -261,6 +263,20 @@ enum DebuggerProtocol {
         if event.type == .keyUp { return view.keyUp(with: event) }
         sentKeys = sentKeys.suffix(15) + [event]
         view.keyDown(with: event)
+    }
+
+    /// Returns once the page has handled the event just handed to the view, or after 500 ms. WebKit holds key and
+    /// mouse events until the page has handled the one before, and sends inserted text and scripts at once, so an
+    /// answer on handing over let the client's next command overtake the event (measured on a page slow to handle
+    /// keys: insertText typed before a Backspace sent ahead of it). A script sent now follows the event to the page
+    /// and answers after its acknowledgement. A page that cannot answer (a dialog, a long script, no process) only
+    /// delays the command.
+    private static func waitUntilHandled(_ view: WKWebView) async {
+        let (answered, done) = AsyncStream.makeStream(of: Void.self)
+        view.callAsyncJavaScript("", arguments: [:], in: nil, in: world) { _ in done.finish() }
+        let bound = Task { try? await Task.sleep(for: .milliseconds(500)); done.finish() }
+        for await _ in answered {}
+        bound.cancel()
     }
 
     /// The Mac key code and unmodified character of a DOM `code` or `key`.

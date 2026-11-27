@@ -141,6 +141,9 @@ struct DebuggerProtocolCheck {
         await personsMenuStaysOpen(web, text: text)
         await typesIntoFocusedInput(web)
         await insertTextFillsValue(web)
+        await keysThenTextKeepOrder(web)
+        await clickThenEvaluateSeesIt(web)
+        await inputAnswersWhenPageIsBusy(web)
         await screenshotNotBlank(web)
         await evaluateReturnsByValue(web)
         await unknownMethod(web)
@@ -193,6 +196,8 @@ struct DebuggerProtocolCheck {
             await expect("log.some(e => e[0] == 'click' && e[1] == 'target' && e[2] && Math.abs(e[3] - 100) <= 1 && Math.abs(e[4] - 130) <= 1)",
                          web, "the click did not land on #target at (100, 130) at \(setup)")
         }
+        // WebKit drops a wheel sent right after the page's own scrollTo (measured: 8 of 8 at once, 0 of 8 after 0.3 s).
+        await pause(0.3)
         _ = await cdp("Input.dispatchMouseEvent", ["type": "mouseWheel", "x": 100, "y": 130, "deltaX": 0, "deltaY": 200], web)
         // WebKit scrolls first, so the wheel event targets what is under the point afterwards.
         await expect("log.some(e => e[0] == 'wheel' && e[2]) && Math.abs(scrollY - 600) <= 2", web,
@@ -255,6 +260,61 @@ struct DebuggerProtocolCheck {
         await js("field.value = ''; field.focus()", web)
         _ = await cdp("Input.insertText", ["text": "héllo 👋"], web)
         await expect("field.value == 'héllo 👋'", web, "insertText")
+    }
+
+    /// The page's value read back once a command has answered, of `Runtime.evaluate`.
+    @MainActor static func evaluated(_ expression: String, _ view: WKWebView) async -> Any? {
+        ((await cdp("Runtime.evaluate", ["expression": expression, "returnByValue": true], view))["result"] as? [String: Any])?["value"]
+    }
+
+    /// A page slow to handle keys still gets them before what the client sends next: WebKit queues key events
+    /// until the page has handled the one before, and sends inserted text and evaluations at once.
+    @MainActor static func keysThenTextKeepOrder(_ web: WKWebView) async {
+        await js("window.slow = () => { const t = performance.now(); while (performance.now() - t < 30); }; addEventListener('keydown', slow, true)", web)
+        var held: [String] = []
+        for _ in 1...20 {
+            await js("field.value = ''; field.focus()", web)
+            await press("a", code: "KeyA", text: "a", web)
+            await press("b", code: "KeyB", text: "b", web)
+            await press("Backspace", code: "Backspace", web)
+            _ = await cdp("Input.insertText", ["text": "XYZ"], web)
+            held.append(await evaluated("field.value", web) as? String ?? "nil")
+        }
+        await js("removeEventListener('keydown', slow, true)", web)
+        precondition(held.allSatisfy { $0 == "aXYZ" }, "a, b, Backspace, insertText out of order; the field held \(held)")
+    }
+
+    /// A click a slow page handles has landed by the time the client evaluates right after it.
+    @MainActor static func clickThenEvaluateSeesIt(_ web: WKWebView) async {
+        await js("""
+            document.activeElement.blur(); scrollTo(0, 400); window.clicks = 0; window.count = () => clicks++;
+            window.slow = () => { const t = performance.now(); while (performance.now() - t < 30); };
+            addEventListener('mousedown', slow, true); target.addEventListener('click', count)
+            """, web)
+        await expect("scrollY == 400", web, "scroll")
+        var counted: [Int] = []
+        for _ in 1...20 {
+            await click(100, 130, web)
+            counted.append(await evaluated("clicks", web) as? Int ?? -1)
+        }
+        await js("removeEventListener('mousedown', slow, true); target.removeEventListener('click', count)", web)
+        precondition(counted == Array(1...20), "a click did not land before the next command; the counter read \(counted)")
+    }
+
+    /// A page that cannot handle a key for 2 s holds its command at most 500 ms, and the next one still works.
+    @MainActor static func inputAnswersWhenPageIsBusy(_ web: WKWebView) async {
+        await js("""
+            document.activeElement.blur(); window.busyKeys = 0;
+            window.busy = () => { busyKeys++; const t = performance.now(); while (performance.now() - t < 2000); };
+            addEventListener('keydown', busy, true)
+            """, web)
+        let sent = Date()
+        _ = await cdp("Input.dispatchKeyEvent", ["type": "rawKeyDown", "key": "Escape", "code": "Escape"], web)
+        let took = Date().timeIntervalSince(sent)
+        precondition(took < 1, "a key-down to a busy page answered after \(took) s")
+        _ = await cdp("Input.dispatchKeyEvent", ["type": "keyUp", "key": "Escape", "code": "Escape"], web)
+        let keys = await evaluated("removeEventListener('keydown', busy, true), busyKeys", web) as? Int
+        precondition(keys == 1, "after a busy key-down the page counted \(keys ?? -1) keys")
     }
 
     @MainActor static func screenshotNotBlank(_ web: WKWebView) async {
