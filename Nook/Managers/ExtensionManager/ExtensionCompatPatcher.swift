@@ -28,7 +28,7 @@ enum ExtensionCompatPatcher {
     static let channelPermission = "nativeMessaging"
     /// Permissions whose APIs `ExtensionCompatBridge` answers natively. A package that declares
     /// one gets the channel; a package that declares none is left without it.
-    static let bridgedPermissions: Set<String> = ["offscreen", "webNavigation", "idle", "notifications", "management", "identity", "sidePanel", "debugger"]
+    static let bridgedPermissions: Set<String> = ["offscreen", "webNavigation", "idle", "notifications", "management", "identity", "sidePanel", "debugger", "tabGroups"]
     static let pageTag = "<script src=\"/\(shimFile)\"></script>"
     private static let maxPageBytes = 4 << 20
 

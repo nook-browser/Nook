@@ -1,0 +1,154 @@
+// Licensed under GPL-3.0. See LICENSE.
+//
+//  ExtensionCompatTabGroups.swift
+//  Nook
+//
+//  `chrome.tabGroups`: Nook draws no tab groups, so an extension that asks for them gets groups
+//  kept here for it, in memory, with ids, titles, colours and members, and nothing is shown. Tab
+//  and window ids are the extension's own numbers, which Nook only stores. Every context of the
+//  extension sees the same groups, and they go when it unloads. Foundation and WebKit only, so the
+//  bridge's check compiles this file as it is.
+//
+
+import Foundation
+import WebKit
+
+@MainActor
+final class ExtensionCompatTabGroups: ExtensionCompatAPI {
+    let name = "tabGroups"
+    let permission: String? = "tabGroups"
+
+    /// Sends an event to one extension: through the bridge, except in the harness.
+    var emit: (_ event: String, _ arguments: [Any], _ context: WKWebExtensionContext) -> Void
+
+    init(bridge: ExtensionCompatBridge) {
+        emit = { [weak bridge] event, arguments, context in bridge?.emit(event, arguments, to: context) }
+    }
+
+    private struct Group: Equatable {
+        let id: Int
+        var title = ""
+        var color = "grey"
+        var collapsed = false
+        let windowId: Int
+        var info: [String: Any] { ["id": id, "title": title, "color": color, "collapsed": collapsed, "windowId": windowId] }
+    }
+    /// One extension's groups, and the group of each of its grouped tabs. A group always has a member.
+    private struct State {
+        var groups: [Int: Group] = [:]
+        var groupOf: [Int: Int] = [:]
+    }
+    /// By context identifier.
+    private var states: [String: State] = [:]
+    /// Ids are never reused within a run, whichever extension made the group.
+    private var lastID = 0
+
+    static let noGroup = -1
+
+    // MARK: - ExtensionCompatAPI
+
+    func call(_ method: String, _ arguments: [Any], from context: WKWebExtensionContext,
+              reply: @escaping (Result<Any?, ExtensionCompatError>) -> Void) {
+        let key = context.uniqueIdentifier
+        var state = states[key] ?? State()
+        var events: [(String, [Any])] = []
+        /// The group `value` names, or nil after answering with Chrome's refusal.
+        func existing(_ value: Any?) -> Group? {
+            if let id = value as? Int, let group = state.groups[id] { return group }
+            reply(.failure(ExtensionCompatError("No group with id: \(value.map { "\($0)" } ?? "undefined").")))
+            return nil
+        }
+        let result: Any?
+        switch method {
+        case "group":
+            let options = arguments.first as? [String: Any] ?? [:]
+            let tabs = (options["tabIds"] as? [Any] ?? []).compactMap { $0 as? Int }
+            guard !tabs.isEmpty else { return reply(.failure(ExtensionCompatError("At least one tab id is required."))) }
+            let id: Int
+            if let asked = options["groupId"] {
+                guard let group = existing(asked) else { return }
+                id = group.id
+            } else {
+                lastID += 1
+                id = lastID
+                // -1 is chrome.windows.WINDOW_ID_NONE: the shim names the window, and only a group of no tab has none.
+                let group = Group(id: id, windowId: options["windowId"] as? Int ?? -1)
+                state.groups[id] = group
+                events.append(("tabGroups.onCreated", [group.info]))
+            }
+            move(tabs, to: id, in: &state, events: &events)
+            result = id
+        case "ungroup":
+            move((arguments.first as? [Any] ?? []).compactMap { $0 as? Int }, to: nil, in: &state, events: &events)
+            result = nil
+        case "get":
+            guard let group = existing(arguments.first) else { return }
+            result = group.info
+        case "query":
+            // Every key given must match, as in Chrome, the title as a plain string. A null key is no key.
+            let asked = arguments.first as? [String: Any] ?? [:]
+            let wanted = ["windowId", "title", "color", "collapsed"].compactMap { key in
+                asked[key].flatMap { $0 is NSNull ? nil : (key, $0) }
+            }
+            result = state.groups.values.sorted { $0.id < $1.id }.map(\.info).filter { info in
+                wanted.allSatisfy { (info[$0.0] as? NSObject)?.isEqual($0.1) == true }
+            }
+        case "update":
+            guard var group = existing(arguments.first) else { return }
+            let before = group
+            let changes = arguments.dropFirst().first as? [String: Any] ?? [:]
+            if let title = changes["title"] as? String { group.title = title }
+            if let color = changes["color"] as? String { group.color = color }
+            if let collapsed = changes["collapsed"] as? Bool { group.collapsed = collapsed }
+            if group != before {
+                state.groups[group.id] = group
+                events.append(("tabGroups.onUpdated", [group.info]))
+            }
+            result = group.info
+        case "move":
+            // Nothing is drawn, so nothing moves; the extension is told it did.
+            guard let group = existing(arguments.first) else { return }
+            events.append(("tabGroups.onMoved", [group.info]))
+            result = group.info
+        case "groupsOf":
+            result = (arguments.first as? [Any] ?? []).map { ($0 as? Int).flatMap { state.groupOf[$0] } ?? Self.noGroup }
+        case "members":
+            let id = arguments.first as? Int
+            result = state.groupOf.filter { $0.value == id }.map(\.key).sorted()
+        case "tabClosed":
+            // A closed tab is no update to tell of; only a group it leaves empty is.
+            if let tab = arguments.first as? Int, let old = state.groupOf.removeValue(forKey: tab) {
+                dropIfEmpty(old, in: &state, events: &events)
+            }
+            result = nil
+        default:
+            return reply(.failure(ExtensionCompatError("tabGroups.\(method) is not available")))
+        }
+        states[key] = state.groups.isEmpty ? nil : state
+        events.forEach { emit($0.0, $0.1, context) }
+        reply(.success(result))
+    }
+
+    /// The extension is gone, and there is no one left to tell.
+    func contextUnloaded(_ context: WKWebExtensionContext) {
+        states[context.uniqueIdentifier] = nil
+    }
+
+    // MARK: - Members
+
+    /// Puts each tab in `group`, or in none. Tells of every tab whose group changed, and removes a group left empty.
+    private func move(_ tabs: [Int], to group: Int?, in state: inout State, events: inout [(String, [Any])]) {
+        var left: [Int] = []
+        for tab in tabs where state.groupOf[tab] != group {
+            if let old = state.groupOf[tab] { left.append(old) }
+            state.groupOf[tab] = group
+            events.append(("tabGroups.memberChanged", [tab, group ?? Self.noGroup]))
+        }
+        left.forEach { dropIfEmpty($0, in: &state, events: &events) }
+    }
+
+    private func dropIfEmpty(_ id: Int, in state: inout State, events: inout [(String, [Any])]) {
+        guard !state.groupOf.values.contains(id), let group = state.groups.removeValue(forKey: id) else { return }
+        events.append(("tabGroups.onRemoved", [group.info]))
+    }
+}

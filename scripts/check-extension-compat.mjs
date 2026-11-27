@@ -34,6 +34,7 @@ const webkit = `
       nook.requests.push(application + ' ' + request.api + '.' + request.method);
       if (application !== 'com.gstudios.nook.compat') return Promise.reject(new Error('host not found'));
       if (request.api === 'debugger' && globalThis.NOOK_DEBUGGER) return Promise.resolve(NOOK_DEBUGGER.call(request.method, request.args));
+      if (request.api === 'tabGroups' && globalThis.NOOK_GROUPS) return Promise.resolve(NOOK_GROUPS.call(request.method, request.args));
       const key = request.api + '.' + request.method;
       if (key === 'offscreen.createDocument') {
         if (nook.document) return Promise.resolve({ error: 'Only a single offscreen document may be created.' });
@@ -794,6 +795,209 @@ restarted.run(`nook.post({ event: 'debugger.onEvent', args: ['item-7', 'Network.
 assert.equal(restarted.run('heard.length'), 0);
 await pause(50);
 assert.equal(restarted.run('heard.join(" ")'), '[{"tabId":7},"Network.one"] [{"tabId":7},"Network.two"] [{"tabId":7},"target_closed"]');
+
+// chrome.tabGroups. Nook keeps an extension's groups, which name its tabs and windows by its own ids, and outlives a
+// shim instance as it outlives the extension's worker. Its events are posted by the check.
+function groupsNook() {
+    return {
+        groups: {}, groupOf: {}, last: 0, asked: [],
+        call(method, [first, second]) {
+            const ok = value => ({ result: value === undefined ? null : value }), missing = id => ({ error: 'No group with id: ' + id + '.' });
+            this.asked.push(method + ' ' + JSON.stringify([first, second].filter(a => a !== undefined)));
+            const move = (tabs, to) => tabs.forEach(t => { if (to === -1) delete this.groupOf[t]; else this.groupOf[t] = to; });
+            if (method === 'group') {
+                if (first.groupId !== undefined && !this.groups[first.groupId]) return missing(first.groupId);
+                const id = first.groupId !== undefined ? first.groupId : ++this.last;
+                this.groups[id] = this.groups[id] || { id, title: '', color: 'grey', collapsed: false, windowId: first.windowId };
+                move(first.tabIds, id);
+                return ok(id);
+            }
+            if (method === 'ungroup') { move(first, -1); return ok(); }
+            if (method === 'groupsOf') return ok(first.map(t => this.groupOf[t] ?? -1));
+            if (method === 'tabClosed') { move([first], -1); return ok(); }
+            if (method === 'query') return ok(Object.values(this.groups).filter(g => Object.keys(first).every(k => g[k] === first[k])));
+            if (!this.groups[first]) return missing(first);
+            if (method === 'update') Object.assign(this.groups[first], second);
+            return ok(this.groups[first]);
+        },
+    };
+}
+const groupedTabs = [
+    { id: 7, windowId: 1, url: 'https://a.test/' },
+    { id: 8, windowId: 1, url: 'https://b.test/' },
+    { id: 9, windowId: 2, url: 'https://c.test/' },
+];
+// WebKit gives a fresh copy of a tab on every read, and knows nothing of groups.
+const grouping = (nook, { permissions = ['tabGroups'], before = '' } = {}) => load('chrome', 'extension', { permissions, globals: { NOOK_GROUPS: nook, TABS: groupedTabs }, before: `
+  globalThis.webkitQueries = [];
+  const copy = t => t && Object.assign({}, t);
+  const known = id => copy(TABS.find(t => t.id === id));
+  // Answers by callback or promise, and fails through runtime.lastError for a callback, as WebKit does.
+  const reply = (args, promise) => {
+    const cb = typeof args[args.length - 1] === 'function' ? args[args.length - 1] : null;
+    if (!cb) return promise;
+    promise.then(v => cb(v), e => { chrome.runtime.lastError = { message: e.message }; cb(); delete chrome.runtime.lastError; });
+  };
+  const tabs = chrome.tabs;
+  tabs.get = function (id) { return reply(arguments, known(id) ? Promise.resolve(known(id)) : Promise.reject(new Error('Invalid tab identifier ' + id + '.'))); };
+  tabs.getCurrent = function () { return reply(arguments, Promise.resolve(globalThis.CURRENT_TAB && known(CURRENT_TAB))); };
+  tabs.query = function (query) { webkitQueries.push(Object.keys(query).join()); return reply(arguments, Promise.resolve(TABS.filter(t => query.windowId === undefined || t.windowId === query.windowId).map(copy))); };
+  tabs.create = function () { return reply(arguments, Promise.resolve(known(9))); };
+  tabs.update = function (id) { return reply(arguments, Promise.resolve(known(id))); };
+  tabs.duplicate = function (id) { return reply(arguments, Promise.resolve(known(id))); };
+  const window = (id, options) => ({ id, focused: id === 1, tabs: options && options.populate ? TABS.filter(t => t.windowId === id).map(copy) : undefined });
+  chrome.windows = {
+    WINDOW_ID_CURRENT: -2,
+    get: function (id, options) { return reply(arguments, Promise.resolve(window(id, options))); },
+    getAll: function (options) { return reply(arguments, Promise.resolve([window(1, options), window(2, options)])); },
+    getCurrent: function (options) { return reply(arguments, Promise.resolve(window(1, options))); },
+    getLastFocused: function (options) { return reply(arguments, Promise.resolve(window(1, options))); },
+    create: function () { return reply(arguments, Promise.resolve(window(2, { populate: true }))); },
+  };
+  ${before}` });
+const groupsAsked = (shim, method) => shim.run(`nook.requests.filter(r => r.endsWith(' tabGroups.${method}')).length`);
+
+// tabGroupsHiddenWithoutPermission: no namespace, and tabs.group stays the stub a Chrome build gets, which asks nobody.
+const ungroupedNook = groupsNook();
+const ungrouped = grouping(ungroupedNook, { permissions: ['tabs'] });
+assert.equal(ungrouped.run('chrome.tabGroups'), undefined);
+assert.equal(await ungrouped.run('chrome.tabs.group({ tabIds: 7 })'), undefined);
+assert.equal(await ungrouped.run('chrome.tabs.ungroup(7)'), undefined);
+assert.equal((await ungrouped.run('chrome.tabs.get(7)')).groupId, undefined);
+assert.equal(ungrouped.run('nook.requests.length'), 0);
+assert.equal(JSON.stringify(ungroupedNook.asked), '[]');
+
+const groupNook = groupsNook();
+const grouped = grouping(groupNook);
+assert.equal(grouped.run(`[chrome.tabGroups.TAB_GROUP_ID_NONE, chrome.tabGroups.Color.ORANGE, typeof chrome.tabGroups.update, typeof chrome.tabGroups.onUpdated.addListener].join()`),
+             '-1,orange,function,function');
+
+// tabsGroupReturnsId: tab ids as an array or a number; a new group goes to the window asked for, else to the first tab's.
+assert.equal(await grouped.run('chrome.tabs.group({ tabIds: [7], createProperties: { windowId: 3 } })'), 1);
+assert.equal(groupNook.groups[1].windowId, 3);
+assert.equal(await grouped.run('chrome.tabs.group({ tabIds: 9 })'), 2);
+assert.equal(groupNook.groups[2].windowId, 2);
+assert.equal(await grouped.run('chrome.tabs.group({ tabIds: 8, groupId: 1 })'), 1);
+assert.equal(groupNook.asked.at(-1), 'group [{"tabIds":[8],"windowId":1,"groupId":1}]');
+// Every tab must exist, as in Chrome, and Nook is not asked when one does not.
+const groupCalls = groupsAsked(grouped, 'group');
+assert.equal(await refusal(grouped, 'chrome.tabs.group({ tabIds: [7, 99] })'), 'No tab with id: 99.');
+assert.equal(groupsAsked(grouped, 'group'), groupCalls);
+assert.equal(await refusal(grouped, 'chrome.tabs.group({ tabIds: 7, groupId: 5 })'), 'No group with id: 5.');
+assert.equal(await grouped.run('chrome.tabs.ungroup(9)'), undefined);
+assert.equal(groupNook.asked.at(-1), 'ungroup [[9]]');
+
+// tabsGetCarriesGroupId: every tab the extension reads has its group, at one question to Nook per result.
+const pick = (code, map = 'r => r.groupId') => grouped.run(`(${code}).then(${map})`);
+let asked = groupsAsked(grouped, 'groupsOf');
+assert.equal(await pick('chrome.tabs.get(7)'), 1);
+assert.equal(await pick('chrome.tabs.get(9)'), -1);
+assert.equal(await pick('chrome.tabs.query({})', 'tabs => tabs.map(t => t.id + ":" + t.groupId).join()'), '7:1,8:1,9:-1');
+assert.equal(await pick('chrome.tabs.create({})'), -1);
+assert.equal(await pick('chrome.tabs.update(8, {})'), 1);
+assert.equal(await pick('chrome.tabs.duplicate(7)'), 1);
+assert.equal(groupsAsked(grouped, 'groupsOf'), asked + 6);
+// A page that is no tab reads none, and Nook is not asked.
+assert.equal(await grouped.run('chrome.tabs.getCurrent()'), undefined);
+assert.equal(groupsAsked(grouped, 'groupsOf'), asked + 6);
+grouped.run('globalThis.CURRENT_TAB = 8');
+assert.equal(await pick('chrome.tabs.getCurrent()'), 1);
+// The tabs of a populated window, all of them at once; a window without tabs costs nothing.
+asked = groupsAsked(grouped, 'groupsOf');
+const windowGroups = 'w => [].concat(w).map(w => w.tabs.map(t => t.id + ":" + t.groupId).join()).join("|")';
+assert.equal(await pick('chrome.windows.getAll({ populate: true })', windowGroups), '7:1,8:1|9:-1');
+assert.equal(await pick('chrome.windows.get(2, { populate: true })', windowGroups), '9:-1');
+assert.equal(await pick('chrome.windows.getCurrent({ populate: true })', windowGroups), '7:1,8:1');
+assert.equal(await pick('chrome.windows.getLastFocused({ populate: true })', windowGroups), '7:1,8:1');
+assert.equal(await pick('chrome.windows.create({})', windowGroups), '9:-1');
+assert.equal(groupsAsked(grouped, 'groupsOf'), asked + 5);
+assert.equal(await pick('chrome.windows.getCurrent()', 'w => w.id + " " + w.tabs'), '1 undefined');
+assert.equal(groupsAsked(grouped, 'groupsOf'), asked + 5);
+// A listener of tabs.onCreated and tabs.onUpdated hears the tab with its group; two listeners cost one question.
+grouped.run(`globalThis.heard = [];
+  chrome.tabs.onCreated.addListener(t => heard.push('created ' + t.id + ':' + t.groupId));
+  chrome.tabs.onUpdated.addListener((id, change, t) => heard.push('updated ' + id + ':' + t.groupId + ' ' + JSON.stringify(change)));
+  chrome.tabs.onUpdated.addListener((id, change, t) => heard.push('again ' + id + ':' + t.groupId));`);
+asked = groupsAsked(grouped, 'groupsOf');
+grouped.run(`chrome.tabs.onCreated.fire({ id: 8, windowId: 1 }); chrome.tabs.onUpdated.fire(7, { status: 'complete' }, { id: 7, windowId: 1 })`);
+await pause(5);
+assert.equal(grouped.run('heard.join()'), 'created 8:1,updated 7:1 {"status":"complete"},again 7:1');
+assert.equal(groupsAsked(grouped, 'groupsOf'), asked + 2);
+
+// queryByGroupId: WebKit never sees the key; the tabs are kept by the group the pass gave them.
+grouped.run('webkitQueries.length = 0');
+assert.equal(await pick('chrome.tabs.query({ groupId: 1 })', 'tabs => tabs.map(t => t.id).join()'), '7,8');
+assert.equal(await pick('chrome.tabs.query({ groupId: chrome.tabGroups.TAB_GROUP_ID_NONE, windowId: 2 })', 'tabs => tabs.map(t => t.id).join()'), '9');
+assert.equal(await pick('chrome.tabs.query({ groupId: 42 })', 'tabs => tabs.length'), 0);
+assert.equal(grouped.run('webkitQueries.join("|")'), '|windowId|');
+
+// memberChangeFiresTabsOnUpdated: Nook says a tab changed group; the extension hears it as Chrome tells it, with the tab
+// as it now reads, in every context that listens for updates, and Nook is asked for the changes only while one does.
+await pause(5);
+assert.match(JSON.stringify(grouped.run('nook.ports[0].posted.at(-1)')), /"tabGroups\.memberChanged"/);
+const quiet = grouping(groupNook);
+await pause(5);
+assert.equal(quiet.run('nook.ports.length'), 0);
+const listening = grouping(groupNook);
+listening.run(`globalThis.heard = []; chrome.tabs.onUpdated.addListener((id, change, t) => heard.push(id + ' ' + JSON.stringify(change) + ' ' + t.groupId));`);
+await pause(5);
+grouped.run('heard.length = 0');
+groupNook.groupOf[9] = 2;
+for (const shim of [grouped, listening, quiet]) shim.run(`nook.post({ event: 'tabGroups.memberChanged', args: [9, 2] })`);
+await pause(5);
+assert.equal(grouped.run('heard.join()'), 'updated 9:2 {"groupId":2},again 9:2');
+assert.equal(listening.run('heard.join()'), '9 {"groupId":2} 2');
+// A tab that closed meanwhile is no update.
+grouped.run(`heard.length = 0; nook.post({ event: 'tabGroups.memberChanged', args: [99, -1] })`);
+await pause(5);
+assert.equal(grouped.run('heard.length'), 0);
+// The last listener gone, Nook is told.
+const unlisten = grouping(groupNook);
+unlisten.run('globalThis.only = () => {}; chrome.tabs.onUpdated.addListener(only)');
+await pause(5);
+assert.equal(JSON.stringify(unlisten.run('nook.ports[0].posted.at(-1)')), '{"subscribe":["tabGroups.memberChanged"],"lazy":false}');
+unlisten.run('chrome.tabs.onUpdated.removeListener(only)');
+await pause(5);
+assert.equal(JSON.stringify(unlisten.run('nook.ports[0].posted.at(-1)')), '{"subscribe":[],"lazy":false}');
+
+// The background tells Nook of each tab that closes, so a group does not keep it.
+const groupWorker = grouping(groupNook, { before: `globalThis.registration = {}; globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };` });
+groupNook.asked.length = 0;
+groupWorker.run('chrome.tabs.onRemoved.fire(9, { windowId: 2, isWindowClosing: false })');
+await pause(5);
+assert.equal(groupNook.asked.join(), 'tabClosed [9]');
+assert.equal(groupNook.groupOf[9], undefined);
+// A page does not.
+grouped.run('chrome.tabs.onRemoved.fire(8, { windowId: 1, isWindowClosing: false })');
+await pause(5);
+assert.equal(groupNook.asked.join(), 'tabClosed [9]');
+
+// A worker that restarts finds its groups where Nook keeps them.
+const restartedWorker = grouping(groupNook);
+assert.equal(await restartedWorker.run('chrome.tabs.get(8).then(t => t.groupId)'), 1);
+assert.equal(await restartedWorker.run('chrome.tabGroups.get(1).then(g => g.id)'), 1);
+
+// tabGroups.query: the current window is the one windows.getCurrent names.
+assert.equal(JSON.stringify(await grouped.run('chrome.tabGroups.query({})')), JSON.stringify(Object.values(groupNook.groups)));
+assert.equal((await grouped.run('chrome.tabGroups.query({ windowId: chrome.windows.WINDOW_ID_CURRENT })')).map(g => g.id).join(), '');
+assert.equal(groupNook.asked.at(-1), 'query [{"windowId":1}]');
+assert.equal(await grouped.run('chrome.tabGroups.update(2, { title: "Claude", color: chrome.tabGroups.Color.ORANGE, collapsed: false }).then(g => g.title + " " + g.color)'), 'Claude orange');
+
+// callbackForms: each answers its callback, and a failure sets runtime.lastError for the length of the callback.
+const called = code => grouped.run(`new Promise(done => ${code})`);
+assert.equal(await called('chrome.tabs.group({ tabIds: [8], createProperties: { windowId: 1 } }, id => done(id))'), 3);
+assert.equal(await called('chrome.tabs.group({ tabIds: 99 }, id => done(chrome.runtime.lastError && nook.raised))'), 'No tab with id: 99.');
+assert.equal(await called('chrome.tabs.group({ tabIds: 8, groupId: 42 }, () => done(chrome.runtime.lastError && nook.raised))'), 'No group with id: 42.');
+assert.equal(await called('chrome.tabs.ungroup([8], () => done(String(chrome.runtime.lastError)))'), 'undefined');
+assert.equal(await called('chrome.tabs.get(7, t => done(t.groupId))'), 1);
+assert.equal(await called('chrome.tabs.get(99, t => done(String(t) + " " + chrome.runtime.lastError.message))'), 'undefined Invalid tab identifier 99.');
+assert.equal(await called('chrome.tabs.query({ groupId: 1 }, tabs => done(tabs.map(t => t.id).join()))'), '7');
+assert.equal(await called('chrome.windows.getAll({ populate: true }, ws => done(ws[0].tabs[0].groupId))'), 1);
+assert.equal(await called('chrome.tabGroups.get(2, g => done(g.title))'), 'Claude');
+assert.equal(await called('chrome.tabGroups.get(42, () => done(chrome.runtime.lastError && nook.raised))'), 'No group with id: 42.');
+assert.equal(await called('chrome.tabGroups.query({ windowId: chrome.windows.WINDOW_ID_CURRENT }, gs => done(gs.map(g => g.id).join()))'), '3');
+assert.equal(await called('chrome.tabGroups.update(2, { collapsed: true }, g => done(g.collapsed))'), true);
+assert.equal(grouped.run('chrome.runtime.lastError'), undefined);
 
 console.log('extension compat shim: all checks passed');
 // The relay's message ports stay open, and would keep the process alive.

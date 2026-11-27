@@ -25,7 +25,8 @@
     try { return root.extension.getBackgroundPage() === g.window; } catch (e) { return false; }
   }
 
-  // Replaces event.addListener so each listener runs through `through(listener, arguments)`.
+  // Replaces event.addListener so each listener runs through `through(listener, arguments)`. Answers a function that
+  // calls the listeners with an event the shim reports itself, as given to this layer, past `through`.
   function rewire(event, through) {
     if (!event || typeof event.addListener !== 'function') return;
     keep.push(event);
@@ -41,6 +42,7 @@
     event.hasListener = function (f) { return index(f) >= 0; };
     // The shim's own listeners are not the extension's.
     event.hasListeners = function () { return pairs.some(function (p) { return !p[0].nookLink; }); };
+    return function (args) { pairs.slice().forEach(function (p) { try { p[0].apply(null, args); } catch (e) { console.error(e); } }); };
   }
 
   // An event nothing in WebKit ever fires. Listeners register and stay silent.
@@ -462,6 +464,8 @@
     }
     // The extension names a tab by WebKit's id, Nook by its own handle: the shim maps one to the other.
     if (root.debugger && root.tabs && T.bridged.debugger && declared.indexOf('debugger') >= 0) Object.assign(root.debugger, debuggerAPI(root));
+    // Nook keeps the extension's tab groups, and the shim shows them where Chrome does.
+    if (root.tabGroups && root.tabs && T.bridged.tabGroups && declared.indexOf('tabGroups') >= 0) tabGroupsAPI(root);
     Object.keys(T.bridgedEvents).forEach(function (path) {
       if (declared.indexOf(T.bridgedEvents[path]) >= 0) add(root, path, function () { return tabEvent(root, path); });
     });
@@ -637,6 +641,134 @@
       onEvent: event('debugger.onEvent'),
       onDetach: event('debugger.onDetach')
     };
+  }
+
+  // Every tab the extension reads passes here, a whole result at a time: the tabs a function answers before the caller
+  // sees them, and the tab of tabs.onCreated and tabs.onUpdated before a listener does. Each rewrite, by name, changes
+  // the tabs in place and asks Nook at most once per result; one that fails leaves them as WebKit gave them.
+  var tabRewrites = {}, tabPasses = [];
+  function readTabs(list) {
+    var tabs = list.filter(function (t) { return !!t && typeof t === 'object'; });
+    return Object.keys(tabRewrites).reduce(function (done, name) {
+      return done.then(function () { return tabs.length ? tabRewrites[name](tabs) : undefined; }).then(null, function () {});
+    }, Promise.resolve());
+  }
+  // Adds a rewrite to the pass. Answers the function that calls the extension's tabs.onUpdated listeners with a change
+  // the shim reports itself.
+  function tabPass(root, name, rewrite) {
+    tabRewrites[name] = rewrite;
+    var tabs = root.tabs, windows = root.windows;
+    for (var i = 0; i < tabPasses.length; i++) if (tabPasses[i].tabs === tabs) return tabPasses[i].updated;
+    function asList(value) { return [].concat(value); }
+    function windowTabs(value) { return [].concat(value).reduce(function (all, w) { return all.concat((w && w.tabs) || []); }, []); }
+    keep.push(tabs);
+    ['get', 'getCurrent', 'query', 'create', 'update', 'duplicate'].forEach(function (f) { passing(root, tabs, f, asList); });
+    if (windows) {
+      keep.push(windows);
+      ['get', 'getAll', 'getCurrent', 'getLastFocused', 'create'].forEach(function (f) { passing(root, windows, f, windowTabs); });
+    }
+    // Every listener of one event gets the same tab, which is read once.
+    var read = new WeakMap();
+    function after(at) {
+      return function (f, args) {
+        var self = this, tab = args[at];
+        if (!tab || typeof tab !== 'object') return f.apply(self, args);
+        if (!read.has(tab)) read.set(tab, readTabs([tab]));
+        read.get(tab).then(function () { try { f.apply(self, args); } catch (e) { console.error(e); } });
+        return undefined;
+      };
+    }
+    rewire(tabs.onCreated, after(0));
+    var updated = rewire(tabs.onUpdated, after(2));
+    tabPasses.push({ tabs: tabs, updated: updated });
+    return updated;
+  }
+  // Replaces obj[name] so that the tabs of its answer pass first, in the form the caller asked for.
+  function passing(root, obj, name, tabsOf) {
+    var original = obj[name];
+    if (typeof original !== 'function') return;
+    obj[name] = function () {
+      var args = Array.prototype.slice.call(arguments), cb = typeof args[args.length - 1] === 'function' ? args.pop() : null;
+      if (!cb) return Promise.resolve(original.apply(obj, args)).then(function (value) { return readTabs(tabsOf(value)).then(function () { return value; }); });
+      return original.apply(obj, args.concat(function (value) {
+        // runtime.lastError lasts as long as WebKit's callback: a failure goes on at once.
+        if (root.runtime.lastError) return cb.apply(this, arguments);
+        readTabs(tabsOf(value)).then(function () { cb(value); });
+      }));
+    };
+  }
+
+  // chrome.tabGroups. Nook draws no groups: it keeps them for the extension, which names tabs and windows by its own
+  // ids, so every context sees the same groups. The shim adds what only WebKit knows, and each tab's groupId.
+  var NO_GROUP = -1, CURRENT_WINDOW = -2, groupedTabs = [];
+  function tabGroupsAPI(root) {
+    var tabs = root.tabs, groups = root.tabGroups;
+    groups.TAB_GROUP_ID_NONE = NO_GROUP;
+    // Only WebKit knows which window is the current one.
+    groups.query = function (queryInfo) {
+      var asked = Object.assign({}, queryInfo && typeof queryInfo === 'object' ? queryInfo : {});
+      var ready = asked.windowId !== CURRENT_WINDOW ? Promise.resolve()
+        : Promise.resolve().then(function () { return root.windows.getCurrent(); }).then(function (w) { asked.windowId = w.id; });
+      return settle(root, arguments, ready.then(function () { return native('tabGroups', 'query', [asked]); }));
+    };
+    // The rest belongs to the tabs namespace, which another root may share.
+    if (groupedTabs.indexOf(tabs) >= 0) return;
+    groupedTabs.push(tabs);
+    var get = tabs.get;
+    var updated = tabPass(root, 'groupId', function (list) {
+      return native('tabGroups', 'groupsOf', [list.map(function (t) { return t.id; })]).then(function (ids) {
+        list.forEach(function (t, i) { t.groupId = ids[i]; });
+      });
+    });
+
+    // These replace the stubs surface() gives a Chrome build. Each tab must exist, and a new group goes to the window
+    // asked for, else to the first tab's.
+    tabs.group = function (options) {
+      var o = options || {}, ids = o.tabIds === undefined ? [] : [].concat(o.tabIds);
+      var made = Promise.all(ids.map(function (id) {
+        return Promise.resolve().then(function () { return get.call(tabs, id); }).then(null, function () { throw new Error('No tab with id: ' + id + '.'); });
+      })).then(function (found) {
+        var props = o.createProperties || {};
+        var request = { tabIds: ids, windowId: props.windowId !== undefined ? props.windowId : found.length ? found[0].windowId : undefined };
+        if (o.groupId != null) request.groupId = o.groupId;
+        return native('tabGroups', 'group', [request]);
+      });
+      return settle(root, arguments, made);
+    };
+    tabs.ungroup = function (tabIds) {
+      return settle(root, arguments, native('tabGroups', 'ungroup', [[].concat(tabIds)]));
+    };
+
+    // WebKit knows no groupId key: the tabs are asked for without it, and kept by the group the pass gave them.
+    var query = tabs.query;
+    tabs.query = function (queryInfo) {
+      if (!queryInfo || typeof queryInfo !== 'object' || !('groupId' in queryInfo)) return query.apply(tabs, arguments);
+      var rest = Object.assign({}, queryInfo), wanted = rest.groupId, args = Array.prototype.slice.call(arguments, 1);
+      delete rest.groupId;
+      function kept(list) { return wanted == null || !Array.isArray(list) ? list : list.filter(function (t) { return t.groupId === wanted; }); }
+      var cb = typeof args[args.length - 1] === 'function' ? args.pop() : null;
+      return cb ? query.call(tabs, rest, function (list) { cb(kept(list)); }) : query.call(tabs, rest).then(kept);
+    };
+
+    // A tab that changes group is an update of the tab, as in Chrome. Nook is asked for the changes only while this
+    // context listens for updates, so it wakes no worker for nothing.
+    var changed = nativeEvent('tabGroups.memberChanged'), onUpdated = tabs.onUpdated;
+    function member(tabId, groupId) {
+      Promise.resolve().then(function () { return tabs.get(tabId); }).then(function (tab) {
+        if (tab) updated([tabId, { groupId: groupId }, tab]);
+      }).then(null, function () {});
+    }
+    var add = onUpdated.addListener, remove = onUpdated.removeListener;
+    function follow() { if (onUpdated.hasListeners()) changed.addListener(member); else changed.removeListener(member); }
+    onUpdated.addListener = function () { var out = add.apply(onUpdated, arguments); follow(); return out; };
+    onUpdated.removeListener = function () { var out = remove.apply(onUpdated, arguments); follow(); return out; };
+
+    // The background, which runs whenever a tab closes, tells Nook, so that no group keeps a tab that is gone.
+    if (inBackground(root)) {
+      var closed = function (tabId) { native('tabGroups', 'tabClosed', [tabId]).then(null, function () {}); };
+      closed.nookLink = true;
+      tabs.onRemoved.addListener(closed);
+    }
   }
 
   // Chrome's UrlFilter, for a listener added with { url: [...] }: any one filter, every key of it.

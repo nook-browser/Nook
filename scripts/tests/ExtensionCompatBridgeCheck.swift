@@ -32,6 +32,7 @@ struct ExtensionCompatBridgeCheck {
         debuggerAccess()
         debuggerFocus()
         debuggerCaptureEvents()
+        tabGroups()
         print("ExtensionCompatBridgeCheck passed")
     }
 
@@ -715,5 +716,132 @@ struct ExtensionCompatBridgeCheck {
         precondition(failed.map(\.method) == ["Network.loadingFailed"] && failed[0].params["errorText"] as? String == "TypeError: Load failed")
         precondition(D.requestEvents(id: "r1", kind: "img", method: "GET", url: "https://a.test/x.png", started: true, state: "pending",
                                      status: nil, contentType: nil, error: nil, timestamp: 0)[0].params["type"] as? String == "Image")
+    }
+
+    /// `tabGroups`: the groups Nook keeps for each extension, their members, and the events that tell the extension.
+    @MainActor
+    static func tabGroups() {
+        typealias Reply = Result<Any?, ExtensionCompatError>
+        let package = testExtension(["manifest_version": 3, "name": "Groups", "version": "1.0",
+                                     "background": ["service_worker": "sw.js"], "permissions": ["tabGroups"]])
+        let a = WKWebExtensionContext(for: package), b = WKWebExtensionContext(for: package)
+        let groups = ExtensionCompatTabGroups(bridge: ExtensionCompatBridge())
+        precondition(groups.name == "tabGroups" && groups.permission == "tabGroups")
+        var events: [(event: String, args: [Any], context: String)] = []
+        groups.emit = { events.append(($0, $1, $2.uniqueIdentifier)) }
+
+        func call(_ method: String, _ args: [Any], from context: WKWebExtensionContext = a) -> Reply {
+            var answers: [Reply] = []
+            groups.call(method, args, from: context) { answers.append($0) }
+            precondition(answers.count == 1, "\(method) \(args): \(answers.count) answers")
+            return answers[0]
+        }
+        func value(_ method: String, _ args: [Any], from context: WKWebExtensionContext = a) -> Any? {
+            try? call(method, args, from: context).get()
+        }
+        func failure(_ reply: Reply) -> String? {
+            if case .failure(let error) = reply { return error.message }
+            return nil
+        }
+        func group(_ id: Int, from context: WKWebExtensionContext = a) -> [String: Any]? {
+            value("get", [id], from: context) as? [String: Any]
+        }
+        func ids(_ found: Any?) -> [Int]? { (found as? [[String: Any]])?.compactMap { $0["id"] as? Int } }
+        func names() -> [String] { events.map(\.event) }
+        func took() -> [(event: String, args: [Any], context: String)] { defer { events = [] }; return events }
+
+        // groupCreateAndGet: a new group has Chrome's defaults and the window the shim names; ids start at 1.
+        precondition(value("group", [["tabIds": [7], "windowId": 1]]) as? Int == 1)
+        let first = group(1)
+        precondition(first?["id"] as? Int == 1 && first?["title"] as? String == "" && first?["color"] as? String == "grey")
+        precondition(first?["collapsed"] as? Bool == false && first?["windowId"] as? Int == 1)
+        let created = took()
+        precondition(created.map(\.event) == ["tabGroups.onCreated", "tabGroups.memberChanged"], "\(created.map(\.event))")
+        precondition((created[0].args.first as? [String: Any])?["id"] as? Int == 1 && created[0].context == a.uniqueIdentifier)
+        precondition(created[1].args as? [Int] == [7, 1])
+        precondition(value("groupsOf", [[7, 8, 7]]) as? [Int] == [1, -1, 1])
+        precondition(value("members", [1]) as? [Int] == [7])
+
+        // groupIntoExistingMovesTab: a tab leaves the group it was in, and a group left empty goes.
+        precondition(value("group", [["tabIds": [8], "windowId": 1]]) as? Int == 2)
+        _ = took()
+        precondition(value("group", [["tabIds": [7, 8], "groupId": 2, "windowId": 5]]) as? Int == 2)
+        let moved = took()
+        // Tab 8 was in group 2 already: nothing to tell of it.
+        precondition(moved.map(\.event) == ["tabGroups.memberChanged", "tabGroups.onRemoved"], "\(moved.map(\.event))")
+        precondition(moved[0].args as? [Int] == [7, 2] && (moved[1].args.first as? [String: Any])?["id"] as? Int == 1)
+        precondition(group(1) == nil && value("members", [2]) as? [Int] == [7, 8])
+        // An existing group keeps its window.
+        precondition(group(2)?["windowId"] as? Int == 1)
+
+        // unknownGroupRejected: with Chrome's words, and nothing changes.
+        precondition(failure(call("group", [["tabIds": [9], "groupId": 99, "windowId": 1]])) == "No group with id: 99.")
+        precondition(failure(call("get", [1])) == "No group with id: 1.")
+        precondition(failure(call("update", [99, ["title": "x"]])) == "No group with id: 99.")
+        precondition(failure(call("move", [99, ["index": 0]])) == "No group with id: 99.")
+        precondition(failure(call("group", [["tabIds": [], "windowId": 1]])) != nil)
+        precondition(events.isEmpty && value("groupsOf", [[9]]) as? [Int] == [-1] && value("members", [99]) as? [Int] == [])
+
+        // ungroupRemovesEmptyGroup: each tab leaves; a tab in no group is no news.
+        precondition(failure(call("ungroup", [[8]])) == nil)
+        precondition(names() == ["tabGroups.memberChanged"] && took()[0].args as? [Int] == [8, -1])
+        precondition(group(2) != nil)
+        precondition(failure(call("ungroup", [[7, 42]])) == nil)
+        let ungrouped = took()
+        precondition(ungrouped.map(\.event) == ["tabGroups.memberChanged", "tabGroups.onRemoved"])
+        precondition(ungrouped[0].args as? [Int] == [7, -1] && group(2) == nil && value("groupsOf", [[7, 8]]) as? [Int] == [-1, -1])
+
+        // updateFiresOnceWhenChanged: ids are never reused, and an update that changes nothing tells nothing.
+        precondition(value("group", [["tabIds": [10, 11], "windowId": 1]]) as? Int == 3)
+        _ = took()
+        let renamed = value("update", [3, ["title": "Claude", "color": "orange", "collapsed": false]]) as? [String: Any]
+        precondition(renamed?["title"] as? String == "Claude" && renamed?["color"] as? String == "orange" && renamed?["id"] as? Int == 3)
+        let updated = took()
+        precondition(updated.map(\.event) == ["tabGroups.onUpdated"] && (updated[0].args.first as? [String: Any])?["title"] as? String == "Claude")
+        precondition(value("update", [3, ["title": "Claude", "color": "orange"]]) as? [String: Any] != nil)
+        precondition(value("update", [3, [String: Any]()]) as? [String: Any] != nil && events.isEmpty)
+        // move answers the group as it is, and says it moved.
+        precondition((value("move", [3, ["index": 0]]) as? [String: Any])?["title"] as? String == "Claude")
+        precondition(names() == ["tabGroups.onMoved"] && group(3)?["windowId"] as? Int == 1)
+        _ = took()
+
+        // queryFilters: every key given must match.
+        precondition(value("group", [["tabIds": [12], "windowId": 2]]) as? Int == 4)
+        precondition(value("update", [4, ["collapsed": true]]) != nil)
+        _ = took()
+        precondition(ids(value("query", [[String: Any]()])) == [3, 4])
+        precondition(ids(value("query", [["windowId": 1]])) == [3])
+        precondition(ids(value("query", [["title": "Claude"]])) == [3])
+        precondition(ids(value("query", [["collapsed": true]])) == [4])
+        precondition(ids(value("query", [["color": "orange", "windowId": 2]])) == [])
+        precondition(ids(value("query", [["color": "grey", "collapsed": true, "windowId": 2]])) == [4])
+
+        // tabClosedLeavesGroup: a closed tab is no update, but the group it empties goes.
+        precondition(failure(call("tabClosed", [12])) == nil)
+        let closed = took()
+        precondition(closed.map(\.event) == ["tabGroups.onRemoved"] && (closed[0].args.first as? [String: Any])?["id"] as? Int == 4)
+        precondition(failure(call("tabClosed", [10])) == nil && events.isEmpty && value("members", [3]) as? [Int] == [11])
+        precondition(failure(call("tabClosed", [10])) == nil && failure(call("tabClosed", [99])) == nil && events.isEmpty)
+
+        // statePerExtension: another extension sees none of these groups, and its own are its own.
+        precondition(ids(value("query", [[String: Any]()], from: b)) == [] && group(3, from: b) == nil)
+        precondition(value("groupsOf", [[11]], from: b) as? [Int] == [-1])
+        precondition(value("group", [["tabIds": [11], "windowId": 1]], from: b) as? Int == 5)
+        precondition(took().allSatisfy { $0.context == b.uniqueIdentifier })
+        precondition(value("groupsOf", [[11]]) as? [Int] == [3] && value("groupsOf", [[11]], from: b) as? [Int] == [5])
+        precondition(failure(call("update", [5, ["title": "theirs"]])) == "No group with id: 5.")
+        precondition(failure(call("ungroup", [[11]], from: b)) == nil && group(3)?["title"] as? String == "Claude")
+        _ = took()
+
+        // unloadForgets: an extension that goes takes its groups along, silently, and only its own.
+        precondition(value("group", [["tabIds": [20], "windowId": 1]], from: b) as? Int == 6)
+        _ = took()
+        groups.contextUnloaded(a)
+        precondition(events.isEmpty)
+        precondition(ids(value("query", [[String: Any]()])) == [] && value("groupsOf", [[11]]) as? [Int] == [-1])
+        precondition(ids(value("query", [[String: Any]()], from: b)) == [6])
+        precondition(value("group", [["tabIds": [11], "windowId": 1]]) as? Int == 7)
+        groups.contextUnloaded(b)
+        precondition(ids(value("query", [[String: Any]()], from: b)) == [])
     }
 }
