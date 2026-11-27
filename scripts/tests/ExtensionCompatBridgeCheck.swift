@@ -552,6 +552,16 @@ struct ExtensionCompatBridgeCheck {
         precondition(failure(call("detach", [handle])) == nil && driven[tab]?.suffix(2) == [true, false])
         refused = []
 
+        // attachedListsOwnSessions: each extension is told of its own sessions only, and a detached one is gone.
+        func attached(from context: WKWebExtensionContext = a) -> [String]? { (try? call("attached", [], from: context).get()) as? [String] }
+        precondition(attached() == [] && attached(from: b) == [])
+        precondition(failure(call("attach", [handle, "1.3"])) == nil)
+        precondition(failure(call("attach", [otherHandle, "1.3"], from: b)) == nil)
+        precondition(attached() == [handle] && attached(from: b) == [otherHandle])
+        precondition(failure(call("detach", [handle])) == nil)
+        precondition(attached() == [] && attached(from: b) == [otherHandle])
+        precondition(failure(call("detach", [otherHandle], from: b)) == nil && attached(from: b) == [])
+
         // contextUnloadDetaches: an extension that goes takes its sessions and probes along, and only its own.
         precondition(failure(call("attach", [handle, "1.3"])) == nil)
         precondition(failure(call("attach", [otherHandle, "1.3"], from: b)) == nil)

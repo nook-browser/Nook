@@ -124,6 +124,9 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
             guard let itemID, let session = sessions[itemID], session.contextID == id else { return fail("notAttached") }
             send(arguments.dropFirst().first as? String ?? "", arguments.dropFirst(2).first as? [String: Any] ?? [:],
                  to: session, of: itemID, from: context, reply: reply)
+        case "attached":
+            // The caller's own sessions, for `getTargets` after a worker restart. Another extension's are not its business.
+            reply(.success(sessions.filter { $0.value.contextID == id }.map(\.key.uuidString).sorted()))
         default:
             fail("debugger.\(method) is not available")
         }
