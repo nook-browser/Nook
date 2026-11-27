@@ -30,9 +30,10 @@ const webkit = `
     chrome.runtime.getManifest = () => ({ name: 'N', version: '1.2', permissions: PERMISSIONS });
     chrome.runtime.sendNativeMessage = (application, request, callback) => {
       // WebKit sets runtime.lastError for the length of a callback whose message failed.
-      if (callback) { chrome.runtime.lastError = { message: 'Invalid call to runtime.sendNativeMessage(). ' + request.args[0] }; callback(); delete chrome.runtime.lastError; return undefined; }
+      if (callback) { nook.raised = request.args[0]; chrome.runtime.lastError = { message: 'Invalid call to runtime.sendNativeMessage(). ' + request.args[0] }; callback(); delete chrome.runtime.lastError; return undefined; }
       nook.requests.push(application + ' ' + request.api + '.' + request.method);
       if (application !== 'com.gstudios.nook.compat') return Promise.reject(new Error('host not found'));
+      if (request.api === 'debugger' && globalThis.NOOK_DEBUGGER) return Promise.resolve(NOOK_DEBUGGER.call(request.method, request.args));
       const key = request.api + '.' + request.method;
       if (key === 'offscreen.createDocument') {
         if (nook.document) return Promise.resolve({ error: 'Only a single offscreen document may be created.' });
@@ -585,6 +586,186 @@ assert.equal(importing.context.IMPORTED.join(), '/a.js+b.js,https://cdn.test/tes
 // With nothing listed, importScripts is WebKit's own.
 const importingAll = load('chrome', 'extension', { before: `globalThis.native = () => {}; globalThis.importScripts = native;` });
 assert.equal(importingAll.run('importScripts === native'), true);
+
+// chrome.debugger. Nook knows a tab by its handle, the tab's item id, and names the tab WebKit asked it about while a
+// probe was open: the shim asks WebKit the tab's zoom in between. Nook keeps one extension's sessions here, and
+// outlives a shim instance as it outlives the extension's worker.
+function debuggerNook(tabs) {
+    const item = id => tabs.some(t => t.id === id) ? 'item-' + id : undefined;
+    return {
+        tabs, item, probes: {}, sessions: {}, refused: new Set(), made: 0, nulls: 0,
+        sawTab(id) { Object.values(this.probes).forEach(seen => seen.add(item(id))); },
+        call(method, [first, second, third]) {
+            const ok = value => ({ result: value === undefined ? null : value }), no = error => ({ error });
+            if (method === 'beginProbe') { const token = 'probe-' + ++this.made; this.probes[token] = new Set(); return ok(token); }
+            if (method === 'endProbe') {
+                const seen = this.probes[first];
+                delete this.probes[first];
+                // Another realm of the extension probing at the same moment.
+                if (this.nulls > 0) { this.nulls--; return ok(null); }
+                return ok(seen && seen.size === 1 ? [...seen][0] : null);
+            }
+            if (method === 'attached') return ok(Object.keys(this.sessions));
+            if (method === 'attach') {
+                if (!tabs.some(t => item(t.id) === first) || this.refused.has(first)) return no('noTab');
+                if (second !== '1.3') return no('Requested protocol version is not supported: ' + second + '.');
+                if (this.sessions[first]) return no('alreadyAttached');
+                this.sessions[first] = true;
+                return ok();
+            }
+            if (!this.sessions[first]) return no('notAttached');
+            if (method === 'detach') { delete this.sessions[first]; return ok(); }
+            if (second === 'Nope.nothing') return no(`{"code":-32601,"message":"'Nope.nothing' wasn't found"}`);
+            return ok({ method: second, params: third });
+        },
+    };
+}
+const debugging = (nook, permissions = ['debugger']) => load('chrome', 'extension', { permissions, globals: { NOOK_DEBUGGER: nook }, before: `
+  globalThis.TABS = NOOK_DEBUGGER.tabs;
+  const known = id => NOOK_DEBUGGER.tabs.find(t => t.id === id);
+  // WebKit asks Nook about the tab whose zoom the extension asks for.
+  chrome.tabs.getZoom = id => known(id) ? (NOOK_DEBUGGER.sawTab(id), Promise.resolve(1)) : Promise.reject(new Error('Invalid tab identifier ' + id + '.'));
+  chrome.tabs.get = id => known(id) ? Promise.resolve(known(id)) : Promise.reject(new Error('Invalid tab identifier ' + id + '.'));` });
+const refusal = (shim, code) => shim.run(code).then(() => 'no refusal', e => e.message);
+const probes = shim => shim.run(`nook.requests.filter(r => r.endsWith(' debugger.beginProbe')).length`);
+
+// namespaceHiddenWithoutPermission: only an extension that declares `debugger` has the namespace.
+assert.equal(run('chrome.debugger'), undefined);
+assert.equal(debugging(debuggerNook([]), ['tabs']).run('chrome.debugger'), undefined);
+
+const debuggedTabs = [
+    { id: 7, windowId: 1, url: 'https://a.test/', title: 'A', favIconUrl: 'https://a.test/icon.png' },
+    { id: 8, windowId: 1, url: 'https://b.test/', title: 'B' },
+    { id: 9, windowId: 1, url: 'nook://settings', title: 'Settings' },
+    // The offscreen document and the extension's own side panel are tabs only to WebKit.
+    { id: 10, windowId: -1, url: 'webkit-extension://abc/off.html', title: '' },
+    { id: 11, windowId: 2, url: 'webkit-extension://abc/panel.html', title: 'Panel' },
+];
+const nookDebugger = debuggerNook(debuggedTabs);
+const dbg = debugging(nookDebugger);
+assert.equal(dbg.run(`[typeof chrome.debugger.attach, chrome.debugger.DetachReason.TARGET_CLOSED, chrome.debugger.TargetInfoType.PAGE].join()`),
+             'function,target_closed,page');
+
+// attachResolvesTab: the probe asks WebKit the tab's zoom, WebKit tells Nook the tab, and Nook attaches to it.
+assert.equal(await dbg.run(`chrome.debugger.attach({ tabId: 7 }, '1.3')`), undefined);
+assert.equal(JSON.stringify(Object.keys(nookDebugger.sessions)), '["item-7"]');
+assert.equal(probes(dbg), 1);
+
+// sendCommandPassesThrough: the command and its result cross unchanged, and the tab's handle is not probed again.
+assert.equal(JSON.stringify(await dbg.run(`chrome.debugger.sendCommand({ tabId: 7 }, 'Runtime.evaluate', { expression: '1' })`)),
+             '{"method":"Runtime.evaluate","params":{"expression":"1"}}');
+assert.equal(await dbg.run(`new Promise(done => chrome.debugger.sendCommand({ tabId: 7 }, 'Page.enable', r => done(JSON.stringify(r))))`),
+             '{"method":"Page.enable","params":{}}');
+// A CDP error is already Chrome's text.
+assert.equal(await refusal(dbg, `chrome.debugger.sendCommand({ tabId: 7 }, 'Nope.nothing')`), `{"code":-32601,"message":"'Nope.nothing' wasn't found"}`);
+assert.equal(probes(dbg), 1);
+
+// eventsCarryTabId: a listener hears the tab by the id the client named it with. Nook is asked for the events only
+// once the extension listens.
+assert.equal(dbg.run('nook.ports.length'), 0);
+dbg.run(`globalThis.heard = [];
+  chrome.debugger.onEvent.addListener((source, method, params) => heard.push(JSON.stringify([source, method, params])));
+  chrome.debugger.onDetach.addListener((source, reason) => heard.push(JSON.stringify([source, reason])));`);
+await pause(5);
+assert.equal(dbg.run('nook.ports[0].posted.pop().subscribe.sort().join()'), 'debugger.onDetach,debugger.onEvent');
+dbg.run(`nook.post({ event: 'debugger.onEvent', args: ['item-7', 'Runtime.consoleAPICalled', { type: 'log' }] })`);
+await pause(5);
+assert.equal(dbg.run('heard.join(" ")'), '[{"tabId":7},"Runtime.consoleAPICalled",{"type":"log"}]');
+
+// alreadyAttachedMessage: Nook's tokens become Chrome's messages, which name the tab. Other refusals cross unchanged.
+assert.equal(await refusal(dbg, `chrome.debugger.attach({ tabId: 7 }, '1.3')`), 'Another debugger is already attached to the tab with id: 7.');
+assert.equal(await refusal(dbg, `chrome.debugger.sendCommand({ tabId: 8 }, 'Page.enable')`), 'Debugger is not attached to the tab with id: 8.');
+assert.equal(await refusal(dbg, `chrome.debugger.detach({ tabId: 8 })`), 'Debugger is not attached to the tab with id: 8.');
+assert.equal(await refusal(dbg, `chrome.debugger.attach({ tabId: 8 }, '9.9')`), 'Requested protocol version is not supported: 9.9.');
+
+// callbackFormSetsLastError: a callback hears a failure through runtime.lastError, raised with Chrome's text.
+assert.equal(await dbg.run(`new Promise(done => chrome.debugger.attach({ tabId: 7 }, '1.3', () => done(chrome.runtime.lastError && nook.raised)))`),
+             'Another debugger is already attached to the tab with id: 7.');
+assert.equal(await dbg.run(`new Promise(done => chrome.debugger.sendCommand({ tabId: 8 }, 'Page.enable', () => done(chrome.runtime.lastError && nook.raised)))`),
+             'Debugger is not attached to the tab with id: 8.');
+assert.equal(dbg.run('chrome.runtime.lastError'), undefined);
+
+// A tab Nook refuses is worded by what it shows, as Chrome words it. A tab nobody has is found so by the probe, once.
+nookDebugger.refused.add('item-8').add('item-9');
+const cannotAccess = 'Cannot access contents of the page. Extension manifest must request permission to access the respective host.';
+assert.equal(await refusal(dbg, `chrome.debugger.attach({ tabId: 8 }, '1.3')`), cannotAccess);
+// Without the tabs permission WebKit leaves the address out.
+delete debuggedTabs[1].url;
+assert.equal(await refusal(dbg, `chrome.debugger.attach({ tabId: 8 }, '1.3')`), cannotAccess);
+debuggedTabs[1].url = 'https://b.test/';
+assert.equal(await refusal(dbg, `chrome.debugger.attach({ tabId: 9 }, '1.3')`), 'Cannot access a chrome:// URL');
+nookDebugger.refused.clear();
+const probed = probes(dbg);
+assert.equal(await refusal(dbg, `chrome.debugger.attach({ tabId: 99 }, '1.3')`), 'No tab with given id 99.');
+assert.equal(probes(dbg), probed + 1);
+
+// targetIdRoundTrip: getTargets lists the tabs a client may name, each with the target id that names it again.
+assert.equal(JSON.stringify(await dbg.run('chrome.debugger.getTargets()')), JSON.stringify([
+    { type: 'page', id: 'nook-tab-7', tabId: 7, url: 'https://a.test/', title: 'A', attached: true, faviconUrl: 'https://a.test/icon.png' },
+    { type: 'page', id: 'nook-tab-8', tabId: 8, url: 'https://b.test/', title: 'B', attached: false },
+    { type: 'page', id: 'nook-tab-9', tabId: 9, url: 'nook://settings', title: 'Settings', attached: false }]));
+assert.equal(await dbg.run(`chrome.debugger.getTargets().then(targets => chrome.debugger.attach({ targetId: targets[1].id }, '1.3'))`), undefined);
+assert.equal(JSON.stringify(Object.keys(nookDebugger.sessions)), '["item-7","item-8"]');
+assert.equal((await dbg.run(`chrome.debugger.sendCommand({ targetId: 'nook-tab-8' }, 'Page.enable')`)).method, 'Page.enable');
+// A client that attached by target hears of it by target, and Chrome's messages say target.
+dbg.run(`heard.length = 0; nook.post({ event: 'debugger.onEvent', args: ['item-8', 'Page.loadEventFired', {}] })`);
+await pause(5);
+assert.equal(dbg.run('heard.join(" ")'), '[{"targetId":"nook-tab-8"},"Page.loadEventFired",{}]');
+assert.equal(await refusal(dbg, `chrome.debugger.attach({ targetId: 'nook-tab-8' }, '1.3')`), 'Another debugger is already attached to the target with id: nook-tab-8.');
+assert.equal(await refusal(dbg, `chrome.debugger.attach({ targetId: 'page-1' }, '1.3')`), 'No target with given id page-1.');
+assert.equal(await refusal(dbg, `chrome.debugger.attach({ targetId: 'nook-tab-99' }, '1.3')`), 'No target with given id nook-tab-99.');
+assert.equal(await refusal(dbg, `chrome.debugger.attach({}, '1.3')`), 'Either tab id or extension id must be specified.');
+// Nook ends the session when the tab closes: the client hears of it by target.
+delete nookDebugger.sessions['item-8'];
+dbg.run(`heard.length = 0; nook.post({ event: 'debugger.onDetach', args: ['item-8', 'target_closed'] })`);
+await pause(5);
+assert.equal(dbg.run('heard.join(" ")'), '[{"targetId":"nook-tab-8"},"target_closed"]');
+assert.equal(await refusal(dbg, `chrome.debugger.detach({ targetId: 'nook-tab-8' })`), 'Debugger is not attached to the target with id: nook-tab-8.');
+
+// After a worker restart the shim knows no handle. getTargets asks Nook which sessions are this extension's, and
+// probes the tabs only until it has found theirs.
+const listing = debugging(nookDebugger);
+assert.equal(JSON.stringify((await listing.run('chrome.debugger.getTargets()')).map(t => t.tabId + ' ' + t.attached)), '["7 true","8 false","9 false"]');
+assert.equal(probes(listing), 1);
+
+// A probe another realm crossed answers null and is asked again after a short pause. Past five retries there is no tab.
+const retrying = debugging(nookDebugger);
+nookDebugger.nulls = 2;
+assert.equal((await retrying.run(`chrome.debugger.sendCommand({ tabId: 7 }, 'Page.enable')`)).method, 'Page.enable');
+assert.equal(probes(retrying), 3);
+nookDebugger.nulls = 6;
+assert.equal(await refusal(retrying, `chrome.debugger.sendCommand({ tabId: 8 }, 'Page.enable')`), 'No tab with given id 8.');
+assert.equal(probes(retrying), 9);
+// Probes in one realm run one at a time: two open at once would each see both tabs, and answer neither.
+const parallel = debugging(nookDebugger);
+await parallel.run(`Promise.allSettled([chrome.debugger.sendCommand({ tabId: 7 }, 'Page.enable'), chrome.debugger.sendCommand({ tabId: 8 }, 'Page.enable')])`);
+assert.equal(probes(parallel), 2);
+
+// Later events wait their turn even when the handle is learnt meanwhile, here by a command while the tab list comes late.
+const racing = debugging(nookDebugger);
+racing.run(`globalThis.heard = []; chrome.debugger.onEvent.addListener((source, method) => heard.push(method));`);
+await pause(5);
+racing.run(`chrome.tabs.query = () => new Promise(done => setTimeout(() => done(TABS), 30));
+  nook.post({ event: 'debugger.onEvent', args: ['item-7', 'Network.one', {}] });
+  chrome.debugger.sendCommand({ tabId: 7 }, 'Page.enable').then(() => nook.post({ event: 'debugger.onEvent', args: ['item-7', 'Network.two', {}] }));`);
+await pause(80);
+assert.equal(racing.run('heard.join()'), 'Network.one,Network.two');
+
+// workerRestart: an event for a handle the fresh shim does not know waits while it probes the tabs, later events of that
+// handle wait behind it, and a handle no tab answers to is dropped.
+const restarted = debugging(nookDebugger);
+restarted.run(`globalThis.heard = [];
+  chrome.debugger.onEvent.addListener((source, method) => heard.push(JSON.stringify([source, method])));
+  chrome.debugger.onDetach.addListener((source, reason) => heard.push(JSON.stringify([source, reason])));`);
+await pause(5);
+delete nookDebugger.sessions['item-7'];
+restarted.run(`nook.post({ event: 'debugger.onEvent', args: ['item-7', 'Network.one', {}] });
+  nook.post({ event: 'debugger.onEvent', args: ['item-gone', 'Network.lost', {}] });
+  nook.post({ event: 'debugger.onEvent', args: ['item-7', 'Network.two', {}] });
+  nook.post({ event: 'debugger.onDetach', args: ['item-7', 'target_closed'] });`);
+assert.equal(restarted.run('heard.length'), 0);
+await pause(50);
+assert.equal(restarted.run('heard.join(" ")'), '[{"tabId":7},"Network.one"] [{"tabId":7},"Network.two"] [{"tabId":7},"target_closed"]');
 
 console.log('extension compat shim: all checks passed');
 // The relay's message ports stay open, and would keep the process alive.

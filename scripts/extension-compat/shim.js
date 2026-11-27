@@ -460,6 +460,8 @@
         return 'https://' + root.runtime.id + '.chromiumapp.org/' + String(path === undefined ? '' : path).replace(/^\//, '');
       };
     }
+    // The extension names a tab by WebKit's id, Nook by its own handle: the shim maps one to the other.
+    if (root.debugger && root.tabs && T.bridged.debugger && declared.indexOf('debugger') >= 0) Object.assign(root.debugger, debuggerAPI(root));
     Object.keys(T.bridgedEvents).forEach(function (path) {
       if (declared.indexOf(T.bridgedEvents[path]) >= 0) add(root, path, function () { return tabEvent(root, path); });
     });
@@ -483,6 +485,157 @@
         };
       });
     }
+  }
+
+  // chrome.debugger. Nook knows a tab by its handle, which a probe learns: between beginProbe and endProbe the shim asks
+  // WebKit the tab's zoom, and Nook reports which tab WebKit asked it about. The map stays in this realm's memory and
+  // nowhere else: a wrong one would drive the wrong tab.
+  var debugging = null;
+  function debuggerAPI(root) {
+    if (debugging) return debugging;
+    var tabs = root.tabs, own = g.location.protocol + '//' + g.location.host + '/';
+    var handleOf = {}, tabOf = {}, byTarget = {}, waiting = {}, probes = Promise.resolve();
+
+    // One probe at a time in this realm. Another realm of the extension probing at the same moment makes Nook answer
+    // null, so null is asked again after a short random pause. Answers the handle, or null when there is no such tab.
+    function probe(tabId) {
+      if (handleOf[tabId] !== undefined) return Promise.resolve(handleOf[tabId]);
+      function once(retries) {
+        if (handleOf[tabId] !== undefined) return handleOf[tabId];
+        return native('debugger', 'beginProbe').then(function (token) {
+          var asked = Promise.resolve().then(function () { return tabs.getZoom(tabId); });
+          return asked.then(function () { return true; }, function () { return false; }).then(function (exists) {
+            return native('debugger', 'endProbe', [token]).then(function (handle) {
+              if (handle) { handleOf[tabId] = handle; tabOf[handle] = tabId; return handle; }
+              if (!exists || !retries) return null;
+              return new Promise(function (done) { setTimeout(done, 10 + Math.random() * 40); }).then(function () { return once(retries - 1); });
+            });
+          });
+        });
+      }
+      var answer = probes.then(function () { return once(5); });
+      probes = answer.then(null, function () {});
+      return answer;
+    }
+    // The tabs a client may name: not the extension's own pages, nor the offscreen document, which sits in no window.
+    function listed(tab) { return !!tab && tab.windowId !== -1 && String(tab.url || '').indexOf(own) !== 0; }
+    // Probes the tabs of `list` it has no handle for, one by one, until each handle of `wanted` has its tab.
+    function locate(wanted, list) {
+      var i = 0;
+      function next() {
+        if (wanted.every(function (h) { return tabOf[h] !== undefined; })) return undefined;
+        while (i < list.length && handleOf[list[i].id] !== undefined) i++;
+        return i < list.length ? probe(list[i++].id).then(next, next) : undefined;
+      }
+      return Promise.resolve(next());
+    }
+    function allTabs() { return Promise.resolve().then(function () { return tabs.query({}); }).then(function (all) { return all.filter(listed); }); }
+
+    // The tab a debuggee names, and the word Chrome's messages use for it.
+    function debuggee(d) {
+      d = d || {};
+      if (d.tabId !== undefined) return { tabId: d.tabId, kind: 'tab', id: d.tabId };
+      if (typeof d.targetId !== 'string') return null;
+      var m = /^nook-tab-(\d+)$/.exec(d.targetId);
+      return { tabId: m ? +m[1] : undefined, kind: 'target', id: d.targetId };
+    }
+    function noTarget(t) { return 'No ' + t.kind + ' with given id ' + t.id + '.'; }
+    // Nook answers with a token where Chrome's message names the tab. Its other refusals are Chrome's text already.
+    function worded(t, text) {
+      if (text === 'alreadyAttached') return 'Another debugger is already attached to the ' + t.kind + ' with id: ' + t.id + '.';
+      if (text === 'notAttached') return 'Debugger is not attached to the ' + t.kind + ' with id: ' + t.id + '.';
+      if (text !== 'noTab') return text;
+      if (t.kind === 'target') return noTarget(t);
+      // Nook refuses a page the extension may not drive. Chrome words that by what the tab shows.
+      return Promise.resolve().then(function () { return tabs.get(t.tabId); }).then(function (tab) {
+        if (!tab) return noTarget(t);
+        var url = tab.url || '';
+        return !url || /^https?:/i.test(url) || url === 'about:blank'
+          ? 'Cannot access contents of the page. Extension manifest must request permission to access the respective host.'
+          : 'Cannot access a chrome:// URL';
+      }, function () { return noTarget(t); });
+    }
+    // Asks Nook `method` about the tab the debuggee names. Resolves with the handle and Nook's answer.
+    function call(d, method, args) {
+      var t = debuggee(d);
+      if (!t) return Promise.reject(new Error('Either tab id or extension id must be specified.'));
+      return (t.tabId === undefined ? Promise.resolve(null) : probe(t.tabId)).then(function (handle) {
+        if (!handle) throw new Error(noTarget(t));
+        return native('debugger', method, [handle].concat(args)).then(function (value) {
+          return { handle: handle, value: value, byTarget: t.kind === 'target' };
+        }, function (e) {
+          return Promise.resolve(worded(t, message(e))).then(function (text) { throw new Error(text); });
+        });
+      });
+    }
+
+    // The debuggee as the client attached with it: Chrome reports a target to a client that named one.
+    function source(handle) {
+      var tabId = tabOf[handle];
+      if (tabId === undefined) return null;
+      return byTarget[handle] ? { targetId: 'nook-tab-' + tabId } : { tabId: tabId };
+    }
+    // Events of one handle reach the listeners in the order Nook sent them, also while the shim looks for the handle's
+    // tab, as after a worker restart: later ones wait behind. A handle no tab answers to is dropped.
+    function deliver(handle, fire) {
+      if (waiting[handle]) return void waiting[handle].push(fire);
+      if (source(handle)) return void fire(source(handle));
+      waiting[handle] = [fire];
+      allTabs().then(function (list) { return locate([handle], list); }).then(null, function () {}).then(function () {
+        var fires = waiting[handle];
+        delete waiting[handle];
+        fires.forEach(function (f) { if (source(handle)) f(source(handle)); });
+      });
+    }
+    // The native event is listened to only while the extension listens, so Nook wakes no worker for nothing.
+    function event(name) {
+      var from = nativeEvent(name), listeners = [];
+      function through(handle) {
+        var rest = Array.prototype.slice.call(arguments, 1);
+        deliver(handle, function (src) {
+          if (name === 'debugger.onDetach') delete byTarget[handle];
+          listeners.slice().forEach(function (f) { try { f.apply(null, [src].concat(rest)); } catch (e) { console.error(e); } });
+        });
+      }
+      return {
+        addListener: function (f) { if (typeof f === 'function' && listeners.indexOf(f) < 0) { listeners.push(f); from.addListener(through); } },
+        removeListener: function (f) { listeners = listeners.filter(function (x) { return x !== f; }); if (!listeners.length) from.removeListener(through); },
+        hasListener: function (f) { return listeners.indexOf(f) >= 0; },
+        hasListeners: function () { return listeners.length > 0; }
+      };
+    }
+
+    return debugging = {
+      attach: function (d, version) {
+        return settle(root, arguments, call(d, 'attach', [version]).then(function (r) {
+          if (r.byTarget) byTarget[r.handle] = true; else delete byTarget[r.handle];
+        }));
+      },
+      detach: function (d) {
+        return settle(root, arguments, call(d, 'detach', []).then(function (r) { delete byTarget[r.handle]; }));
+      },
+      // The params may be left out before a callback.
+      sendCommand: function (d, method, params) {
+        var sent = call(d, 'sendCommand', [method, params && typeof params === 'object' ? params : {}]);
+        return settle(root, arguments, sent.then(function (r) { return r.value; }));
+      },
+      // Nook says which sessions are the extension's own; the shim finds their tabs, from what it knows first.
+      getTargets: function () {
+        return settle(root, arguments, Promise.all([allTabs(), native('debugger', 'attached')]).then(function (found) {
+          var list = found[0], attached = found[1] || [];
+          return locate(attached, list).then(function () {
+            return list.map(function (tab) {
+              var info = { type: 'page', id: 'nook-tab-' + tab.id, tabId: tab.id, url: tab.url || '', title: tab.title || '',
+                           attached: attached.indexOf(handleOf[tab.id]) >= 0 };
+              if (tab.favIconUrl) info.faviconUrl = tab.favIconUrl;
+              return info;
+            });
+          });
+        }));
+      },
+      onEvent: event('debugger.onEvent'),
+      onDetach: event('debugger.onDetach')
+    };
   }
 
   // Chrome's UrlFilter, for a listener added with { url: [...] }: any one filter, every key of it.
