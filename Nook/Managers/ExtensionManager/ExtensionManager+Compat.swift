@@ -73,6 +73,12 @@ extension ExtensionManager {
         compatBridge.register(compatDebugger)
         compatBridge.register(ExtensionCompatTabGroups(bridge: compatBridge))
 
+        // A service worker's WebSocket, which WebKit would freeze (E18). The shim opens one port per socket.
+        let sockets = ExtensionCompatWebSocket()
+        sockets.userAgent = PlatformUserAgent.custom
+        sockets.log = { Self.logger.debug("\($0, privacy: .public)") }
+        compatBridge.register(sockets)
+
         compatManagement.installed = { [weak self] in
             guard let self else { return [] }
             return self.installedExtensions.map(self.managementInfo)

@@ -48,6 +48,8 @@ final class ExtensionCompatBridge {
         var events: Set<String> = []
         /// The background's own port, as against a popup's or a page's.
         var isBackground = false
+        /// Its first message was a subscription, so it is an event port for good.
+        var subscribed = false
         init(_ port: WKWebExtension.MessagePort) { self.port = port }
     }
     /// Open event ports by context identifier: the background, and any page with a listener.
@@ -175,16 +177,22 @@ final class ExtensionCompatBridge {
 
     // MARK: - Events
 
-    /// A `connectNative` to `applicationID`. The extension posts `{subscribe: [event names], lazy}`,
-    /// `lazy` from a background that may be put to sleep; Nook posts `{event, args}`.
+    /// A `connectNative` to `applicationID`. Its first message says which kind of port it is: for events
+    /// the extension posts `{subscribe: [event names], lazy}`, `lazy` from a background that may be put to
+    /// sleep, and Nook posts `{event, args}`; `{socket: {url, protocols}}` is a WebSocket of the worker's.
     func connect(_ port: WKWebExtension.MessagePort, for context: WKWebExtensionContext) {
         let id = context.uniqueIdentifier
         let listener = Listener(port)
         listeners[id, default: []].append(listener)
         port.messageHandler = { [weak self, weak context, weak listener] message, _ in
             MainActor.assumeIsolated {
-                guard let self, let context, let listener, let body = message as? [String: Any],
-                      let names = body["subscribe"] as? [String] else { return }
+                guard let self, let context, let listener, let body = message as? [String: Any] else { return }
+                if !listener.subscribed, let request = body["socket"] {
+                    self.listeners[id]?.removeAll { $0 === listener }
+                    return self.socket(listener.port, request, for: context)
+                }
+                guard let names = body["subscribe"] as? [String] else { return }
+                listener.subscribed = true
                 listener.events = Set(names)
                 listener.isBackground = body["lazy"] as? Bool == true
                 if listener.isBackground { self.lazy[id] = listener.events }
@@ -199,6 +207,18 @@ final class ExtensionCompatBridge {
                 if let context { self.apis.values.forEach { $0.listenersChanged(context) } }
             }
         }
+    }
+
+    /// Hands a socket's port to `ExtensionCompatWebSocket`, which holds it while the socket lives.
+    private func socket(_ port: WKWebExtension.MessagePort, _ request: Any, for context: WKWebExtensionContext) {
+        guard let sockets = apis[ExtensionCompatWebSocket.apiName] as? ExtensionCompatWebSocket else { return port.disconnect() }
+        let socket = sockets.open(request, for: context, post: { port.sendMessage($0) { _ in } }, end: { last in
+            guard let last else { return port.disconnect() }
+            // The last message first: a port that goes before it arrives reads as a dropped connection.
+            port.sendMessage(last) { _ in port.disconnect() }
+        })
+        port.messageHandler = { [weak socket] message, _ in MainActor.assumeIsolated { socket?.receive(message) } }
+        port.disconnectHandler = { [weak socket] _ in MainActor.assumeIsolated { socket?.portGone() } }
     }
 
     /// True while a page of the extension listens, or its background did when it last ran.

@@ -41,6 +41,13 @@ struct ExtensionCompatBridgeCheck {
         debuggerFocus()
         debuggerCaptureEvents()
         tabGroups()
+        socketEchoesTextAndBinary()
+        socketCarriesCloseCodes()
+        socketSendsOriginAndProtocol()
+        socketPortGoneClosesConnection()
+        socketRefusedConnection()
+        socketLargeMessage()
+        socketLimit()
         print("ExtensionCompatBridgeCheck passed")
     }
 
@@ -1107,5 +1114,296 @@ struct ExtensionCompatBridgeCheck {
         precondition(value("group", [["tabIds": [11], "windowId": 1]]) as? Int == 8)
         groups.contextUnloaded(b)
         precondition(ids(value("query", [[String: Any]()], from: b)) == [])
+    }
+
+    // MARK: - WebSocket
+
+    /// A WebSocket server on 127.0.0.1 that records what it saw. It echoes each message. `close <code> <reason>` makes it
+    /// send `last` 50 times, then close with that code. It answers the last protocol a client asks for.
+    final class SocketServer {
+        final class Seen: @unchecked Sendable {
+            var origin: String?
+            var userAgent: String?
+            var cookie: String?
+            var protocols: [String] = []
+            var connections = 0
+            /// The close frames clients sent, as `code reason`.
+            var closes: [String] = []
+            var binary: [Int] = []
+        }
+        let seen = Seen()
+        let listener: NWListener
+        var port: UInt16 { listener.port!.rawValue }
+
+        @MainActor
+        init() {
+            let ws = NWProtocolWebSocket.Options()
+            ws.autoReplyPing = true
+            ws.maximumMessageSize = 64 << 20
+            let seen = seen
+            ws.setClientRequestHandler(.main) { protocols, headers in
+                seen.origin = headers.first { $0.name.lowercased() == "origin" }?.value
+                seen.userAgent = headers.first { $0.name.lowercased() == "user-agent" }?.value
+                seen.cookie = headers.first { $0.name.lowercased() == "cookie" }?.value
+                // Network splits the header at commas and keeps the spaces.
+                seen.protocols = protocols.map { $0.trimmingCharacters(in: .whitespaces) }
+                return NWProtocolWebSocket.Response(status: .accept, subprotocol: seen.protocols.last)
+            }
+            let parameters = NWParameters.tcp
+            parameters.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+            listener = try! NWListener(using: parameters)
+            listener.newConnectionHandler = { connection in
+                seen.connections += 1
+                connection.start(queue: .main)
+                Self.serve(connection, seen)
+            }
+            listener.start(queue: .main)
+            ExtensionCompatBridgeCheck.spin(5) { self.listener.state == .ready }
+            precondition(listener.state == .ready, "no local WebSocket server")
+        }
+
+        static func serve(_ connection: NWConnection, _ seen: Seen) {
+            connection.receiveMessage { data, context, _, error in
+                guard error == nil, let meta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
+                else { return }
+                let body = data ?? Data()
+                switch meta.opcode {
+                case .close:
+                    seen.closes.append("\(code(meta.closeCode)) \(String(decoding: body, as: UTF8.self))")
+                    return
+                case .text where String(decoding: body, as: UTF8.self).hasPrefix("close "):
+                    let words = String(decoding: body, as: UTF8.self).split(separator: " ", maxSplits: 2).map(String.init)
+                    for _ in 0 ..< 50 { send(connection, .text, Data("last".utf8)) }
+                    let close = NWProtocolWebSocket.Metadata(opcode: .close)
+                    let number = UInt16(words[1])!
+                    close.closeCode = number >= 4000 ? .privateCode(number) : number >= 3000 ? .applicationCode(number)
+                        : .protocolCode(NWProtocolWebSocket.CloseCode.Defined(rawValue: number)!)
+                    connection.send(content: Data((words.count > 2 ? words[2] : "").utf8),
+                                    contentContext: .init(identifier: "close", metadata: [close]), isComplete: true, completion: .contentProcessed { _ in })
+                case .binary:
+                    seen.binary.append(body.count)
+                    send(connection, .binary, body)
+                default:
+                    send(connection, meta.opcode, body)
+                }
+                serve(connection, seen)
+            }
+        }
+
+        static func send(_ connection: NWConnection, _ opcode: NWProtocolWebSocket.Opcode, _ data: Data) {
+            connection.send(content: data, contentContext: .init(identifier: "message", metadata: [NWProtocolWebSocket.Metadata(opcode: opcode)]),
+                            isComplete: true, completion: .contentProcessed { _ in })
+        }
+
+        static func code(_ code: NWProtocolWebSocket.CloseCode) -> Int {
+            switch code {
+            case .protocolCode(let defined): return Int(defined.rawValue)
+            case .applicationCode(let value), .privateCode(let value): return Int(value)
+            @unknown default: return -1
+            }
+        }
+    }
+
+    /// The worker's end of one socket's port: what Nook posted, and whether Nook ended the port.
+    @MainActor
+    final class SocketPort {
+        var posted: [[String: Any]] = []
+        var ended = false
+        var socket: ExtensionCompatWebSocket.Socket!
+        var opened: String? { posted.lazy.compactMap { ($0["opened"] as? [String: Any])?["protocol"] as? String }.first }
+        /// `code reason clean`, once Nook said the socket closed.
+        var closed: String? {
+            posted.lazy.compactMap { $0["closed"] as? [String: Any] }.first.map {
+                "\(($0["code"] as? Int) ?? -1) \(($0["reason"] as? String) ?? "?") \(($0["wasClean"] as? Bool).map { $0 ? "clean" : "unclean" } ?? "?")"
+            }
+        }
+        /// The messages that came in, `text …` or `data <base64>`, in order.
+        var messages: [String] {
+            posted.compactMap { m in (m["text"] as? String).map { "text " + $0 } ?? (m["data"] as? String).map { "data " + $0 } }
+        }
+        var sent: [Int] { posted.compactMap { $0["sent"] as? Int } }
+    }
+
+    /// Opens a socket the way the bridge does for a port whose first message is `{socket: {url, protocols}}`.
+    @MainActor
+    static func openSocket(_ sockets: ExtensionCompatWebSocket, _ url: String, protocols: [String] = [],
+                           context: WKWebExtensionContext) -> SocketPort {
+        let port = SocketPort()
+        port.socket = sockets.open(["url": url, "protocols": protocols], for: context,
+                                   post: { [weak port] in port?.posted.append($0) },
+                                   end: { [weak port] last in
+                                       if let last { port?.posted.append(last) }
+                                       port?.ended = true
+                                   })
+        return port
+    }
+
+    @MainActor
+    static func socketHarness(id: String = "abcdefghijklmnopabcdefghijklmnop") -> (SocketServer, ExtensionCompatWebSocket, WKWebExtensionContext) {
+        let context = WKWebExtensionContext(for: testExtension(["manifest_version": 3, "name": "Socket", "version": "1.0",
+                                                                "background": ["service_worker": "sw.js"]]))
+        context.uniqueIdentifier = id
+        return (SocketServer(), ExtensionCompatWebSocket(), context)
+    }
+
+    /// Text and binary go out and come back in order, each counted as it leaves. Nothing of the address but its
+    /// origin reaches the log: its path names an account in the Claude extension, and its query may hold a token.
+    @MainActor
+    static func socketEchoesTextAndBinary() {
+        let (server, sockets, context) = socketHarness()
+        var lines: [String] = []
+        sockets.log = { lines.append($0) }
+        let port = openSocket(sockets, "ws://127.0.0.1:\(server.port)/chrome/account-secret?token=query-secret", context: context)
+        spin(5) { port.opened != nil }
+        precondition(port.opened == "" && port.closed == nil, "\(port.posted)")
+        let bytes = Data([0, 1, 2, 255, 128])
+        port.socket.receive(["text": "héllo"])
+        port.socket.receive(["data": bytes.base64EncodedString()])
+        port.socket.receive(["text": "again"])
+        spin(5) { port.messages.count == 3 && port.sent.count == 3 }
+        precondition(port.messages == ["text héllo", "data " + bytes.base64EncodedString(), "text again"], "\(port.messages)")
+        // Bytes, as the shim counted them into bufferedAmount: "héllo" is six in UTF-8.
+        precondition(port.sent == [6, 5, 5], "\(port.sent)")
+        precondition(server.seen.binary == [5])
+        port.socket.receive(["close": ["code": 1000]])
+        spin(5) { port.ended }
+        precondition(port.closed == "1000  clean" && port.ended, "\(port.posted)")
+        precondition(!lines.isEmpty && lines.allSatisfy { !$0.contains("secret") && !$0.contains("chrome/") && !$0.contains("héllo") }, "\(lines)")
+    }
+
+    /// Close codes cross unchanged both ways, the 3000–4999 range included, and a reason with them. A message the
+    /// server sent before its close frame arrives before `closed`.
+    @MainActor
+    static func socketCarriesCloseCodes() {
+        let (server, sockets, context) = socketHarness()
+        let url = "ws://127.0.0.1:\(server.port)/"
+
+        let normal = openSocket(sockets, url, context: context)
+        spin(5) { normal.opened != nil }
+        normal.socket.receive(["close": ["code": 1000, "reason": "done"]])
+        spin(5) { normal.ended }
+        precondition(server.seen.closes == ["1000 done"], "\(server.seen.closes)")
+        precondition(normal.closed == "1000 done clean", "\(normal.posted)")
+
+        let fromServer = openSocket(sockets, url, context: context)
+        spin(5) { fromServer.opened != nil }
+        fromServer.socket.receive(["text": "close 4001 server bye"])
+        spin(5) { fromServer.ended }
+        precondition(fromServer.messages == Array(repeating: "text last", count: 50) && fromServer.closed == "4001 server bye clean",
+                     "\(fromServer.messages.count) \(fromServer.closed ?? "open")")
+        precondition(fromServer.posted.last?["closed"] != nil)
+
+        let fromClient = openSocket(sockets, url, context: context)
+        spin(5) { fromClient.opened != nil }
+        fromClient.socket.receive(["close": ["code": 3999, "reason": "client bye"]])
+        spin(5) { fromClient.ended }
+        precondition(server.seen.closes.last == "3999 client bye", "\(server.seen.closes)")
+        precondition(fromClient.closed == "3999 client bye clean", "\(fromClient.posted)")
+    }
+
+    /// The handshake carries the extension's Chrome origin, the browser's user agent and the protocols asked for, and no cookie.
+    @MainActor
+    static func socketSendsOriginAndProtocol() {
+        let (server, sockets, context) = socketHarness(id: "fcoeoabgfenejglbffodgkkbkcdhcgfn")
+        sockets.userAgent = "Mozilla/5.0 NookCheck"
+        let port = openSocket(sockets, "ws://127.0.0.1:\(server.port)/", protocols: ["chat", "superchat"], context: context)
+        spin(5) { port.opened != nil }
+        precondition(server.seen.origin == "chrome-extension://fcoeoabgfenejglbffodgkkbkcdhcgfn", "\(server.seen.origin ?? "none")")
+        precondition(server.seen.userAgent == "Mozilla/5.0 NookCheck", "\(server.seen.userAgent ?? "none")")
+        precondition(server.seen.protocols == ["chat", "superchat"] && server.seen.cookie == nil, "\(server.seen.protocols)")
+        precondition(port.opened == "superchat", "\(port.posted)")
+        port.socket.receive(["close": [String: Any]()])
+        spin(5) { port.ended }
+    }
+
+    /// A port that goes (the worker stopped) closes its connection with 1001 and posts nothing more; so does the
+    /// extension unloading, which ends the port too.
+    @MainActor
+    static func socketPortGoneClosesConnection() {
+        let (server, sockets, context) = socketHarness()
+        let url = "ws://127.0.0.1:\(server.port)/"
+        let port = openSocket(sockets, url, context: context)
+        spin(5) { port.opened != nil }
+        let before = port.posted.count
+        port.socket.portGone()
+        spin(5) { !server.seen.closes.isEmpty }
+        precondition(server.seen.closes == ["1001 "], "\(server.seen.closes)")
+        spin(0.5) { false }
+        precondition(port.posted.count == before && !port.ended, "\(port.posted)")
+        // The worker sends after its port went: nothing happens.
+        port.socket.receive(["text": "late"])
+
+        let connecting = openSocket(sockets, url, context: context), open = openSocket(sockets, url, context: context)
+        spin(5) { open.opened != nil }
+        sockets.contextUnloaded(context)
+        precondition(open.ended && connecting.ended && open.closed == nil && connecting.closed == nil, "\(open.posted)")
+        spin(5) { server.seen.closes.count >= 2 }
+        precondition(server.seen.closes.dropFirst().allSatisfy { $0 == "1001 " }, "\(server.seen.closes)")
+    }
+
+    /// A connection that fails ends as a dropped one does, and so does an address Nook refuses and a close before the
+    /// socket opened.
+    @MainActor
+    static func socketRefusedConnection() {
+        let (server, sockets, context) = socketHarness()
+        // Nothing listens on port 1.
+        let refused = openSocket(sockets, "ws://127.0.0.1:1/", context: context)
+        spin(10) { refused.ended }
+        precondition(refused.closed == "1006  unclean" && refused.ended, "\(refused.posted)")
+        // ws: reaches this machine only; a request without an address or with another scheme is refused at once.
+        for request: Any in [["url": "ws://192.0.2.1/"], ["url": "https://127.0.0.1/"], ["url": "nonsense"], ["protocols": []], "x"] {
+            let port = SocketPort()
+            port.socket = sockets.open(request, for: context, post: { [weak port] in port?.posted.append($0) },
+                                       end: { [weak port] last in
+                                           if let last { port?.posted.append(last) }
+                                           port?.ended = true
+                                       })
+            precondition(port.ended && port.closed == "1006  unclean", "\(request) \(port.posted)")
+        }
+        let early = openSocket(sockets, "ws://127.0.0.1:\(server.port)/", context: context)
+        early.socket.receive(["close": ["code": 1000]])
+        spin(5) { early.ended }
+        precondition(early.closed == "1006  unclean" && early.opened == nil, "\(early.posted)")
+    }
+
+    /// 8 MB each way, well under the 64 MB a message may hold.
+    @MainActor
+    static func socketLargeMessage() {
+        let (server, sockets, context) = socketHarness()
+        let port = openSocket(sockets, "ws://127.0.0.1:\(server.port)/", context: context)
+        spin(5) { port.opened != nil }
+        let big = Data((0 ..< 8 << 20).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        port.socket.receive(["data": big.base64EncodedString()])
+        spin(20) { !port.messages.isEmpty }
+        precondition(server.seen.binary == [8 << 20], "\(server.seen.binary)")
+        precondition(port.messages.first.flatMap { Data(base64Encoded: String($0.dropFirst(5))) } == big)
+        precondition(port.sent == [8 << 20])
+        port.socket.receive(["close": ["code": 1000]])
+        spin(5) { port.ended }
+    }
+
+    /// 64 open sockets per extension: the next one fails as a dropped connection does, and one that closes makes room.
+    @MainActor
+    static func socketLimit() {
+        let (server, sockets, context) = socketHarness()
+        let url = "ws://127.0.0.1:\(server.port)/"
+        let open = (0 ..< 64).map { _ in openSocket(sockets, url, context: context) }
+        spin(10) { open.allSatisfy { $0.opened != nil } }
+        precondition(open.allSatisfy { $0.opened != nil && !$0.ended })
+        let extra = openSocket(sockets, url, context: context)
+        precondition(extra.ended && extra.closed == "1006  unclean", "\(extra.posted)")
+        // Another extension has its own 64.
+        let (_, _, other) = socketHarness(id: "bcdefghijklmnopabcdefghijklmnopa")
+        let theirs = openSocket(sockets, url, context: other)
+        spin(5) { theirs.opened != nil }
+        precondition(theirs.opened != nil)
+        open[0].socket.receive(["close": ["code": 1000]])
+        spin(5) { open[0].ended }
+        let again = openSocket(sockets, url, context: context)
+        spin(5) { again.opened != nil }
+        precondition(again.opened != nil && !again.ended)
+        sockets.contextUnloaded(context)
+        sockets.contextUnloaded(other)
     }
 }

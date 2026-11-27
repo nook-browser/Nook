@@ -1572,6 +1572,259 @@ bridgeless.run(`globalThis.got = 0; chrome.runtime.onMessageExternal.addListener
 await fromPage(bridgeless, 'm');
 assert.equal(bridgeless.run('got'), 0);
 
+// The service worker's WebSocket (E18). WebKit's own, here a stand-in, freezes the extension when a worker constructs one;
+// the shim's goes through one native port per socket, and each check plays Nook on the other end of that port.
+const socketGlobals = { EventTarget, Event, MessageEvent, CloseEvent, DOMException, Blob, TextEncoder, btoa, atob };
+const workerScope = `globalThis.registration = {}; globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };`;
+function socketShim({ csp, scope = workerScope, kind = 'extension', extra = '' } = {}) {
+    return load('chrome', kind, { globals: socketGlobals, before: `${scope}
+  globalThis.WebSocket = function WebSocket() { throw new Error('WebKit froze'); };
+  globalThis.WebKitWebSocket = globalThis.WebSocket;
+  if (chrome.runtime.getManifest) { const manifest = chrome.runtime.getManifest;
+    chrome.runtime.getManifest = () => Object.assign(manifest(), ${csp === undefined ? '{}' : `{ content_security_policy: { extension_pages: ${JSON.stringify(csp)} } }`}); }
+  // Nook's end of each port: what the worker posted, and how Nook answers or goes.
+  globalThis.sockets = [];
+  if (chrome.runtime.connectNative) chrome.runtime.connectNative = application => {
+    const heard = [], gone = [];
+    const port = { application, posted: [], disconnected: false,
+      onMessage: { addListener: f => heard.push(f) }, onDisconnect: { addListener: f => gone.push(f) },
+      postMessage(m) { if (this.disconnected) throw new Error('Attempting to use a disconnected port object'); this.posted.push(JSON.parse(JSON.stringify(m))); },
+      disconnect() { this.disconnected = true; },
+      deliver(m) { heard.forEach(f => f(m)); },
+      drop() { this.disconnected = true; gone.forEach(f => f(port)); } };
+    sockets.push(port);
+    return port;
+  };
+  // Each event as the extension's listener sees it, with readyState at that moment.
+  globalThis.seen = [];
+  globalThis.watch = ws => { ['open', 'message', 'error', 'close'].forEach(t => ws.addEventListener(t, e => seen.push(t + ' ' + ws.readyState +
+    (t === 'message' ? ' ' + (typeof e.data === 'string' ? e.data : Object.prototype.toString.call(e.data)) + ' ' + e.origin : '') +
+    (t === 'close' ? ' ' + e.code + ' ' + JSON.stringify(e.reason) + ' ' + e.wasClean : '')))); return ws; };${extra}` });
+}
+const tick = () => new Promise(done => setTimeout(done, 0));
+const thrown = (shim, code) => shim.run(`(() => { try { ${code}; return 'no error'; } catch (e) { return e.name + ': ' + e.message; } })()`);
+
+// workerSocketReplacesWebSocket: in an extension's service worker WebSocket is the shim's. A page of the extension and a
+// content script keep WebKit's own.
+const socketWorker = socketShim();
+assert.equal(socketWorker.run('WebSocket === WebKitWebSocket'), false);
+assert.equal(socketWorker.run('[typeof WebSocket, WebSocket.name, WebSocket.length].join()'), 'function,WebSocket,1');
+assert.equal(socketWorker.run(`(() => { const ws = new WebSocket('wss://x.test/'); return [ws instanceof WebSocket, ws instanceof EventTarget, Object.prototype.toString.call(ws)].join(); })()`),
+             'true,true,[object WebSocket]');
+assert.equal(socketWorker.run(`Object.getOwnPropertyDescriptor(globalThis, 'WebSocket').enumerable`), false);
+for (const other of [socketShim({ scope: '' }), socketShim({ kind: 'content' })]) {
+    assert.equal(other.run('WebSocket === WebKitWebSocket'), true);
+}
+
+// socketConstructorReturnsAtOnce: one port per socket, opened by the constructor, whose first message asks Nook for the
+// connection; http(s) becomes ws(s). Nothing fires before Nook answers.
+{
+    const shim = socketShim();
+    shim.run(`globalThis.ws = watch(new WebSocket('https://x.test/a?b=1', 'chat')); globalThis.ws2 = new WebSocket('ws://localhost:9/', ['a', 'b']);`);
+    await tick();
+    assert.equal(shim.run('[ws.readyState, ws.url, ws.protocol, ws.extensions, ws.bufferedAmount, ws.binaryType, seen.length].join()'),
+                 '0,wss://x.test/a?b=1,,,0,blob,0');
+    assert.equal(shim.run('JSON.stringify(sockets.map(p => [p.application, p.posted]))'),
+                 '[["com.gstudios.nook.compat",[{"socket":{"url":"wss://x.test/a?b=1","protocols":["chat"]}}]],' +
+                 '["com.gstudios.nook.compat",[{"socket":{"url":"ws://localhost:9/","protocols":["a","b"]}}]]]');
+}
+
+// socketOpenMessageClose: the order of events and readyState at each. A close the worker asks for goes to Nook, and the
+// close event waits for Nook's answer, clean, with no error. So does a close from the server, with a code of its range.
+{
+    const shim = socketShim();
+    shim.run(`globalThis.ws = watch(new WebSocket('wss://x.test:8443/p', ['chat', 'superchat']));`);
+    shim.run(`sockets[0].deliver({ opened: { protocol: 'superchat' } }); sockets[0].deliver({ text: 'hi' });`);
+    assert.equal(shim.run('ws.protocol + " " + ws.readyState'), 'superchat 1');
+    shim.run(`ws.close(1000, 'bye')`);
+    assert.equal(shim.run('ws.readyState'), 2);
+    // Messages that arrive while closing are not delivered, as in a browser.
+    shim.run(`sockets[0].deliver({ text: 'late' })`);
+    await tick();
+    assert.equal(shim.run('JSON.stringify(sockets[0].posted.slice(1))'), '[{"close":{"code":1000,"reason":"bye"}}]');
+    shim.run(`sockets[0].deliver({ closed: { code: 1000, reason: 'bye', wasClean: true } }); sockets[0].drop();`);
+    assert.equal(shim.run('seen.join(" | ")'), 'open 1 | message 1 hi wss://x.test:8443 | close 3 1000 "bye" true');
+    shim.run(`ws.close(); seen.length = 0; globalThis.ws = watch(new WebSocket('wss://x.test/'));
+      sockets[1].deliver({ opened: { protocol: '' } }); sockets[1].deliver({ closed: { code: 4001, reason: 'server', wasClean: true } });`);
+    assert.equal(shim.run('seen.join(" | ") + " " + sockets[1].posted.length'), 'open 1 | close 3 4001 "server" true 1');
+    // close() without a code sends none.
+    shim.run(`globalThis.ws = new WebSocket('wss://x.test/'); sockets[2].deliver({ opened: { protocol: '' } }); ws.close();`);
+    await tick();
+    assert.equal(shim.run('JSON.stringify(sockets[2].posted[1])'), '{"close":{}}');
+}
+
+// socketSendsStringAndBinaryInOrder: a string, an ArrayBuffer, typed arrays and a DataView (their own bytes only), and a
+// Blob, which is read before it can leave, interleaved; each leaves in the order it was sent.
+{
+    const shim = socketShim();
+    shim.run(`globalThis.ws = new WebSocket('wss://x.test/'); sockets[0].deliver({ opened: { protocol: '' } });
+      const four = new Uint8Array([0, 1, 2, 3]);
+      ws.send('one'); ws.send(new Uint8Array([1, 2, 3]).buffer); ws.send(new Blob(['blob'])); ws.send('after the blob');
+      ws.send(four.subarray(1, 3)); ws.send(new DataView(four.buffer, 2, 2)); ws.send(new Uint16Array([0x0201])); ws.send(42);
+      ws.close(3999, 'end');
+      four[1] = 9;`);
+    for (let i = 0; i < 5 && shim.run('sockets[0].posted.length') < 10; i++) await tick();
+    assert.equal(shim.run('JSON.stringify(sockets[0].posted.slice(1))'),
+                 '[{"text":"one"},{"data":"AQID"},{"data":"YmxvYg=="},{"text":"after the blob"},{"data":"AQI="},{"data":"AgM="},' +
+                 '{"data":"AQI="},{"text":"42"},{"close":{"code":3999,"reason":"end"}}]');
+}
+
+// socketBinaryTypes: a binary message is a Blob by default and an ArrayBuffer when asked; a value of neither kind is ignored.
+{
+    const shim = socketShim();
+    shim.run(`globalThis.got = []; globalThis.ws = new WebSocket('wss://x.test/'); ws.onmessage = e => got.push(e.data);
+      sockets[0].deliver({ opened: { protocol: '' } }); sockets[0].deliver({ data: 'AQID' });
+      ws.binaryType = 'arraybuffer'; sockets[0].deliver({ data: 'BAU=' }); ws.binaryType = 'nonsense'; sockets[0].deliver({ text: 't' });`);
+    assert.equal(shim.run('ws.binaryType + " " + got.map(d => Object.prototype.toString.call(d)).join()'),
+                 'arraybuffer [object Blob],[object ArrayBuffer],[object String]');
+    assert.equal(JSON.stringify([...new Uint8Array(await shim.run('got[0].arrayBuffer()'))]), '[1,2,3]');
+    assert.equal(shim.run('[...new Uint8Array(got[1])].join()'), '4,5');
+}
+
+// socketErrors: the platform's errors, by name, with WebKit's text.
+{
+    const shim = socketShim();
+    const cases = {
+        "new WebSocket('ftp://x.test/')": 'SyntaxError: The string did not match the expected pattern.',
+        "new WebSocket('http://[')": 'SyntaxError: The string did not match the expected pattern.',
+        "new WebSocket('relative')": 'SyntaxError: The string did not match the expected pattern.',
+        "new WebSocket('wss://x.test/#frag')": 'SyntaxError: The string did not match the expected pattern.',
+        "new WebSocket('wss://x.test/#')": 'SyntaxError: The string did not match the expected pattern.',
+        "new WebSocket('wss://x.test/', ['a', 'a'])": 'SyntaxError: The string did not match the expected pattern.',
+        "new WebSocket('wss://x.test/', 'two words')": 'SyntaxError: The string did not match the expected pattern.',
+        "new WebSocket('wss://x.test/', ['a,b'])": 'SyntaxError: The string did not match the expected pattern.',
+        "new WebSocket('wss://x.test/', [''])": 'SyntaxError: The string did not match the expected pattern.',
+        "new WebSocket('ws://192.0.2.1/')": 'SecurityError: The operation is insecure.',
+        "new WebSocket('wss://x.test/').send('early')": 'InvalidStateError: The object is in an invalid state.',
+        "new WebSocket('wss://x.test/').close(1001)": 'InvalidAccessError: The object does not support the operation or argument.',
+        "new WebSocket('wss://x.test/').close(2999)": 'InvalidAccessError: The object does not support the operation or argument.',
+        "new WebSocket('wss://x.test/').close(5000)": 'InvalidAccessError: The object does not support the operation or argument.',
+        "new WebSocket('wss://x.test/').close(70000)": 'InvalidAccessError: The object does not support the operation or argument.',
+        "new WebSocket('wss://x.test/').close(1000, 'x'.repeat(124))": 'SyntaxError: The string did not match the expected pattern.',
+        "new WebSocket('wss://x.test/').close(1000, 'é'.repeat(62))": 'SyntaxError: The string did not match the expected pattern.',
+        "new WebSocket('wss://x.test/').close(1000, 'é'.repeat(61))": 'no error',
+        "new WebSocket('wss://x.test/').close(4999.4)": 'no error',
+        "WebSocket('wss://x.test/')": 'TypeError',
+        'new WebSocket()': 'TypeError',
+        "WebSocket.prototype.readyState": 'TypeError',
+    };
+    const wrong = Object.entries(cases).map(([code, expected]) => [code, thrown(shim, code)])
+        .filter(([code, got]) => cases[code] === 'TypeError' ? !got.startsWith('TypeError') : got !== cases[code]);
+    assert.equal(wrong.map(([code, got]) => `${code} -> ${got}`).join(' | '), '');
+    assert.equal(shim.run('[DOMException, SyntaxError].length'), 2);
+    assert.equal(thrown(shim, `(() => { try { new WebSocket('ftp://x.test/'); } catch (e) { if (e instanceof DOMException && e.code === 12) throw e; } })()`),
+                 'SyntaxError: The string did not match the expected pattern.');
+    // A refused address makes no port.
+    assert.equal(shim.run('sockets.filter(p => p.posted[0].socket.url.indexOf("192.0.2.1") >= 0).length'), 0);
+    // Sending once closed is no error, and goes nowhere.
+    shim.run(`globalThis.ws = new WebSocket('wss://x.test/done'); const p = sockets[sockets.length - 1]; p.deliver({ opened: { protocol: '' } });
+      p.deliver({ closed: { code: 1000, reason: '', wasClean: true } }); p.drop();`);
+    assert.equal(thrown(shim, `ws.send('after'); ws.close(1000)`), 'no error');
+    assert.equal(shim.run('sockets[sockets.length - 1].posted.length'), 1);
+}
+
+// socketPolicy: where a worker may connect. wss: anywhere and ws: to this machine only, and in both cases only where the
+// extension's own policy allows: connect-src, else default-src, matched as CSP3 does for the http(s) address a WebSocket
+// handshake fetches. No such directive allows everything. A source form the shim does not know matches nothing.
+{
+    const policyCases = {
+        "connect-src 'self' wss://bridge.test": { 'wss://bridge.test/a': true, 'wss://bridge.test:8443/': false, 'wss://other.test/': false, 'ws://localhost/': false },
+        'connect-src wss://*.claude.test': { 'wss://a.claude.test/': true, 'wss://a.b.claude.test/x': true, 'wss://claude.test/': false, 'wss://evilclaude.test/': false },
+        'connect-src ws://localhost:8080 ws://127.0.0.1:*': { 'ws://localhost:8080/': true, 'ws://localhost:8081/': false, 'ws://localhost/': false,
+                                                             'ws://127.0.0.1:1234/': true, 'wss://localhost:8080/': true },
+        'connect-src http://127.0.0.1:47911 https://api.test': { 'ws://127.0.0.1:47911/': true, 'wss://api.test/': true, 'ws://127.0.0.1:47912/': false },
+        'connect-src wss:': { 'wss://any.test/': true, 'ws://localhost/': false },
+        'connect-src ws:': { 'wss://any.test/': true, 'ws://localhost/': true },
+        'connect-src https:': { 'wss://any.test/': true, 'ws://localhost/': false },
+        'connect-src *': { 'wss://any.test/': true, 'ws://[::1]:9/': true, 'ws://127.0.0.1/': true, 'ws://192.0.2.1/': false },
+        "connect-src 'none'": { 'wss://any.test/': false },
+        "connect-src 'self'": { 'wss://abc/': false },
+        'connect-src WSS://Upper.Test': { 'wss://upper.test/': true },
+        'connect-src wss://path.test/only/': { 'wss://path.test/only/x': false },
+        'connect-src bridge.test': { 'wss://bridge.test/': false },
+        "default-src 'self' wss://d.test": { 'wss://d.test/': true, 'wss://e.test/': false },
+        'default-src *; connect-src wss://c.test': { 'wss://c.test/': true, 'wss://d.test/': false },
+        'connect-src wss://first.test; connect-src wss://second.test': { 'wss://first.test/': true, 'wss://second.test/': false },
+        "script-src 'self'; object-src 'self'": { 'wss://any.test/': true, 'ws://localhost/': true, 'ws://192.0.2.1/': false },
+        '': { 'wss://any.test/': true },
+    };
+    const misses = [];
+    for (const [csp, urls] of Object.entries(policyCases)) {
+        const shim = socketShim({ csp });
+        for (const [url, allowed] of Object.entries(urls)) {
+            const got = thrown(shim, `new WebSocket(${JSON.stringify(url)})`);
+            if ((got === 'no error') !== allowed) misses.push(`${csp} ${allowed ? 'refuses' : 'allows'} ${url} (${got})`);
+            if (!allowed && got !== 'no error' && got !== 'SecurityError: The operation is insecure.') misses.push(`${csp} ${url}: ${got}`);
+        }
+    }
+    assert.equal(misses.length + ' misses: ' + misses.join(' | '), '0 misses: ');
+    // A manifest without a policy, and the three names of this machine.
+    const open = socketShim();
+    for (const url of ['wss://any.test/', 'ws://localhost:1/', 'ws://127.0.0.1/', 'ws://[::1]/']) assert.equal(thrown(open, `new WebSocket('${url}')`), 'no error', url);
+    for (const url of ['ws://192.0.2.1/', 'ws://example.test/', 'ws://localhost.example.test/']) assert.equal(thrown(open, `new WebSocket('${url}')`), 'SecurityError: The operation is insecure.', url);
+}
+
+// socketDropFiresErrorThenClose: a connection that fails or drops fires error, then close with 1006, as in a browser;
+// so does a port that goes without a word, and a close before the socket opened.
+{
+    const shim = socketShim();
+    shim.run(`watch(new WebSocket('wss://x.test/')); sockets[0].deliver({ opened: { protocol: '' } });
+      sockets[0].deliver({ closed: { code: 1006, reason: '', wasClean: false } }); sockets[0].drop();`);
+    assert.equal(shim.run('seen.splice(0).join(" | ")'), 'open 1 | error 3 | close 3 1006 "" false');
+    shim.run(`globalThis.ws = watch(new WebSocket('wss://x.test/')); sockets[1].deliver({ opened: { protocol: '' } }); sockets[1].drop();`);
+    assert.equal(shim.run('seen.splice(0).join(" | ") + " " + ws.readyState'), 'open 1 | error 3 | close 3 1006 "" false 3');
+    shim.run(`watch(new WebSocket('wss://x.test/')); sockets[2].drop();`);
+    assert.equal(shim.run('seen.splice(0).join(" | ")'), 'error 3 | close 3 1006 "" false');
+    shim.run(`globalThis.ws = watch(new WebSocket('wss://x.test/')); ws.close();`);
+    assert.equal(shim.run('ws.readyState + " " + seen.length'), '2 0');
+    await tick();
+    assert.equal(shim.run('JSON.stringify(sockets[3].posted[1])'), '{"close":{}}');
+    shim.run(`sockets[3].deliver({ closed: { code: 1006, reason: '', wasClean: false } }); sockets[3].drop();`);
+    assert.equal(shim.run('seen.splice(0).join(" | ")'), 'error 3 | close 3 1006 "" false');
+    // A port Nook refuses to make fails the socket after the constructor returned.
+    const portless = socketShim({ extra: ` chrome.runtime.connectNative = () => { throw new Error('refused'); };` });
+    portless.run(`globalThis.ws = watch(new WebSocket('wss://x.test/'));`);
+    assert.equal(portless.run('ws.readyState + " " + seen.length'), '0 0');
+    await tick();
+    assert.equal(portless.run('seen.join(" | ")'), 'error 3 | close 3 1006 "" false');
+}
+
+// socketBufferedAmount: what was sent and has not left yet, in bytes; Nook says what left. After closing a send counts and
+// goes nowhere, as in a browser.
+{
+    const shim = socketShim();
+    shim.run(`globalThis.ws = new WebSocket('wss://x.test/'); sockets[0].deliver({ opened: { protocol: '' } });
+      ws.send('héllo'); ws.send(new ArrayBuffer(10)); ws.send(new Blob(['abc']));`);
+    assert.equal(shim.run('ws.bufferedAmount'), 19);
+    shim.run(`sockets[0].deliver({ sent: 6 }); sockets[0].deliver({ sent: 10 });`);
+    assert.equal(shim.run('ws.bufferedAmount'), 3);
+    await tick(); await tick();
+    shim.run(`sockets[0].deliver({ sent: 3 }); ws.close();`);
+    assert.equal(shim.run('ws.bufferedAmount'), 0);
+    shim.run(`ws.send('xy')`);
+    assert.equal(shim.run('ws.bufferedAmount + " " + sockets[0].posted.length'), '2 5');
+}
+
+// socketHandlersAndListeners: on<event> and addEventListener both, in the order they were set; a handler set again keeps
+// its place, and null removes it. The constants are on the class and on each socket.
+{
+    const shim = socketShim();
+    shim.run(`globalThis.order = []; globalThis.ws = new WebSocket('wss://x.test/');
+      ws.onopen = () => order.push('onopen'); ws.addEventListener('open', () => order.push('listener'));
+      ws.onmessage = () => order.push('first'); ws.addEventListener('message', e => order.push('listener ' + e.data)); ws.onmessage = e => order.push('onmessage ' + e.data);
+      ws.onerror = () => order.push('onerror'); ws.onclose = e => order.push('onclose ' + e.code);
+      ws.onerror = 'not a function';
+      sockets[0].deliver({ opened: { protocol: '' } }); sockets[0].deliver({ text: 'm' });
+      ws.onmessage = null; sockets[0].deliver({ text: 'n' });
+      sockets[0].deliver({ closed: { code: 1006, reason: '', wasClean: false } });`);
+    assert.equal(shim.run('order.join(" | ")'), 'onopen | listener | onmessage m | listener m | listener n | onclose 1006');
+    assert.equal(shim.run('[typeof ws.onopen, ws.onmessage, ws.onerror].join()'), 'function,,');
+    assert.equal(shim.run('[WebSocket.CONNECTING, WebSocket.OPEN, WebSocket.CLOSING, WebSocket.CLOSED, ws.CONNECTING, ws.OPEN, ws.CLOSING, ws.CLOSED].join()'),
+                 '0,1,2,3,0,1,2,3');
+    assert.equal(thrown(shim, `(function () { 'use strict'; WebSocket.OPEN = 9; })()`).startsWith('TypeError'), true);
+    assert.equal(shim.run(`['url', 'readyState', 'protocol', 'extensions', 'bufferedAmount', 'binaryType', 'onopen', 'send', 'close'].every(k => k in WebSocket.prototype && !Object.prototype.hasOwnProperty.call(ws, k))`), true);
+}
+
 console.log('extension compat shim: all checks passed');
 // The relay's message ports stay open, and would keep the process alive.
 process.exit(0);

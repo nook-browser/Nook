@@ -1409,6 +1409,220 @@
     });
   }
 
+  // A WebSocket that a service worker can open. In the system WebKit of macOS 27.2 a worker's `new WebSocket(url)` to an
+  // address its policy allows never returns (E18): WebKit runs the worker on its process's main run loop, and the
+  // socket's channel waits on that same thread (sample: WorkerMainRunLoop::postTaskForMode, constructJSWebSocket1,
+  // WebSocket::connect, WorkerThreadableWebSocketChannel, waitWithSTWParticipation, BinarySemaphore::waitUntil). The
+  // worker, the offscreen document and the side panel share that process, so the whole extension freezes for good.
+  // That cannot be detected without freezing, so a store build's worker always gets this one: one native port per
+  // socket, and Nook opens the connection. Pages keep WebKit's, which works there. Remove it once WebKit is repaired.
+  var SOCKET_TEXT = { SyntaxError: 'The string did not match the expected pattern.', SecurityError: 'The operation is insecure.',
+                      InvalidStateError: 'The object is in an invalid state.', InvalidAccessError: 'The object does not support the operation or argument.' };
+  function webSockets() {
+    if (!connect || !(g.clients && g.registration) || typeof g.EventTarget !== 'function' || typeof g.CloseEvent !== 'function') return;
+    var CONNECTING = 0, OPEN = 1, CLOSING = 2, CLOSED = 3, states = new WeakMap(), add = EventTarget.prototype.addEventListener,
+        remove = EventTarget.prototype.removeEventListener, dispatch = EventTarget.prototype.dispatchEvent;
+    function error(name) { return new DOMException(SOCKET_TEXT[name], name); }
+    function state(socket) {
+      var s = states.get(socket);
+      if (!s) throw new TypeError('Can only call WebSocket members on instances of WebSocket');
+      return s;
+    }
+    function utf8(text) { return new TextEncoder().encode(text).length; }
+    function wellFormed(text) { text = String(text); return typeof text.toWellFormed === 'function' ? text.toWellFormed() : text; }
+    function base64(bytes) {
+      var text = '';
+      for (var i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      return btoa(text);
+    }
+    function unbase64(text) {
+      var raw = atob(text), bytes = new Uint8Array(raw.length);
+      for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      return bytes;
+    }
+    function fire(socket, event) { dispatch.call(socket, event); }
+
+    function WebSocket(url) {
+      if (!new.target) throw new TypeError("Failed to construct 'WebSocket': Please use the 'new' operator.");
+      if (!arguments.length) throw new TypeError('Not enough arguments');
+      var u, protocols = arguments[1];
+      try { u = new URL(String(url), g.location.href); } catch (e) { throw error('SyntaxError'); }
+      if (u.protocol === 'http:') u.protocol = 'ws:'; else if (u.protocol === 'https:') u.protocol = 'wss:';
+      // A fragment, even an empty one, is refused: href keeps its '#'.
+      if ((u.protocol !== 'ws:' && u.protocol !== 'wss:') || u.href.indexOf('#') >= 0) throw error('SyntaxError');
+      if (!mayConnect(u)) throw error('SecurityError');
+      var list = protocols === undefined ? [] : protocols !== null && typeof protocols === 'object' && typeof protocols[Symbol.iterator] === 'function'
+        ? Array.from(protocols, String) : [String(protocols)];
+      list.forEach(function (p, i) { if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p) || list.indexOf(p) !== i) throw error('SyntaxError'); });
+      var socket = Reflect.construct(EventTarget, [], new.target);
+      var s = { url: u.href, origin: u.origin, readyState: CONNECTING, protocol: '', bufferedAmount: 0, binaryType: 'blob',
+                queue: [], reading: false, port: null, handlers: {} };
+      states.set(socket, s);
+      try {
+        s.port = connect();
+        s.port.onMessage.addListener(function (m) { heard(socket, s, m); });
+        s.port.onDisconnect.addListener(function () { s.port = null; ended(socket, s, 1006, '', false); });
+        s.port.postMessage({ socket: { url: s.url, protocols: list } });
+      } catch (e) {
+        // Never inside the constructor: the extension has not added a listener yet.
+        setTimeout(function () { ended(socket, s, 1006, '', false); }, 0);
+      }
+      return socket;
+    }
+
+    // What Nook posts on the port: {opened: {protocol}}, {text}, {data: <base64>}, {sent: <bytes>}, last {closed}.
+    function heard(socket, s, m) {
+      if (!m || s.readyState === CLOSED) return;
+      if (m.opened && s.readyState === CONNECTING) {
+        s.readyState = OPEN;
+        s.protocol = String(m.opened.protocol || '');
+        fire(socket, new Event('open'));
+      } else if ((typeof m.text === 'string' || typeof m.data === 'string') && s.readyState === OPEN) {
+        var data = typeof m.text === 'string' ? m.text : unbase64(m.data);
+        if (typeof data !== 'string') data = s.binaryType === 'arraybuffer' ? data.buffer : new Blob([data]);
+        fire(socket, new MessageEvent('message', { data: data, origin: s.origin }));
+      } else if (typeof m.sent === 'number') {
+        s.bufferedAmount = Math.max(0, s.bufferedAmount - m.sent);
+      } else if (m.closed) {
+        ended(socket, s, Number(m.closed.code) || 1006, String(m.closed.reason || ''), m.closed.wasClean === true);
+      }
+    }
+
+    function ended(socket, s, code, reason, wasClean) {
+      if (s.readyState === CLOSED) return;
+      s.readyState = CLOSED;
+      s.queue = [];
+      if (s.port) { try { s.port.disconnect(); } catch (e) {} s.port = null; }
+      if (!wasClean) fire(socket, new Event('error'));
+      fire(socket, new CloseEvent('close', { code: code, reason: reason, wasClean: wasClean }));
+    }
+
+    // In the order sent: a Blob is read before it leaves, and what was sent after it waits.
+    function pump(s) {
+      while (s.queue.length && !s.reading && s.port) {
+        var item = s.queue[0];
+        if (item.blob) {
+          s.reading = true;
+          item.blob.arrayBuffer().then(function (buffer) { return new Uint8Array(buffer); }, function () { return new Uint8Array(0); }).then(function (bytes) {
+            s.reading = false;
+            if (s.queue[0] !== item) return;
+            s.queue[0] = { bytes: bytes };
+            pump(s);
+          });
+          return;
+        }
+        s.queue.shift();
+        try { s.port.postMessage(item.close ? { close: item.close } : item.bytes ? { data: base64(item.bytes) } : { text: item.text }); } catch (e) {}
+      }
+    }
+
+    WebSocket.prototype = Object.create(EventTarget.prototype);
+    Object.setPrototypeOf(WebSocket, EventTarget);
+    Object.defineProperty(WebSocket.prototype, 'constructor', { value: WebSocket, writable: true, configurable: true });
+    Object.defineProperty(WebSocket.prototype, Symbol.toStringTag, { value: 'WebSocket', configurable: true });
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(function (name, i) {
+      [WebSocket, WebSocket.prototype].forEach(function (o) { Object.defineProperty(o, name, { value: i, enumerable: true }); });
+    });
+    function member(name, get, set) {
+      Object.defineProperty(WebSocket.prototype, name, { get: get, set: set, enumerable: true, configurable: true });
+    }
+    ['url', 'readyState', 'protocol', 'bufferedAmount'].forEach(function (name) {
+      member(name, function () { return state(this)[name]; });
+    });
+    // shortcut: no Sec-WebSocket-Extensions is reported (ruling R43), so extensions stays empty; report it when one matters.
+    member('extensions', function () { state(this); return ''; });
+    member('binaryType', function () { return state(this).binaryType; }, function (value) {
+      if (value === 'blob' || value === 'arraybuffer') state(this).binaryType = value;
+    });
+    // An event handler keeps the place among the listeners it took when first set, and null removes it.
+    ['open', 'message', 'error', 'close'].forEach(function (type) {
+      member('on' + type, function () { var h = state(this).handlers[type]; return h ? h.f : null; }, function (f) {
+        var s = state(this), h = s.handlers[type];
+        if (typeof f !== 'function') {
+          if (h) { remove.call(this, type, h.call); delete s.handlers[type]; }
+          return;
+        }
+        if (h) { h.f = f; return; }
+        h = s.handlers[type] = { f: f };
+        h.call = function (e) { return h.f.call(this, e); };
+        add.call(this, type, h.call);
+      });
+    });
+    WebSocket.prototype.send = function (data) {
+      var s = state(this), item;
+      if (!arguments.length) throw new TypeError('Not enough arguments');
+      if (s.readyState === CONNECTING) throw error('InvalidStateError');
+      if (typeof Blob === 'function' && data instanceof Blob) item = { blob: data, size: data.size };
+      else if (data instanceof ArrayBuffer) item = { bytes: new Uint8Array(data.slice(0)) };
+      else if (ArrayBuffer.isView(data)) item = { bytes: new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)) };
+      else item = { text: wellFormed(data) };
+      s.bufferedAmount += item.size !== undefined ? item.size : item.bytes ? item.bytes.length : utf8(item.text);
+      // Once closing, a message counts and goes nowhere, as in a browser.
+      if (s.readyState !== OPEN) return;
+      s.queue.push(item);
+      pump(s);
+    };
+    WebSocket.prototype.close = function (code, reason) {
+      var s = state(this), frame = {};
+      if (code !== undefined) {
+        // WebIDL's [Clamp] unsigned short: clamped, then rounded half to even.
+        var n = Math.min(Math.max(Number(code) || 0, 0), 65535), whole = Math.floor(n);
+        code = n - whole > 0.5 || (n - whole === 0.5 && whole % 2) ? whole + 1 : whole;
+        if (code !== 1000 && (code < 3000 || code > 4999)) throw error('InvalidAccessError');
+        frame.code = code;
+      }
+      if (reason !== undefined) {
+        frame.reason = wellFormed(reason);
+        if (utf8(frame.reason) > 123) throw error('SyntaxError');
+      }
+      if (s.readyState === CLOSING || s.readyState === CLOSED) return;
+      // Before the socket opened Nook drops the connection, and the socket fails as a browser's does.
+      s.readyState = CLOSING;
+      s.queue.push({ close: frame });
+      pump(s);
+    };
+    Object.defineProperty(g, 'WebSocket', { value: WebSocket, writable: true, configurable: true, enumerable: false });
+
+    // wss: anywhere, ws: to this machine only, and both only where the extension's own policy allows. Nook's socket does
+    // not pass through WebKit, which would apply it.
+    var LOCAL = ['localhost', '127.0.0.1', '[::1]'], policy;
+    function mayConnect(u) {
+      if (u.protocol === 'ws:' && LOCAL.indexOf(u.hostname) < 0) return false;
+      if (policy === undefined) policy = connectSources();
+      return !policy || policy.some(function (source) { return sourceMatches(source.toLowerCase(), u); });
+    }
+    // connect-src, else default-src, of content_security_policy.extension_pages; null when neither is there.
+    function connectSources() {
+      var csp = null, directives = {};
+      try { csp = g.chrome.runtime.getManifest().content_security_policy; } catch (e) {}
+      var text = csp && typeof csp === 'object' ? csp.extension_pages : null;
+      if (typeof text !== 'string') return null;
+      text.split(';').forEach(function (directive) {
+        var tokens = directive.trim().split(/\s+/), name = tokens.shift().toLowerCase();
+        if (name && !directives.hasOwnProperty(name)) directives[name] = tokens.filter(Boolean);
+      });
+      return directives['connect-src'] || directives['default-src'] || null;
+    }
+    // CSP3 matches the address the handshake fetches, which is http: for ws: and https: for wss:.
+    // shortcut: scheme sources, host sources with a `*.` wildcard and a port, 'self', * and 'none' only; any other form, a
+    // path included, matches nothing (ruling R43). Read more forms when an extension needs them.
+    function sourceMatches(source, u) {
+      var scheme = u.protocol === 'wss:' ? 'https' : 'http', own = g.location.protocol.slice(0, -1);
+      function schemeMatches(a) { return a === scheme || (a === 'http' && scheme === 'https') || a === 'ws' || (a === 'wss' && scheme === 'https'); }
+      if (source === '*') return true;
+      if (source === "'self'") return u.protocol === g.location.protocol && u.host === g.location.host;
+      var only = /^([a-z][a-z0-9+.\-]*):$/.exec(source);
+      if (only) return schemeMatches(only[1]);
+      var m = /^(?:([a-z][a-z0-9+.\-]*):\/\/)?(\*|(?:\*\.)?[a-z0-9\-]+(?:\.[a-z0-9\-]+)*)(?::(\d+|\*))?$/.exec(source);
+      if (!m || !schemeMatches(m[1] || own)) return false;
+      var host = m[2], port = m[3];
+      if (host !== '*' && (host.indexOf('*.') === 0 ? u.hostname.slice(-(host.length - 1)) !== host.slice(1) : u.hostname !== host)) return false;
+      if (port === '*') return true;
+      // No port in the source is the default port only.
+      return port === undefined ? u.port === '' : Number(port) === Number(u.port || (scheme === 'https' ? 443 : 80));
+    }
+  }
+
   // Each part stands alone: a failure in one must never stop the extension's own code from loading.
   [identity, globals, imports].forEach(function (part) { try { part(); } catch (e) {} });
   var roots = g.browser && g.browser !== g.chrome ? [g.chrome, g.browser] : [g.chrome];
@@ -1417,4 +1631,6 @@
     // after surface too, which gives onMessageExternal where WebKit has none.
     [channel, startup, answers, ownChannel, surface, external, alarms, newTabs].forEach(function (part) { try { part(root); } catch (e) {} });
   });
+  // After the channel, which it rides on.
+  try { webSockets(); } catch (e) {}
 })();
