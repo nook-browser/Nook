@@ -990,47 +990,77 @@
     downloads.onChanged = downloadChanges().event;
     downloads.download = function (options) {
       var asked = Object.assign({}, options);
-      var url = asked.url = asked.url === undefined ? '' : String(asked.url), blob = blobs[url];
+      // As the URL standard reads it: white space around the address is no part of it.
+      var url = asked.url = String(asked.url === undefined ? '' : asked.url).replace(/^[ \t\n\r\f]+|[ \t\n\r\f]+$/g, ''), blob = blobs[url];
       var read = !blob ? Promise.resolve() : blob.arrayBuffer().then(function (buffer) {
         asked.data = base64(new Uint8Array(buffer));
         asked.mime = blob.type;
       }, function () {});
       // Subscribed before the call goes out, so that the end Nook tells right after its answer reaches this context.
-      downloadChanges().listen();
-      return settle(root, arguments, read.then(function () { return native('downloads', 'download', [asked]); }));
+      var changes = downloadChanges();
+      changes.started();
+      return settle(root, arguments, read.then(function () { return native('downloads', 'download', [asked]); }).then(function (id) {
+        changes.answered(id);
+        return id;
+      }, function (e) {
+        changes.answered(null);
+        throw e;
+      }));
     };
   }
 
-  // downloads.onChanged. Nook writes the file before download() answers and tells its end right after, before a listener
-  // added in the answer's then exists, as in the common download(o).then(id => onChanged.addListener(...)). A change no
-  // listener of this context heard is held, and handed once and in order to the first listener added within 2 s; after
-  // that it is dropped. One for every root: a held change goes to one listener only. Once the shim listens it stays
-  // subscribed: the changes are the extension's own downloads.
+  // downloads.onChanged. Nook writes the file before download() answers and tells its end right after, and that end can
+  // come before a listener added in the answer's then exists, as in the common download(o).then(id =>
+  // onChanged.addListener(...)) (measured in Nook). So each change is held for 2 s of its own and handed, once, to every
+  // listener added meanwhile; a listener there already hears it as it comes. A change heard is held too: of two downloads
+  // started together, the first one's listener may hear the second's end before the second's listener is added. One for
+  // every root. The shim is subscribed only while a listener of the extension's own, a held change or a download of this
+  // context still waiting for its end needs it: Nook wakes a sleeping worker for an event it subscribed to.
   var HOLD_MS = 2000, changes = null;
   function downloadChanges() {
     if (changes) return changes;
-    var event = nativeEvent('downloads.onChanged'), listeners = [], held = [], timer = null, listening = false;
+    var event = nativeEvent('downloads.onChanged'), listeners = [], held = [], listening = false;
+    // Downloads of this context not yet answered or not yet ended, and the ends heard before their answer.
+    var waiting = 0, awaited = {}, early = {};
     function call(f, delta) { if (listeners.indexOf(f) >= 0) try { f(delta); } catch (e) { console.error(e); } }
+    function follow() {
+      var wanted = listeners.length > 0 || held.length > 0 || waiting > 0;
+      if (wanted === listening) return;
+      listening = wanted;
+      if (wanted) event.addListener(hear); else event.removeListener(hear);
+    }
+    function settled() {
+      waiting--;
+      if (!waiting) early = {};
+    }
     function hear(delta) {
-      if (listeners.length) return listeners.slice().forEach(function (f) { call(f, delta); });
-      held.push(delta);
-      if (!timer) timer = setTimeout(function () { held = []; timer = null; }, HOLD_MS);
+      var entry = { delta: delta, given: listeners.slice() };
+      held.push(entry);
+      entry.timer = setTimeout(function () { held.splice(held.indexOf(entry), 1); follow(); }, HOLD_MS);
+      var id = delta && delta.id, ended = delta && delta.state && delta.state.current !== 'in_progress';
+      if (ended && awaited[id]) { delete awaited[id]; settled(); } else if (ended && waiting) early[id] = true;
+      entry.given.forEach(function (f) { call(f, delta); });
+      follow();
     }
     changes = {
-      listen: function () { if (!listening) { listening = true; event.addListener(hear); } },
+      started: function () { waiting++; follow(); },
+      answered: function (id) {
+        if (id === null || id === undefined || early[id]) { delete early[id]; settled(); } else awaited[id] = true;
+        follow();
+      },
       event: {
         addListener: function (f) {
           if (typeof f !== 'function' || listeners.indexOf(f) >= 0) return;
           listeners.push(f);
-          changes.listen();
-          if (!held.length) return;
-          var given = held;
-          held = [];
-          clearTimeout(timer);
-          timer = null;
-          Promise.resolve().then(function () { given.forEach(function (delta) { call(f, delta); }); });
+          follow();
+          var owed = held.filter(function (entry) { return entry.given.indexOf(f) < 0; });
+          owed.forEach(function (entry) { entry.given.push(f); });
+          if (owed.length) Promise.resolve().then(function () { owed.forEach(function (entry) { call(f, entry.delta); }); });
         },
-        removeListener: function (f) { listeners = listeners.filter(function (x) { return x !== f; }); },
+        removeListener: function (f) {
+          listeners = listeners.filter(function (x) { return x !== f; });
+          follow();
+        },
         hasListener: function (f) { return listeners.indexOf(f) >= 0; },
         hasListeners: function () { return listeners.length > 0; }
       }

@@ -2014,46 +2014,91 @@ function heldDownloads() {
       };` });
     return { shim, live };
 }
-// heldChangeListenerBefore: a listener added before download() hears the end once, as it happens.
+// The announced set: what this context last told Nook it listens for.
+const announced = held => held.shim.run('order.filter(o => o.startsWith("subscribe")).at(-1)');
+const recorder = name => `globalThis.${name} = []; chrome.downloads.onChanged.addListener(function listener(d) { ${name}.push(d.id + ' ' + d.state.current); })`;
+// heldChangeListenerBefore: a listener added before download() hears the end once, as it comes.
 const heldBefore = heldDownloads();
-heldBefore.shim.run(`globalThis.heard = []; chrome.downloads.onChanged.addListener(d => heard.push(d.id + ' ' + d.state.current));`);
+heldBefore.shim.run(recorder('heard'));
 assert.equal(await heldBefore.shim.run(`chrome.downloads.download({ url: 'data:,a', filename: 'a.txt' })`), 1);
 await pause(20);
-assert.equal(heldBefore.shim.run('heard.join()') + ' ' + heldBefore.live.size, '1 complete 0');
+assert.equal(heldBefore.shim.run('heard.join()'), '1 complete');
 // heldChangeListenerInThen: the shim subscribed before the request went out, and a listener added in the answer's then
-// hears the end once, held for it. Nothing stays armed.
+// hears the end once.
 const heldThen = heldDownloads();
 assert.equal(await heldThen.shim.run(`chrome.downloads.download({ url: 'data:,b', filename: 'b.txt' }).then(id => new Promise(done => {
-  globalThis.heard = [];
-  chrome.downloads.onChanged.addListener(d => heard.push(d.id + ' ' + d.state.current));
+  ${recorder('heard')};
   setTimeout(() => done(heard.join()), 30);
 }))`), '1 complete');
-assert.equal(heldThen.shim.run('order.join()'), 'subscribe downloads.onChanged,request download');
-assert.equal(heldThen.live.size, 0);
-// heldChangeDropped: a listener added 3 s later hears nothing; the hold lasted 2 s and no timer is left.
+assert.equal(heldThen.shim.run('order.slice(0, 2).join()'), 'subscribe downloads.onChanged,request download');
+// heldChangeRealCaller: Claude 1.0.109's listener, which removes itself on the end, added in the answer's then.
+const heldOnce = heldDownloads();
+assert.equal(await heldOnce.shim.run(`chrome.downloads.download({ url: 'data:,o', filename: 'o.txt' }).then(id => new Promise(done => {
+  const t = d => { if (d.id === id && d.state.current === 'complete') { chrome.downloads.onChanged.removeListener(t); done('ended ' + id); } };
+  chrome.downloads.onChanged.addListener(t);
+  setTimeout(() => done('waited'), 500);
+}))`), 'ended 1');
+// heldChangeEveryLateListener: two downloads started together, each listening in its own then, each hear their own end,
+// and each other's, which they ignore by id.
+const heldPair = heldDownloads();
+assert.equal(String(await heldPair.shim.run(`globalThis.pair = { a: [], b: [] };
+  Promise.all(['a', 'b'].map(k => chrome.downloads.download({ url: 'data:,' + k, filename: k + '.txt' }).then(id => new Promise(done => {
+    chrome.downloads.onChanged.addListener(d => { pair[k].push(d.id); if (d.id === id && d.state.current === 'complete') done(k + ' ' + id); });
+    setTimeout(() => done(k + ' waited'), 500);
+  }))))`)), 'a 1,b 2');
+assert.equal(heldPair.shim.run('pair.a.sort().join() + " " + pair.b.sort().join()'), '1,2 1,2');
+// heldChangeHeardIsHeldToo: the race of two downloads started together, staged: the second's end comes while only the
+// first one's listener is there, and the second's listener, added just after, still gets it.
+const heldRace = heldDownloads();
+heldRace.shim.run(`globalThis.race = { a: [], b: [] }; chrome.downloads.onChanged.addListener(d => race.a.push(d.id));`);
+await pause(5);
+heldRace.shim.run(`emitChange({ event: 'downloads.onChanged', args: [{ id: 5, state: { previous: 'in_progress', current: 'complete' } }] })`);
+heldRace.shim.run(`chrome.downloads.onChanged.addListener(d => race.b.push(d.id));`);
+await pause(20);
+assert.equal(heldRace.shim.run('race.a.join() + " " + race.b.join()'), '5 5');
+// heldChangeSurvivesListener: with two ends held, a listener that removes itself on its first change, and one that throws,
+// cost a later listener none of them; each gets each change once.
+const heldSelf = heldDownloads();
+await heldSelf.shim.run(`globalThis.got = { first: [], second: [], third: [] };
+  Promise.all([chrome.downloads.download({ url: 'data:,x', filename: 'x.txt' }), chrome.downloads.download({ url: 'data:,y', filename: 'y.txt' })])`);
+heldSelf.shim.run(`chrome.downloads.onChanged.addListener(function once(d) { got.first.push(d.id); chrome.downloads.onChanged.removeListener(once); });
+  chrome.downloads.onChanged.addListener(d => { got.second.push(d.id); throw new Error('a listener fails'); });`);
+await pause(20);
+heldSelf.shim.run(`chrome.downloads.onChanged.addListener(d => got.third.push(d.id));`);
+await pause(20);
+assert.equal(heldSelf.shim.run('JSON.stringify(got)'), '{"first":[1],"second":[1,2],"third":[1,2]}');
+assert.equal(heldSelf.live.size, 2);
+// heldChangeOwnTimer: each change is held 2 s of its own, counted from when it came.
+const heldStagger = heldDownloads();
+assert.equal(await heldStagger.shim.run(`chrome.downloads.download({ url: 'data:,s', filename: 's.txt' })`), 1);
+// A listener of the extension's own comes and goes: the shim stays subscribed while the end is held.
+heldStagger.shim.run(`globalThis.brief = d => {}; chrome.downloads.onChanged.addListener(brief); chrome.downloads.onChanged.removeListener(brief);`);
+await pause(1500);
+heldStagger.shim.run(`emitChange({ event: 'downloads.onChanged', args: [{ id: 9, state: { previous: 'in_progress', current: 'interrupted' } }] })`);
+assert.equal(heldStagger.live.size, 2);
+// heldChangeDropped: a download nobody listened for.
 const heldLate = heldDownloads();
 assert.equal(await heldLate.shim.run(`chrome.downloads.download({ url: 'data:,c', filename: 'c.txt' })`), 1);
+await pause(800);
+heldStagger.shim.run(recorder('late'));
 await pause(20);
-assert.equal(heldLate.live.size, 1);
-await pause(3000);
-assert.equal(heldLate.live.size, 0);
-heldLate.shim.run(`globalThis.heard = []; chrome.downloads.onChanged.addListener(d => heard.push(d.id))`);
+assert.equal(heldStagger.shim.run('late.join()'), '9 interrupted');
+await pause(1500);
+// Nothing is held any more, and no timer is left. A context with a listener of the extension's own stays subscribed; one
+// whose end was handed over or dropped, and whose listeners went, no longer is, so Nook wakes no worker for it.
+for (const [name, held] of Object.entries({ heldBefore, heldThen, heldOnce, heldPair, heldRace, heldSelf, heldStagger, heldLate })) {
+    assert.equal(held.live.size, 0, name + ' left a timer armed');
+}
+assert.deepEqual([heldBefore, heldThen, heldPair, heldRace, heldSelf, heldStagger].map(announced), Array(6).fill('subscribe downloads.onChanged'));
+assert.deepEqual([heldOnce, heldLate].map(announced), ['subscribe ', 'subscribe ']);
+heldLate.shim.run(recorder('heard'));
 await pause(20);
 assert.equal(heldLate.shim.run('heard.length'), 0);
-// heldChangeToFirstListenerOnly: of two listeners added in the then, the first gets the held end, once; a later change
-// reaches both.
-const heldTwo = heldDownloads();
-assert.equal(await heldTwo.shim.run(`chrome.downloads.download({ url: 'data:,d', filename: 'd.txt' }).then(id => {
-  globalThis.first = []; globalThis.second = [];
-  chrome.downloads.onChanged.addListener(d => first.push(d.id + ' ' + d.state.current));
-  chrome.downloads.onChanged.addListener(d => second.push(d.id + ' ' + d.state.current));
-  return id;
-})`), 1);
-await pause(20);
-assert.equal(heldTwo.shim.run('first.join() + " | " + second.join()'), '1 complete | ');
-heldTwo.shim.run(`emitChange({ event: 'downloads.onChanged', args: [{ id: 7, state: { previous: 'in_progress', current: 'interrupted' } }] })`);
-assert.equal(heldTwo.shim.run('first.join() + " | " + second.join()'), '1 complete,7 interrupted | 7 interrupted');
-assert.equal(heldTwo.live.size, 0);
+assert.equal(announced(heldLate), 'subscribe downloads.onChanged');
+
+// downloadTrimsURL: white space around the address is no part of it, as the URL standard reads it.
+assert.equal(await dl.run(`(globalThis.padded = URL.createObjectURL(new Blob(['pad'], { type: 'text/plain' }))) && chrome.downloads.download({ url: ' \\n' + padded + '\\t ' }).then(id => typeof id)`), 'number');
+assert.deepEqual([downloadsAsked(downloadNook).at(-1).url, downloadsAsked(downloadNook).at(-1).mime], [dl.run('padded'), 'text/plain']);
 
 // largeDownload: a GIF of tens of megabytes is read here and crosses whole.
 const bigNook = downloadsNook();

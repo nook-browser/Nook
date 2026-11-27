@@ -1624,7 +1624,7 @@ struct ExtensionCompatBridgeCheck {
         precondition(h.failure(h.call("download", [["url": "blob:webkit-extension://abc/1", "data": "not base64!"]])) == "Invalid URL")
         precondition(h.failure(h.call("download", [[String: Any]()])) == "Invalid URL")
         // Ruling R47: Nook does not fetch into the Downloads folder for an extension. Bytes sent with such a URL change nothing.
-        for web in ["https://example.com/x.gif", "http://127.0.0.1:47911/x.gif", "HTTPS://bank.example/x"] {
+        for web in ["https://example.com/x.gif", "http://127.0.0.1:47911/x.gif", "HTTPS://bank.example/x", " \t\nhttps://x"] {
             precondition(h.failure(h.call("download", [["url": web, "data": "R0lGODlh"]])) == "downloads.download is not available for http(s) addresses", web)
         }
         precondition(h.failure(h.call("pause", [1])) == "downloads.pause is not available")
@@ -1727,6 +1727,9 @@ struct ExtensionCompatBridgeCheck {
         precondition(h.item(gif)?["url"] as? String == "data:image/gif;base64,R0lGODlh" && h.item(gif)?["state"] as? String == "complete")
         precondition(h.saved.map(\.source) == ["data:image/gif;base64,", "data:,"], "\(h.saved.map(\.source))")
         precondition(h.failure(h.call("download", [["url": "data:;base64,@@@", "filename": "bad.txt"]])) == "Invalid URL")
+        // White space around the address is no part of it.
+        guard let padded = h.download(["url": "\n data:,ok \t\r\u{0C}", "filename": "padded.txt"]) else { preconditionFailure("no download") }
+        precondition(h.file("padded.txt") == Data("ok".utf8) && h.item(padded)?["url"] as? String == "data:,ok")
         // Bytes sent with a data: URL are not taken: the URL is the file.
         precondition(h.download(["url": "data:,real", "data": Data("spoof".utf8).base64EncodedString(), "filename": "real.txt"]) != nil)
         precondition(h.file("real.txt") == Data("real".utf8))

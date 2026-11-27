@@ -127,7 +127,8 @@ final class ExtensionCompatDownloads: ExtensionCompatAPI {
     /// `saveAs` shows no panel: the file is saved as for `false`.
     private func download(_ options: [String: Any], from context: WKWebExtensionContext,
                           reply: @escaping (Result<Any?, ExtensionCompatError>) -> Void) {
-        let address = options["url"] as? String ?? ""
+        // As the URL standard reads it: white space around the address is no part of it.
+        let address = (options["url"] as? String ?? "").trimmingCharacters(in: CharacterSet(charactersIn: " \t\n\r\u{0C}"))
         let scheme = address.contains(":") ? address.prefix { $0 != ":" }.lowercased() : ""
         if scheme == "http" || scheme == "https" {
             return reply(.failure(ExtensionCompatError("downloads.download is not available for http(s) addresses")))
