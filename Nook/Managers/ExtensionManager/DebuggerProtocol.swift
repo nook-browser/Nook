@@ -31,9 +31,10 @@
 //  which hands it to the key window (the person's text view typed it; Cmd-letters fired menu
 //  items); a right press or Control-click makes WebKit open a native context menu whose tracking
 //  loop holds the main thread until dismissed; and a plain mouseMoved never reaches the page (see
-//  mouse()). Key and mouse events wait in WebKit until the page has handled the one before, while
-//  inserted text and scripts go at once, so input commands answer once the page has handled them
-//  (see waitUntilHandled()).
+//  mouse()). By reading WebKit, key and mouse-button events wait in a queue until the page has
+//  handled the one before, while inserted text and scripts go at once; measured, a command answered
+//  on queueing let the client's next one overtake it, so input commands answer once the page has
+//  handled them (see waitUntilHandled()).
 //
 
 import Foundation
@@ -265,12 +266,10 @@ enum DebuggerProtocol {
         view.keyDown(with: event)
     }
 
-    /// Returns once the page has handled the event just handed to the view, or after 500 ms. WebKit holds key and
-    /// mouse events until the page has handled the one before, and sends inserted text and scripts at once, so an
-    /// answer on handing over let the client's next command overtake the event (measured on a page slow to handle
-    /// keys: insertText typed before a Backspace sent ahead of it). A script sent now follows the event to the page
-    /// and answers after its acknowledgement. A page that cannot answer (a dialog, a long script, no process) only
-    /// delays the command.
+    /// Returns once the page has handled the key or mouse-button event just handed to the view (see the header), or after
+    /// 500 ms, past which the next command follows only the event being handled, not those queued behind it. A wheel is
+    /// best effort: measured, its listeners have run but its scroll may land later. WebKit runs public evaluations as a
+    /// user gesture only while the script runs (measured), so this empty one gives the document no activation.
     private static func waitUntilHandled(_ view: WKWebView) async {
         let (answered, done) = AsyncStream.makeStream(of: Void.self)
         view.callAsyncJavaScript("", arguments: [:], in: nil, in: world) { _ in done.finish() }
