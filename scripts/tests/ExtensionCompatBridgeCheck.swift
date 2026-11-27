@@ -335,17 +335,24 @@ struct ExtensionCompatBridgeCheck {
         var clock = Date()
         debugger.now = { clock }
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        let swapped = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
         view.loadHTMLString("<p>page</p>", baseURL: nil)
-        spin(10) { !view.isLoading }
+        swapped.loadHTMLString("<p>swapped</p>", baseURL: nil)
+        spin(10) { !view.isLoading && !swapped.isLoading }
         let tab = UUID(), other = UUID()
         let handle = tab.uuidString, otherHandle = other.uuidString
+        // The app's side: the view each tab has now, the extensions it refuses, and who asked.
+        var views = [tab: view, other: view]
+        var refused: Set<String> = []
+        var askedBy: [String] = []
         var driven: [UUID: [Bool]] = [:]
         var fronted = 0
-        debugger.page = { id in
-            [tab, other].contains(id)
-                ? DebuggerPage(webView: view, bringToFront: { fronted += 1 }, setDriven: { driven[id, default: []].append($0) })
-                : nil
+        debugger.page = { id, context in
+            askedBy.append(context.uniqueIdentifier)
+            guard !refused.contains(context.uniqueIdentifier), let webView = views[id] else { return nil }
+            return DebuggerPage(webView: webView, bringToFront: { fronted += 1 })
         }
+        debugger.setDriven = { driven[$0, default: []].append($1) }
 
         /// Starts a call; what it answered so far, and it must answer once.
         func send(_ method: String, _ args: [Any], from context: WKWebExtensionContext = a) -> () -> [Reply] {
@@ -411,14 +418,41 @@ struct ExtensionCompatBridgeCheck {
         precondition(failure(call("attach", [handle, "1.3"], from: b)) == "alreadyAttached")
         precondition(driven[tab] == [true])
 
-        // evaluateTimeout: a script past its timeout is answered as Chrome answers one it terminated.
+        // pageResolvedPerCommand: each command runs on the view the tab has now, and fails while the app gives none.
+        func text() -> String? {
+            object(try? command(handle, "Runtime.evaluate", ["expression": "document.body.textContent"]).get(), "result")?["value"] as? String
+        }
+        precondition(text() == "page")
+        views[tab] = swapped
+        precondition(text() == "swapped")
+        views[tab] = nil
+        events = []
+        let targetClosed = #"{"code":-32000,"message":"Target closed"}"#
+        precondition(failure(command(handle, "Runtime.evaluate", ["expression": "1"])) == targetClosed)
+        precondition(failure(command(handle, "Page.bringToFront")) == targetClosed && fronted == 1)
+        // The session stays: the app ends it when the tab closes.
+        precondition(events.isEmpty && driven[tab] == [true])
+        views[tab] = view
+        precondition(text() == "page")
+
+        // evaluateTimeout: a script past its timeout is answered as Chrome answers one it terminated, and once only.
         let started = Date()
-        let slow = try? command(handle, "Runtime.evaluate",
-                                ["expression": "new Promise(r => setTimeout(r, 3000))", "awaitPromise": true, "timeout": 100]).get()
+        let slowAnswers = send("sendCommand", [handle, "Runtime.evaluate", ["expression": "window.slow = new Promise(r => setTimeout(r, 3000))",
+                                                                           "awaitPromise": true, "timeout": 100]])
+        // A command that answers before its timeout stops the timer.
+        let quickAnswers = send("sendCommand", [handle, "Runtime.evaluate", ["expression": "6 * 7", "timeout": 200]])
+        spin(10) { !slowAnswers().isEmpty && !quickAnswers().isEmpty }
         precondition(Date().timeIntervalSince(started) < 2)
+        let slow = try? slowAnswers()[0].get()
         precondition(object(slow, "result")?["subtype"] as? String == "error")
         precondition(object(object(slow, "exceptionDetails"), "exception")?["description"] as? String == "Execution was terminated")
         precondition(object(slow, "exceptionDetails")?["text"] as? String == "Uncaught")
+        // Once the script has settled, its own answer is dropped, and the stopped timer never answered.
+        let settled = try? command(handle, "Runtime.evaluate", ["expression": "window.slow.then(() => 'settled')", "awaitPromise": true]).get()
+        precondition(object(settled, "result")?["value"] as? String == "settled")
+        spin(0.3) { false }
+        precondition(slowAnswers().count == 1 && quickAnswers().count == 1)
+        precondition(object(try? quickAnswers()[0].get(), "result")?["value"] as? Int == 42)
 
         // eventsGatedByDomain: a domain's events flow once the client enabled it, and stop when it disables it.
         let console: [String: Any] = ["type": "log", "args": [["type": "string", "value": "hi"]]]
@@ -445,8 +479,11 @@ struct ExtensionCompatBridgeCheck {
                                      respond: { answered.append(($0, $1)) })
         }
         let noDialog = #"{"code":-32602,"message":"No dialog is showing"}"#
+        let invalid = #"{"code":-32602,"message":"Invalid parameters"}"#
         precondition(!dialog() && !dialog(on: other) && answered.isEmpty)
         precondition(failure(command(handle, "Page.handleJavaScriptDialog", ["accept": true])) == noDialog)
+        // The parameters are checked first, as in Chrome.
+        precondition(failure(command(handle, "Page.handleJavaScriptDialog")) == invalid)
         precondition(failure(command(handle, "Page.enable")) == nil)
         events = []
         precondition(dialog())
@@ -455,6 +492,9 @@ struct ExtensionCompatBridgeCheck {
         precondition(opening?["url"] as? String == "https://a.test/" && opening?["message"] as? String == "Name?")
         precondition(opening?["type"] as? String == "prompt" && opening?["defaultPrompt"] as? String == "Bob")
         precondition(opening?["hasBrowserHandler"] as? Bool == true)
+        // Without `accept` there is no answer, and the dialog waits for one.
+        precondition(failure(command(handle, "Page.handleJavaScriptDialog", ["accept": "yes", "promptText": "Ada"])) == invalid)
+        precondition(answered.isEmpty)
         precondition(failure(command(handle, "Page.handleJavaScriptDialog", ["accept": true, "promptText": "Ada"])) == nil)
         precondition(answered.count == 1 && answered[0].accept && answered[0].text == "Ada")
         let closed = events.last?.args[2] as? [String: Any]
@@ -483,6 +523,17 @@ struct ExtensionCompatBridgeCheck {
         precondition(failure(call("attach", [otherHandle, "1.3"])) == nil)
         precondition(failure(call("detach", [otherHandle])) == nil && driven[other] == [true, false] && events.count == 1)
         precondition(failure(call("detach", [otherHandle])) == "notAttached")
+
+        // pageSeesCallerContext: the app gives the page as the calling extension may drive it.
+        refused = [b.uniqueIdentifier]
+        askedBy = []
+        precondition(failure(call("attach", [handle, "1.3"], from: b)) == "noTab" && askedBy == [b.uniqueIdentifier])
+        precondition(failure(call("attach", [handle, "1.3"])) == nil && askedBy.last == a.uniqueIdentifier)
+        precondition(failure(command(handle, "Page.bringToFront")) == nil && askedBy.last == a.uniqueIdentifier)
+        // A refused extension does not learn that another one is attached.
+        precondition(failure(call("attach", [handle, "1.3"], from: b)) == "noTab")
+        precondition(failure(call("detach", [handle])) == nil && driven[tab]?.suffix(2) == [true, false])
+        refused = []
 
         // contextUnloadDetaches: an extension that goes takes its sessions and probes along, and only its own.
         precondition(failure(call("attach", [handle, "1.3"])) == nil)

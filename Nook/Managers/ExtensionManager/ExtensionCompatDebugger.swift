@@ -14,13 +14,11 @@
 import Foundation
 import WebKit
 
-/// A tab as the debugger drives it. The app supplies it.
+/// A tab as one extension may drive it. The app supplies it for each command; nothing keeps it.
 struct DebuggerPage {
     let webView: WKWebView
     /// Selects the tab in its window.
     let bringToFront: () -> Void
-    /// On while a client is attached: the app keeps the page loaded where input reaches it.
-    let setDriven: (Bool) -> Void
 }
 
 @MainActor
@@ -28,8 +26,10 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
     let name = "debugger"
     let permission: String? = "debugger"
 
-    /// The tab with this item id, or nil when there is none.
-    var page: (UUID) -> DebuggerPage? = { _ in nil }
+    /// The tab with this item id as this extension may drive it; nil when there is none or it may not.
+    var page: (UUID, WKWebExtensionContext) -> DebuggerPage? = { _, _ in nil }
+    /// On while a client is attached to the tab: the app keeps its page loaded where input reaches it.
+    var setDriven: (UUID, Bool) -> Void = { _, _ in }
     /// Sends an event to one extension: through the bridge, except in the harness.
     var emit: (_ event: String, _ arguments: [Any], _ context: WKWebExtensionContext) -> Void
     var now: () -> Date = Date.init
@@ -45,18 +45,22 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
     @MainActor private final class Session {
         let contextID: String
         weak var context: WKWebExtensionContext?
-        /// The tab as it was at attach, which is told when the session ends even if the tab is gone.
-        let page: DebuggerPage
         /// Domains whose events the client asked for with `<Domain>.enable`.
         var domains: Set<String> = []
-        /// Commands not answered yet, by number.
-        var pending: [Int: (Result<Any?, ExtensionCompatError>) -> Void] = [:]
+        /// Commands not answered yet, by number, each with the timer of its timeout.
+        var pending: [Int: (reply: (Result<Any?, ExtensionCompatError>) -> Void, timer: Task<Void, Never>?)] = [:]
         /// The page's JavaScript dialog, waiting for the client's `Page.handleJavaScriptDialog`.
         var pendingDialog: ((Bool, String?) -> Void)?
-        init(_ context: WKWebExtensionContext, _ page: DebuggerPage) {
+        init(_ context: WKWebExtensionContext) {
             contextID = context.uniqueIdentifier
             self.context = context
-            self.page = page
+        }
+
+        /// Answers a command and stops its timer. Nothing when another answer came first.
+        func answer(_ number: Int, _ result: Result<Any?, ExtensionCompatError>) {
+            guard let command = pending.removeValue(forKey: number) else { return }
+            command.timer?.cancel()
+            command.reply(result)
         }
     }
     /// By item id: one client per tab, whichever extension holds it.
@@ -104,12 +108,12 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
             reply(.success(fresh && probe.seen.count == 1 ? probe.seen.first?.uuidString : nil))
         case "attach":
             let version = arguments.dropFirst().first as? String ?? ""
-            guard let itemID else { return fail("noTab") }
+            // Chrome's order: the tab first, so an extension refused it does not learn whether another is attached.
+            guard let itemID, page(itemID, context) != nil else { return fail("noTab") }
             guard Self.versions.contains(version) else { return fail("Requested protocol version is not supported: \(version).") }
             guard sessions[itemID] == nil else { return fail("alreadyAttached") }
-            guard let page = page(itemID) else { return fail("noTab") }
-            sessions[itemID] = Session(context, page)
-            page.setDriven(true)
+            sessions[itemID] = Session(context)
+            setDriven(itemID, true)
             reply(.success(nil))
         case "detach":
             guard let itemID, sessions[itemID]?.contextID == id else { return fail("notAttached") }
@@ -118,7 +122,7 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
         case "sendCommand":
             guard let itemID, let session = sessions[itemID], session.contextID == id else { return fail("notAttached") }
             send(arguments.dropFirst().first as? String ?? "", arguments.dropFirst(2).first as? [String: Any] ?? [:],
-                 to: session, of: itemID, reply: reply)
+                 to: session, of: itemID, from: context, reply: reply)
         default:
             fail("debugger.\(method) is not available")
         }
@@ -164,47 +168,47 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
     // MARK: - Sessions
 
     private func send(_ method: String, _ params: [String: Any], to session: Session, of itemID: UUID,
-                      reply: @escaping (Result<Any?, ExtensionCompatError>) -> Void) {
-        // The tab's view now: the app may have reloaded an unloaded tab into a new one.
-        let target = page(itemID) ?? session.page
-        switch method {
-        case "Page.bringToFront":
-            target.bringToFront()
-            return reply(.success([String: Any]()))
-        case "Page.handleJavaScriptDialog":
-            guard let respond = session.pendingDialog else {
-                return reply(.failure(Self.failure(DebuggerProtocolError(code: -32602, message: "No dialog is showing"))))
-            }
+                      from context: WKWebExtensionContext, reply: @escaping (Result<Any?, ExtensionCompatError>) -> Void) {
+        func fail(_ code: Int, _ message: String) { reply(.failure(Self.failure(DebuggerProtocolError(code: code, message: message)))) }
+        if method == "Page.handleJavaScriptDialog" {
+            // Needs no page: it answers the dialog the session holds.
+            guard let accept = params["accept"] as? Bool else { return fail(-32602, "Invalid parameters") }
+            guard let respond = session.pendingDialog else { return fail(-32602, "No dialog is showing") }
             session.pendingDialog = nil
-            let accept = params["accept"] as? Bool ?? false, text = params["promptText"] as? String
+            let text = params["promptText"] as? String
             respond(accept, text)
             event("Page.javascriptDialogClosed", ["result": accept, "userInput": text ?? ""], in: session, of: itemID)
             return reply(.success([String: Any]()))
-        default:
-            break
+        }
+        // Asked for each command: the app may have reloaded the tab into a new view, or no longer let this extension in.
+        guard let page = page(itemID, context) else { return fail(-32000, "Target closed") }
+        if method == "Page.bringToFront" {
+            page.bringToFront()
+            return reply(.success([String: Any]()))
         }
         commands += 1
         let number = commands
-        session.pending[number] = reply
-        let domain = String(method.prefix { $0 != "." })
-        Task {
-            let result: Result<Any?, ExtensionCompatError>
-            do {
-                result = .success(try await DebuggerProtocol.run(method, params, in: target.webView))
-                if method == domain + ".enable" { session.domains.insert(domain) }
-                if method == domain + ".disable" { session.domains.remove(domain) }
-            } catch {
-                result = .failure(Self.failure(error as? DebuggerProtocolError ?? DebuggerProtocolError(code: -32000, message: error.localizedDescription)))
-            }
-            // Nil when the timeout or the session's end answered first.
-            session.pending.removeValue(forKey: number)?(result)
-        }
+        var timer: Task<Void, Never>?
         // WebKit cannot stop a script, so the timeout answers in its place, as Chrome does on terminating it.
         if method == "Runtime.evaluate", let timeout = (params["timeout"] as? NSNumber)?.doubleValue, timeout.isFinite {
-            Task {
+            timer = Task {
                 // Clamped: a Duration that large would trap.
-                try? await Task.sleep(for: .milliseconds(min(max(timeout, 0), 1e9)))
-                session.pending.removeValue(forKey: number)?(.success(Self.terminated))
+                do { try await Task.sleep(for: .milliseconds(min(max(timeout, 0), 1e9))) } catch { return }
+                session.answer(number, .success(Self.terminated))
+            }
+        }
+        session.pending[number] = (reply, timer)
+        let domain = String(method.prefix { $0 != "." })
+        Task {
+            do {
+                let result = try await DebuggerProtocol.run(method, params, in: page.webView)
+                if method == domain + ".enable" { session.domains.insert(domain) }
+                if method == domain + ".disable" { session.domains.remove(domain) }
+                session.answer(number, .success(result))
+            } catch {
+                // `run` throws nothing else; the fallback keeps this task from throwing, so every command is answered.
+                let error = error as? DebuggerProtocolError ?? DebuggerProtocolError(code: -32000, message: error.localizedDescription)
+                session.answer(number, .failure(Self.failure(error)))
             }
         }
     }
@@ -218,12 +222,10 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
     /// `reason` goes to the client as `onDetach`; nil when it detached itself or is gone.
     private func end(_ itemID: UUID, reason: String?) {
         guard let session = sessions.removeValue(forKey: itemID) else { return }
-        let waiting = session.pending.values
-        session.pending = [:]
-        waiting.forEach { $0(.failure(ExtensionCompatError("Detached while handling command."))) }
+        session.pending.keys.forEach { session.answer($0, .failure(ExtensionCompatError("Detached while handling command."))) }
         session.pendingDialog?(false, nil)
         session.pendingDialog = nil
-        session.page.setDriven(false)
+        setDriven(itemID, false)
         if let reason, let context = session.context { emit("debugger.onDetach", [itemID.uuidString, reason], context) }
     }
 }
