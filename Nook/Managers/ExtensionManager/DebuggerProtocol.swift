@@ -296,6 +296,10 @@ enum DebuggerProtocol {
 
     /// The last key-downs made here, so the monitor below can tell them from the person's.
     private static var sentKeys: [NSEvent] = []
+
+    /// Whether `event` is a key-down made here. One the page leaves unhandled comes back through NSApp.sendEvent, where
+    /// another local monitor may see it before the one below drops it; it is not the person's.
+    static func sent(_ event: NSEvent) -> Bool { sentKeys.contains { $0 === event } }
     /// Until when a context menu that starts tracking belongs to a press made here.
     private static var menuDeadline = Date.distantPast
     /// That menu, from when it is cancelled until it has closed.
@@ -305,7 +309,7 @@ enum DebuggerProtocol {
         // A key the page leaves unhandled comes back through NSApp.sendEvent, to the person's key
         // window and the menu bar. CDP keys never reach the browser in Chrome either.
         _ = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            sentKeys.contains { $0 === event } ? nil : event
+            sent(event) ? nil : event
         }
         _ = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { note in
             MainActor.assumeIsolated {

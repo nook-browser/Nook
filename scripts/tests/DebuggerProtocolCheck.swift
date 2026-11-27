@@ -25,6 +25,12 @@ final class PersonWindow: NSWindow {
     }
 }
 
+/// Keeps the key-downs it is handed, and handles none.
+final class KeyCatcher: WKWebView {
+    var keyDowns: [NSEvent] = []
+    override func keyDown(with event: NSEvent) { keyDowns.append(event) }
+}
+
 /// Hosts the driven page off screen, as decided in DebuggerProtocol.swift; must never become key.
 final class DrivenPanel: NSPanel {
     var keyRequests = 0
@@ -139,6 +145,7 @@ struct DebuggerProtocolCheck {
         await evaluateReturnsByValue(web)
         await unknownMethod(web)
         await backgroundTabKeepsUserFocus(web, person: person, text: text, panel: panel, probe: probe)
+        await sentKeysAreKnown()
         await frameTreeFollowsDocument(web, loaded: loaded)
     }
 
@@ -395,6 +402,18 @@ struct DebuggerProtocolCheck {
         precondition(panel.keyRequests == 0 && !panel.isKeyWindow, "the driven page's panel became key")
         precondition(person.keys == 0 && text.string.isEmpty, "a driven key reached the person's window: \(text.string.debugDescription)")
         precondition(probe.fired == 0, "a driven key fired a menu item")
+    }
+
+    /// A key-down the translator made is known as one, so a monitor can tell it from the person's when the page leaves
+    /// it unhandled; another key-down is not.
+    @MainActor static func sentKeysAreKnown() async {
+        let catcher = KeyCatcher(frame: CGRect(x: 0, y: 0, width: 10, height: 10))
+        await press("Escape", code: "Escape", catcher)
+        precondition(catcher.keyDowns.count == 1 && DebuggerProtocol.sent(catcher.keyDowns[0]), "a key it sent is not known as sent")
+        let persons = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                                       context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                                       isARepeat: false, keyCode: 53)!
+        precondition(!DebuggerProtocol.sent(persons), "the person's key is taken for one it sent")
     }
 
     @MainActor static func frameTreeFollowsDocument(_ web: WKWebView, loaded: Loaded) async {

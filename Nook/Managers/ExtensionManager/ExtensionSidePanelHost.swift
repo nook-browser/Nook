@@ -201,13 +201,15 @@ final class ExtensionSidePanelHost {
     // MARK: - Keyboard (ruling R30)
 
     /// A window has one first responder, which the agent takes for the page it drives. The person's own keys go where
-    /// they last clicked: into the panel when that was the panel, or when they just opened it. Only real input reaches
-    /// this monitor because `DebuggerProtocol` hands its events to the view and never through `NSApp.sendEvent`.
+    /// they last clicked: into the panel when that was the panel, or when they just opened it. `DebuggerProtocol` hands
+    /// the agent's clicks to the view, so they never come here; a key of the agent's that the page leaves unhandled
+    /// does come back through `NSApp.sendEvent`, and is skipped.
     private func watchInput() {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) { [weak self] event in
             if let self, let window = event.window {
-                if event.type == .keyDown { self.keyDown(in: window) } else { self.mouseDown(event, in: window) }
+                if event.type != .keyDown { self.mouseDown(event, in: window) }
+                else if !DebuggerProtocol.sent(event) { self.keyDown(in: window) }
             }
             return event
         }
@@ -261,14 +263,18 @@ private final class PanelDelegate: PopupUIDelegate, WKNavigationDelegate {
         guard navigationAction.targetFrame?.isMainFrame == true, let url = navigationAction.request.url,
               url.scheme != home?.scheme || url.host != home?.host else { return decisionHandler(.allow) }
         decisionHandler(.cancel)
-        openTab?(url)
+        open(url)
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url, !url.absoluteString.isEmpty, url.absoluteString != "about:blank" {
-            openTab?(url)
-        }
+        navigationAction.request.url.map(open)
         return nil
+    }
+
+    /// Opens `url` in a tab; a blank page is nothing to open.
+    private func open(_ url: URL) {
+        guard !url.absoluteString.isEmpty, url.absoluteString != "about:blank" else { return }
+        openTab?(url)
     }
 }
