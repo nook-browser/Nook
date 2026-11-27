@@ -62,10 +62,11 @@ const webkit = `
   function liveEvent() {
     const listeners = [];
     return { addListener: f => { listeners.push(f); }, removeListener: f => { listeners.splice(listeners.indexOf(f), 1); },
-             hasListener: f => listeners.includes(f), fire: (...args) => listeners.map(f => f(...args)), count: () => listeners.length };
+             hasListener: f => listeners.includes(f), hasListeners: () => listeners.length > 0, fire: (...args) => listeners.map(f => f(...args)), count: () => listeners.length };
   }
   chrome.runtime.onMessage = liveEvent();
   chrome.runtime.onConnect = liveEvent();
+  if (KIND === 'extension') chrome.runtime.onMessageExternal = liveEvent();
   // WebKit's patterns have no port: one that names a port is refused, as one with no scheme is.
   const refused = p => typeof p !== 'string' || !p.includes('://') || p.split('://')[1].split('/')[0].includes(':');
   if (KIND === 'extension') Object.assign(chrome, {
@@ -1234,6 +1235,123 @@ assert.equal(await hidingRead(20), 'about:blank undefined');
 const tabless = load('chrome', 'extension', { before: newTabWebKit });
 assert.equal(await tabless.run(`chrome.tabs.create({ url: 'chrome://newtab' }).then(t => t.url + ' ' + t.pendingUrl)`), 'about:blank undefined');
 assert.equal(tabless.run('opened.join() + " " + chrome.tabs.onRemoved.count()'), 'about:blank 0');
+
+// A page listed in externally_connectable messages the extension through Nook's bridge content script, which wraps what
+// the page sent. WebKit delivers it on runtime.onMessage, from the content script (measured: Claude 1.0.109 on
+// claude.ai/login, whose onMessageExternal listener never heard it; the page got undefined).
+const claudeSender = `{ id: 'abc', url: 'https://claude.ai/login', frameId: 0, documentId: 'doc-9', tab: { id: 14, windowId: 1, url: 'https://claude.ai/login' } }`;
+// WebKit's delivery: every listener is called, the first answer wins, a promise's value is an answer, and with no
+// listener keeping the channel open the page is answered undefined. Resolves with the answer as JSON.
+function fromPage(shim, message, sender = claudeSender) {
+    return shim.run(`globalThis.replies = []; new Promise(done => {
+      const reply = v => { replies.push(v); if (replies.length === 1) done(JSON.stringify(v)); };
+      const kept = chrome.runtime.onMessage.fire({ __nookExternalMessage: 1, message: ${JSON.stringify(message)} }, ${sender}, reply);
+      kept.forEach(r => r && typeof r.then === 'function' && r.then(reply));
+      if (!kept.some(r => r === true || (r && typeof r.then === 'function')) && !replies.length) reply(undefined);
+      setTimeout(() => done('still open'), 200);
+    })`);
+}
+// A worker in which the shim rewires runtime.onMessage twice already: for its own question, and for the offscreen tab.
+const backgroundWith = (extra = '') => load('chrome', 'extension', { permissions: ['offscreen'], globals: dom, before: `
+  globalThis.registration = {};
+  globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };` + extra });
+// pageMessageReachesOnMessageExternal: the extension's onMessageExternal listeners get the page's message as the page
+// sent it, with a web page's sender: no extension id, and the page's origin. Its onMessage listeners hear nothing.
+const outside = backgroundWith();
+assert.equal(outside.run('chrome.runtime.onMessage.hasListeners() + " " + chrome.runtime.onMessageExternal.hasListeners()'), 'false false');
+outside.run(`globalThis.own = []; chrome.runtime.onMessage.addListener(m => { own.push(m); });
+  globalThis.got = []; globalThis.atOnce = (m, sender, reply) => { got.push({ m, sender }); if (m && m.type === 'ping') reply({ success: true, exists: true }); };
+  chrome.runtime.onMessageExternal.addListener(atOnce);`);
+assert.equal(outside.run('chrome.runtime.onMessageExternal.hasListener(atOnce) + " " + chrome.runtime.onMessageExternal.hasListeners()'), 'true true');
+assert.equal(await fromPage(outside, { type: 'ping' }), '{"success":true,"exists":true}');
+assert.equal(outside.run('JSON.stringify(got[0].m)'), '{"type":"ping"}');
+assert.equal(outside.run('JSON.stringify(got[0].sender)'),
+             '{"tab":{"id":14,"windowId":1,"url":"https://claude.ai/login"},"frameId":0,"documentId":"doc-9","url":"https://claude.ai/login","origin":"https://claude.ai"}');
+assert.equal(outside.run(`'id' in got[0].sender`), false);
+assert.equal(outside.run('own.length + " " + replies.length'), '0 1');
+// An origin WebKit gives is kept: a frame at about:blank has its parent's.
+await fromPage(outside, { type: 'framed' }, `{ id: 'abc', url: 'about:blank', origin: 'https://claude.ai', frameId: 3, tab: { id: 14 } }`);
+assert.equal(outside.run('JSON.stringify(got[1].sender)'), '{"tab":{"id":14},"frameId":3,"url":"about:blank","origin":"https://claude.ai"}');
+// A string, a number, and an object shaped like Nook's wrapper each arrive as the page sent them.
+await fromPage(outside, 'hello');
+await fromPage(outside, 42);
+await fromPage(outside, { __nookExternalMessage: 1, message: 'inner' });
+assert.equal(outside.run('JSON.stringify(got.slice(2).map(g => g.m))'), '["hello",42,{"__nookExternalMessage":1,"message":"inner"}]');
+// The worker's shim still answers its own question, and the extension's own messages still reach onMessage.
+assert.equal(outside.run(`globalThis.answers = []; chrome.runtime.onMessage.fire({ __nookCompatPing: 1 }, {}, a => answers.push(a)); answers.join() + ' ' + own.length`), 'true 0');
+outside.run(`chrome.runtime.onMessage.fire({ type: 'own' }, { id: 'abc', url: 'https://claude.ai/login' }, () => {})`);
+assert.equal(outside.run('JSON.stringify(own) + " " + got.length'), '[{"type":"own"}] 5');
+// pageMessageAsyncAnswer: a listener that returns true answers later, as Claude's does from an async function.
+outside.run(`chrome.runtime.onMessageExternal.removeListener(atOnce);
+  globalThis.later = (m, sender, reply) => {
+    (async () => {
+      await new Promise(done => setTimeout(done, 5));
+      if (sender.origin === 'https://claude.ai' && m.type === 'oauth_redirect') reply({ success: true, tab: sender.tab.id });
+    })();
+    return true;
+  };
+  chrome.runtime.onMessageExternal.addListener(later);`);
+assert.equal(await fromPage(outside, { type: 'oauth_redirect', code: 'c' }), '{"success":true,"tab":14}');
+// pageMessagePromiseAnswer: a listener that returns a promise answers with its value.
+outside.run(`chrome.runtime.onMessageExternal.removeListener(later);
+  globalThis.promised = m => new Promise(done => setTimeout(() => done({ via: 'promise', type: m.type }), 5));
+  chrome.runtime.onMessageExternal.addListener(promised);`);
+assert.equal(await fromPage(outside, { type: 'p' }), '{"via":"promise","type":"p"}');
+// pageMessageUnansweredResolvesUndefined: when no listener answers or keeps the answer open, the page gets undefined.
+outside.run(`chrome.runtime.onMessageExternal.removeListener(promised);
+  globalThis.silent = m => { got.push({ m }); };
+  chrome.runtime.onMessageExternal.addListener(silent);`);
+assert.equal(await fromPage(outside, { type: 'nobody' }), undefined);
+assert.equal(outside.run('JSON.stringify(got[got.length - 1].m) + " " + own.length'), '{"type":"nobody"} 1');
+// Of several listeners the first answer wins, and one that throws stops no other.
+outside.run(`chrome.runtime.onMessageExternal.removeListener(silent);
+  chrome.runtime.onMessageExternal.addListener(() => { throw new Error('broken listener'); });
+  chrome.runtime.onMessageExternal.addListener((m, s, reply) => { setTimeout(() => reply('second'), 5); return true; });
+  chrome.runtime.onMessageExternal.addListener((m, s, reply) => { reply('third'); });`);
+assert.equal(await fromPage(outside, { type: 'many' }), '"third"');
+await pause(20);
+assert.equal(outside.run('replies.length + " " + own.length'), '1 1');
+// pageMessageFallsBackToOnMessage: with no onMessageExternal listener the extension's onMessage listeners get what the
+// bridge gave them before: an object stamped as the page's, with the version, and WebKit's sender; anything else as sent.
+const inside = backgroundWith();
+inside.run(`globalThis.own = []; chrome.runtime.onMessage.addListener((m, sender, reply) => {
+  own.push({ m, sender });
+  if (m === 'hi') return void reply('hello');
+  setTimeout(() => reply({ heard: m.type }), 5);
+  return true;
+});`);
+assert.equal(await fromPage(inside, { type: 'ping' }), '{"heard":"ping"}');
+assert.equal(inside.run('JSON.stringify(own[0].m) + " " + own[0].sender.id'), '{"type":"ping","sender":"page","version":"1.2"} abc');
+assert.equal(await fromPage(inside, 'hi'), '"hello"');
+assert.equal(inside.run('JSON.stringify(own[1].m)'), '"hi"');
+// The page cannot name the sender. A version it gives is kept, as before.
+await fromPage(inside, { type: 'x', sender: 'content', version: '9' });
+assert.equal(inside.run('JSON.stringify(own[2].m)'), '{"type":"x","sender":"page","version":"9"}');
+// envelopeNeverReachesOwnListeners: Nook's wrapper is never what a listener of the extension's gets. The route follows
+// the listeners as they come and go, also in a restarted worker whose listener comes late, under either name of the
+// namespace, and in another page of the extension.
+inside.run(`globalThis.got = []; globalThis.ext = (m, s, reply) => { got.push(m); reply('external'); };`);
+await pause(5);
+inside.run('chrome.runtime.onMessageExternal.addListener(ext)');
+assert.equal(await fromPage(inside, { type: 'late' }), '"external"');
+inside.run('chrome.runtime.onMessageExternal.removeListener(ext)');
+assert.equal(await fromPage(inside, { type: 'gone' }), '{"heard":"gone"}');
+assert.equal(inside.run('JSON.stringify(got) + " " + JSON.stringify(own.slice(3).map(o => o.m))'), '[{"type":"late"}] [{"type":"gone","sender":"page","version":"1.2"}]');
+assert.equal(inside.run(`own.some(o => o.m && o.m.__nookExternalMessage === 1)`), false);
+const twoNames = backgroundWith(`globalThis.browser = Object.assign({}, chrome, { runtime: Object.assign({}, chrome.runtime) });`);
+twoNames.run(`globalThis.calls = 0; browser.runtime.onMessageExternal.addListener((m, s, reply) => { calls++; reply(m.type); });
+  globalThis.own = []; browser.runtime.onMessage.addListener(m => { own.push(m); });`);
+assert.equal(await fromPage(twoNames, { type: 'both' }), '"both"');
+assert.equal(twoNames.run('calls + " " + own.length + " " + chrome.runtime.onMessageExternal.hasListeners()'), '1 0 true');
+const extensionPage = load('chrome', 'extension');
+extensionPage.run(`globalThis.own = []; chrome.runtime.onMessage.addListener(m => { own.push(m); });`);
+assert.equal(await fromPage(extensionPage, { type: 'seen' }), undefined);
+assert.equal(extensionPage.run('JSON.stringify(own)'), '[{"type":"seen","sender":"page","version":"1.2"}]');
+// The shim listens to WebKit's onMessage for the page only while the context has an onMessageExternal listener, so a
+// page that listens for nothing stays a page WebKit sends nothing to.
+assert.equal(extensionPage.run(`globalThis.ext = () => {}; const before = chrome.runtime.onMessage.count();
+  chrome.runtime.onMessageExternal.addListener(ext); const during = chrome.runtime.onMessage.count();
+  chrome.runtime.onMessageExternal.removeListener(ext); before + ' ' + during + ' ' + chrome.runtime.onMessage.count()`), '1 2 1');
 
 console.log('extension compat shim: all checks passed');
 // The relay's message ports stay open, and would keep the process alive.

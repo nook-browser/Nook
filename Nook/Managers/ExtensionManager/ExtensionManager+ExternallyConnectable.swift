@@ -32,7 +32,9 @@ extension ExtensionManager {
     /// Trust note: the background receives these on `runtime.onMessage` as if from its own
     /// content script, not on `onMessageExternal`. Any script on a listed origin can therefore
     /// send them. Exposure is limited to the sane scheme and host patterns the extension itself
-    /// declared as externally connectable.
+    /// declared as externally connectable. In a store build the bridge wraps the page's message, and
+    /// the compat shim hands it to the extension's `onMessageExternal` listeners, with a web page's
+    /// sender, when it has one (`scripts/extension-compat/shim.js`).
     nonisolated static func externallyConnectablePolyfill(runtimeId: String) -> String {
         let runtimeIdLiteral = (try? JSONSerialization.data(withJSONObject: runtimeId, options: [.fragmentsAllowed]))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "null"
@@ -657,6 +659,8 @@ extension ExtensionManager {
                     }
                 } catch (_) {}
                 var bridgePorts = Object.create(null);
+                // A store build has Nook's compat shim in its background, which unwraps the page's message.
+                var wrapForShim = \(store != nil);
 
                 function currentRuntimeId() {
                     try {
@@ -711,7 +715,10 @@ extension ExtensionManager {
                     var options = data.options;
                     var outgoingMessage = message;
 
-                    if (outgoingMessage && typeof outgoingMessage === 'object') {
+                    if (wrapForShim) {
+                        // Wrapped here, in the isolated world, so a page cannot forge the wrapper.
+                        outgoingMessage = { __nookExternalMessage: 1, message: message };
+                    } else if (outgoingMessage && typeof outgoingMessage === 'object') {
                         // Always stamp page semantics; a sender the page supplied must not win,
                         // or it could pose as one of the extension's own contexts.
                         outgoingMessage = Object.assign({}, outgoingMessage, { sender: 'page' });
@@ -722,8 +729,8 @@ extension ExtensionManager {
                     }
 
                     var outgoingType = (
-                        outgoingMessage && typeof outgoingMessage === 'object' && outgoingMessage.type
-                    ) ? outgoingMessage.type : typeof outgoingMessage;
+                        message && typeof message === 'object' && message.type
+                    ) ? message.type : typeof message;
                     console.log('[NOOK-EC] Relay send type=' + outgoingType + ' version=' + (
                         outgoingMessage && typeof outgoingMessage === 'object' ? (outgoingMessage.version || '(none)') : '(n/a)'
                     ));

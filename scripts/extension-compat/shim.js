@@ -27,7 +27,7 @@
 
   // Replaces event.addListener so each listener runs through `through(listener, arguments, live)`, where live() is
   // false once the listener was removed. Answers a function that calls the listeners with an event the shim reports
-  // itself, as given to this layer, past `through`.
+  // itself, as given to this layer, past `through`, and answers what each returned.
   function rewire(event, through) {
     if (!event || typeof event.addListener !== 'function') return;
     keep.push(event);
@@ -44,7 +44,7 @@
     event.hasListener = function (f) { return index(f) >= 0; };
     // The shim's own listeners are not the extension's.
     event.hasListeners = function () { return pairs.some(function (p) { return !p[0].nookLink; }); };
-    return function (args) { pairs.slice().forEach(function (p) { try { p[0].apply(null, args); } catch (e) { console.error(e); } }); };
+    return function (args) { return pairs.slice().map(function (p) { try { return p[0].apply(null, args); } catch (e) { console.error(e); } }); };
   }
 
   // An event nothing in WebKit ever fires. Listeners register and stay silent.
@@ -300,6 +300,83 @@
       var args = arguments, sent = started().then(function () { return sendMessage.apply(runtime, args); });
       return typeof args[args.length - 1] === 'function' ? undefined : sent;
     };
+  }
+
+  // A page listed in externally_connectable messages the extension through Nook's bridge content script, so WebKit
+  // delivers it on runtime.onMessage. Chrome delivers it on onMessageExternal, where Claude 1.0.109 finishes signing in
+  // (measured: its oauth_redirect from claude.ai went unheard, and the page got undefined). The bridge wraps what the
+  // page sent. A context hands it to its own onMessageExternal listeners, with a web page's sender; a context with none
+  // gives its onMessage listeners the message as the bridge stamped it before.
+  var EXTERNAL = '__nookExternalMessage', outside = [], inside = [], routed = null;
+  function wrapped(m) { return !!m && typeof m === 'object' && m[EXTERNAL] === 1; }
+  function heard() { return outside.some(function (o) { return o.event.hasListeners(); }); }
+  // Chrome's sender for a web page: no extension id, and the page's origin.
+  function pageSender(s) {
+    var out = {};
+    ['tab', 'frameId', 'documentId', 'url', 'origin'].forEach(function (k) { if (s && s[k] !== undefined) out[k] = s[k]; });
+    if (out.origin === undefined && typeof out.url === 'string') { try { out.origin = new URL(out.url).origin; } catch (e) {} }
+    return out;
+  }
+  // The shim's onMessage listener for the page's message. It is there only while the context has an onMessageExternal
+  // listener: a page of the extension that listens for nothing keeps WebKit's refusal of a message nobody hears.
+  function route(m, sender, reply) {
+    if (!wrapped(m) || !heard()) return undefined;
+    var answered = false, open = false, from = pageSender(sender);
+    function respond(value) { if (answered) return; answered = true; try { reply(value); } catch (e) {} }
+    outside.forEach(function (o) {
+      o.fire([m.message, from, respond]).forEach(function (kept) {
+        if (kept === true) open = true;
+        else if (kept && typeof kept.then === 'function') {
+          open = true;
+          Promise.resolve(kept).then(respond, function (e) { console.error(e); respond(); });
+        }
+      });
+    });
+    // With no answer kept open WebKit answers undefined, once every context of the extension has had the message.
+    return open || undefined;
+  }
+  route.nookLink = true;
+  function follow() {
+    var wants = heard();
+    if (!routed || routed.on === wants) return;
+    routed.on = wants;
+    (wants ? routed.add : routed.remove).call(routed.event, route);
+  }
+  function external(root) {
+    var runtime = root.runtime, onMessage = runtime.onMessage, onExternal = runtime.onMessageExternal;
+    if (!inExtensionOrigin || !onMessage || typeof onMessage.addListener !== 'function') return;
+    // Read before anything changes: a part that stops halfway would leave the wrapper to the extension's listeners.
+    var version = runtime.getManifest().version || null;
+    keep.push(runtime);
+    // Both names of the namespace may share an event: each event is rewired once.
+    if (onExternal && outside.every(function (o) { return o.event !== onExternal; })) {
+      var fire = rewire(onExternal, function (f, args) { return f.apply(this, args); });
+      if (fire) {
+        outside.push({ event: onExternal, fire: fire });
+        ['addListener', 'removeListener'].forEach(function (name) {
+          var change = onExternal[name];
+          onExternal[name] = function () { var out = change.apply(onExternal, arguments); follow(); return out; };
+        });
+      }
+    }
+    if (inside.indexOf(onMessage) >= 0) return;
+    inside.push(onMessage);
+    // One route per context, added below the layer the extension's listeners get next: WebKit calls a listener under
+    // either name of the namespace for each message.
+    if (!routed) routed = { event: onMessage, add: onMessage.addListener, remove: onMessage.removeListener, on: false };
+    rewire(onMessage, function (f, args) {
+      var m = args[0];
+      if (!wrapped(m)) return f.apply(this, args);
+      if (heard()) return undefined;
+      m = m.message;
+      // A sender the page supplied must not win: it could pose as one of the extension's own contexts.
+      if (m && typeof m === 'object') {
+        m = Object.assign({}, m, { sender: 'page' });
+        if (version && typeof m.version === 'undefined') m.version = version;
+      }
+      return f.apply(this, [m].concat(args.slice(1)));
+    });
+    follow();
   }
 
   // WebKit's address patterns have no port and match every port of a host. Chrome's may name one.
@@ -1269,7 +1346,8 @@
   [identity, globals, imports].forEach(function (part) { try { part(); } catch (e) {} });
   var roots = g.browser && g.browser !== g.chrome ? [g.chrome, g.browser] : [g.chrome];
   roots.forEach(function (root) {
-    // newTabs after surface: tabGroups keeps WebKit's own tabs.get, from before the per-tab pass newTabs adds.
-    [channel, startup, answers, ownChannel, surface, alarms, newTabs].forEach(function (part) { try { part(root); } catch (e) {} });
+    // newTabs after surface: tabGroups keeps WebKit's own tabs.get, from before the per-tab pass newTabs adds. external
+    // after surface too, which gives onMessageExternal where WebKit has none.
+    [channel, startup, answers, ownChannel, surface, external, alarms, newTabs].forEach(function (part) { try { part(root); } catch (e) {} });
   });
 })();
