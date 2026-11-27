@@ -507,7 +507,8 @@
           var asked = Promise.resolve().then(function () { return tabs.getZoom(tabId); });
           return asked.then(function () { return true; }, function () { return false; }).then(function (exists) {
             return native('debugger', 'endProbe', [token]).then(function (handle) {
-              if (handle) { handleOf[tabId] = handle; tabOf[handle] = tabId; return handle; }
+              // A tab WebKit could not find was never reported: a handle seen meanwhile is another tab's.
+              if (handle && exists) { handleOf[tabId] = handle; tabOf[handle] = tabId; return handle; }
               if (!exists || !retries) return null;
               return new Promise(function (done) { setTimeout(done, 10 + Math.random() * 40); }).then(function () { return once(retries - 1); });
             });

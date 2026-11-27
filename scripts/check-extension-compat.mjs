@@ -593,10 +593,12 @@ assert.equal(importingAll.run('importScripts === native'), true);
 function debuggerNook(tabs) {
     const item = id => tabs.some(t => t.id === id) ? 'item-' + id : undefined;
     return {
-        tabs, item, probes: {}, sessions: {}, refused: new Set(), made: 0, nulls: 0,
+        tabs, item, probes: {}, sessions: {}, refused: new Set(), made: 0, nulls: 0, broken: null,
         sawTab(id) { Object.values(this.probes).forEach(seen => seen.add(item(id))); },
         call(method, [first, second, third]) {
             const ok = value => ({ result: value === undefined ? null : value }), no = error => ({ error });
+            // The next call of the method named `broken` fails, once.
+            if (method === this.broken) { this.broken = null; return no('debugger.' + method + ' failed'); }
             if (method === 'beginProbe') { const token = 'probe-' + ++this.made; this.probes[token] = new Set(); return ok(token); }
             if (method === 'endProbe') {
                 const seen = this.probes[first];
@@ -740,6 +742,21 @@ assert.equal(probes(retrying), 9);
 const parallel = debugging(nookDebugger);
 await parallel.run(`Promise.allSettled([chrome.debugger.sendCommand({ tabId: 7 }, 'Page.enable'), chrome.debugger.sendCommand({ tabId: 8 }, 'Page.enable')])`);
 assert.equal(probes(parallel), 2);
+// A probe answers only for the tab it asked about. Here the worker asks about a tab nobody has, slowly, while the panel
+// asks about tab 7: the worker's probe sees tab 7 alone, and must not take its handle, now or later.
+const slowWorker = debugging(nookDebugger), panel = debugging(nookDebugger);
+slowWorker.run(`const zoom = chrome.tabs.getZoom; chrome.tabs.getZoom = id => new Promise(done => setTimeout(done, 20)).then(() => zoom(id));`);
+const [missing] = await Promise.all([refusal(slowWorker, `chrome.debugger.sendCommand({ tabId: 99 }, 'Page.enable')`),
+                                     panel.run(`chrome.debugger.sendCommand({ tabId: 7 }, 'Page.enable')`)]);
+assert.equal(missing, 'No tab with given id 99.');
+assert.equal(await refusal(slowWorker, `chrome.debugger.sendCommand({ tabId: 99 }, 'Page.enable')`), 'No tab with given id 99.');
+// A probe Nook fails is the caller's failure only: the next call probes again.
+for (const step of ['beginProbe', 'endProbe']) {
+    const recovering = debugging(nookDebugger);
+    nookDebugger.broken = step;
+    assert.equal(await refusal(recovering, `chrome.debugger.sendCommand({ tabId: 7 }, 'Page.enable')`), 'debugger.' + step + ' failed');
+    assert.equal((await recovering.run(`chrome.debugger.sendCommand({ tabId: 7 }, 'Page.enable')`)).method, 'Page.enable');
+}
 
 // Later events wait their turn even when the handle is learnt meanwhile, here by a command while the tab list comes late.
 const racing = debugging(nookDebugger);
@@ -750,6 +767,17 @@ racing.run(`chrome.tabs.query = () => new Promise(done => setTimeout(() => done(
   chrome.debugger.sendCommand({ tabId: 7 }, 'Page.enable').then(() => nook.post({ event: 'debugger.onEvent', args: ['item-7', 'Network.two', {}] }));`);
 await pause(80);
 assert.equal(racing.run('heard.join()'), 'Network.one,Network.two');
+
+// A listener that throws stops neither the other listeners nor later events, queued or not.
+const throwing = debugging(nookDebugger);
+throwing.run(`globalThis.heard = [];
+  chrome.debugger.onEvent.addListener(() => { throw new Error('listener bug'); });
+  chrome.debugger.onEvent.addListener((source, method) => heard.push(method));`);
+await pause(5);
+throwing.run(`nook.post({ event: 'debugger.onEvent', args: ['item-7', 'Page.one', {}] }); nook.post({ event: 'debugger.onEvent', args: ['item-7', 'Page.two', {}] });`);
+await pause(20);
+throwing.run(`nook.post({ event: 'debugger.onEvent', args: ['item-7', 'Page.three', {}] })`);
+assert.equal(throwing.run('heard.join()'), 'Page.one,Page.two,Page.three');
 
 // workerRestart: an event for a handle the fresh shim does not know waits while it probes the tabs, later events of that
 // handle wait behind it, and a handle no tab answers to is dropped.
