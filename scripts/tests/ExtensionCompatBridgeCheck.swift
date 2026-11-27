@@ -347,10 +347,11 @@ struct ExtensionCompatBridgeCheck {
         var askedBy: [String] = []
         var driven: [UUID: [Bool]] = [:]
         var fronted = 0
+        var prepared = 0
         debugger.page = { id, context in
             askedBy.append(context.uniqueIdentifier)
             guard !refused.contains(context.uniqueIdentifier), let webView = views[id] else { return nil }
-            return DebuggerPage(webView: webView, bringToFront: { fronted += 1 })
+            return DebuggerPage(webView: webView, bringToFront: { fronted += 1 }, prepareInput: { prepared += 1 })
         }
         debugger.setDriven = { driven[$0, default: []].append($1) }
 
@@ -412,6 +413,15 @@ struct ExtensionCompatBridgeCheck {
         precondition(failure(command(handle, "Runtime.evaluate", ["expression": "1"], from: b)) == "notAttached")
         precondition(failure(call("detach", [handle], from: b)) == "notAttached")
         precondition(failure(command(otherHandle, "Page.enable")) == "notAttached")
+
+        // prepareInputBeforeInputCommands: the app readies the page once before each input command, and only then.
+        precondition(failure(command(handle, "Input.insertText", ["text": ""])) == nil && prepared == 1)
+        precondition(failure(command(handle, "Input.dispatchKeyEvent", ["type": "char", "text": ""])) == nil && prepared == 2)
+        precondition(failure(command(handle, "Input.cancelDragging")) == nil && prepared == 3)
+        for method in ["Page.getFrameTree", "Page.bringToFront", "Network.setBypassServiceWorker", "Nope.nothing"] { _ = command(handle, method) }
+        precondition(failure(command(handle, "Runtime.evaluate", ["expression": "1"])) == nil && prepared == 3)
+        precondition(fronted == 2)
+        fronted = 1
 
         // secondAttachRejected: one client per tab, of any extension. The shim words Chrome's message.
         precondition(failure(call("attach", [handle, "1.3"])) == "alreadyAttached")
@@ -519,6 +529,14 @@ struct ExtensionCompatBridgeCheck {
         precondition(closed?["result"] as? Bool == true && closed?["userInput"] as? String == "Ada")
         precondition(failure(command(handle, "Page.handleJavaScriptDialog", ["accept": true])) == noDialog)
 
+        // commitAnnounced: a document the client may see is announced as Chrome announces it.
+        events = []
+        debugger.documentCommitted(tab, frame: ["id": "main", "url": "https://a.test/next"])
+        let navigated = events.first?.args[2] as? [String: Any]
+        precondition(events.count == 1 && events[0].args[1] as? String == "Page.frameNavigated", "\(events)")
+        precondition(navigated?["type"] as? String == "Navigation" && object(navigated, "frame")?["url"] as? String == "https://a.test/next")
+        precondition(debugger.isAttached(tab) && !debugger.isAttached(other))
+
         // detachOnClose: the command in flight and the dialog waiting are answered, and the client told once.
         precondition(dialog())
         let inFlight = send("sendCommand", [handle, "Runtime.evaluate",
@@ -561,6 +579,25 @@ struct ExtensionCompatBridgeCheck {
         precondition(failure(call("detach", [handle])) == nil)
         precondition(attached() == [] && attached(from: b) == [otherHandle])
         precondition(failure(call("detach", [otherHandle], from: b)) == nil && attached(from: b) == [])
+
+        // commitRefusedEndsSession: a document the client may not see ends the session at once, before a command still
+        // running there can answer from it.
+        precondition(failure(call("attach", [handle, "1.3"])) == nil)
+        let running = send("sendCommand", [handle, "Runtime.evaluate",
+                                           ["expression": "new Promise(r => setTimeout(r, 300))", "awaitPromise": true]])
+        spin(0.1) { false }
+        events = []
+        refused = [a.uniqueIdentifier]
+        debugger.documentCommitted(tab, frame: ["id": "main", "url": "https://elsewhere.test/"])
+        precondition(!debugger.isAttached(tab) && running().count == 1 && failure(running()[0]) == "Detached while handling command.")
+        precondition(events.count == 1 && events[0].event == "debugger.onDetach" && events[0].args[1] as? String == "target_closed")
+        precondition(driven[tab]?.last == false)
+        // A tab nobody debugs: nothing to tell.
+        debugger.documentCommitted(other, frame: ["id": "main"])
+        precondition(events.count == 1)
+        refused = []
+        spin(0.4) { false }
+        precondition(running().count == 1)
 
         // contextUnloadDetaches: an extension that goes takes its sessions and probes along, and only its own.
         precondition(failure(call("attach", [handle, "1.3"])) == nil)

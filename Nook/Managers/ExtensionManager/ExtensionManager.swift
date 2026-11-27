@@ -89,6 +89,9 @@ final class ExtensionManager: NSObject, ObservableObject,
     lazy var compatWebNavigation = ExtensionCompatWebNavigation(bridge: compatBridge)
     lazy var compatManagement = ExtensionCompatManagement(bridge: compatBridge)
     lazy var compatSidePanel = ExtensionCompatSidePanel(set: isDefaultSet ? nil : setID)
+    lazy var compatDebugger = ExtensionCompatDebugger(bridge: compatBridge)
+    /// The CDP loader id of the main-frame navigation under way in each debugged tab, from its start to its commit.
+    var debuggerLoaderIDs: [UUID: String] = [:]
     /// The app's one notification delegate. The center holds it weakly.
     var notificationCenter: ExtensionNotificationCenter { .shared }
 

@@ -33,6 +33,13 @@ enum DevCaptureScript {
         }
     }
 
+    /// Capture on one view whatever Developer Mode says, for a debugger client: the scripts for its next documents
+    /// and, on, the capture for the document it shows now. Its handler is the caller's to add first.
+    static func setForced(_ on: Bool, in view: WKWebView) {
+        setInstalled(on, in: view.configuration.userContentController)
+        if on { view.evaluateJavaScript(source, completionHandler: nil) }
+    }
+
     static let source = """
     \(marker)
     (function () {

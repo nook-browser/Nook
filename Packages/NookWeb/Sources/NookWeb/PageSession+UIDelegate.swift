@@ -11,6 +11,19 @@ import WebKit
 import NookBlocker
 import NookSettings
 import NookTweaks
+
+/// A JavaScript alert, confirm or prompt of a page, for whoever takes it instead of the browser.
+public struct PageDialog {
+    /// "alert", "confirm" or "prompt".
+    public let type: String
+    public let message: String
+    public let defaultPrompt: String?
+    /// The address of the frame that opened it.
+    public let url: String
+    /// Answers the page: accepted or not, and a prompt's text (its default when nil).
+    public let respond: (Bool, String?) -> Void
+}
+
 extension PageSession {
     func isLikelyOAuthOrExternalWindow(url: URL, windowFeatures: WKWindowFeatures) -> Bool {
         if OAuthDetector.isLikelyOAuthPopupURL(url) { return true }
@@ -203,6 +216,8 @@ extension PageSession: WKUIDelegate {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping () -> Void
     ) {
+        if interceptDialog?(PageDialog(type: "alert", message: message, defaultPrompt: nil, url: frame.request.url?.absoluteString ?? "",
+                                       respond: { _, _ in completionHandler() })) == true { return }
         // An agent page's dialogs answer at once: a sheet would cover the person's window and
         // hold the agent's next call until it times out.
         guard !jsDialogsSuppressed, !isAgentPage, let alerts = controller?.alerts else { return completionHandler() }
@@ -217,6 +232,8 @@ extension PageSession: WKUIDelegate {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping (Bool) -> Void
     ) {
+        if interceptDialog?(PageDialog(type: "confirm", message: message, defaultPrompt: nil, url: frame.request.url?.absoluteString ?? "",
+                                       respond: { accept, _ in completionHandler(accept) })) == true { return }
         guard !jsDialogsSuppressed, !isAgentPage, let alerts = controller?.alerts else { return completionHandler(false) }
         alerts.presentConfirm(
             message: message, host: frame.securityOrigin.host, over: webView,
@@ -230,6 +247,8 @@ extension PageSession: WKUIDelegate {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping (String?) -> Void
     ) {
+        if interceptDialog?(PageDialog(type: "prompt", message: prompt, defaultPrompt: defaultText, url: frame.request.url?.absoluteString ?? "",
+                                       respond: { accept, text in completionHandler(accept ? text ?? defaultText ?? "" : nil) })) == true { return }
         guard !jsDialogsSuppressed, !isAgentPage, let alerts = controller?.alerts else { return completionHandler(nil) }
         alerts.presentPrompt(
             prompt: prompt, defaultText: defaultText, host: frame.securityOrigin.host, over: webView,

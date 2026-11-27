@@ -3,8 +3,9 @@
 //  DevCapture.swift
 //  Nook
 //
-//  One page's console and network log while Developer Mode is on. The capture script posts
-//  batches to PageSession, which hands them here; the DevPanel and DevMCP read from it.
+//  One page's console and network log while Developer Mode is on, or while a debugger client
+//  drives the page. The capture script posts batches to PageSession, which hands them here; the
+//  DevPanel and DevMCP read from it, and `onEntry` hears each entry.
 //
 
 import Foundation
@@ -25,6 +26,15 @@ public final class DevCapture {
     public private(set) var errorCount = 0
     /// The last element or entry handed to an agent. Survives navigation; it carries its own URL.
     public var lastPick: DevPick?
+
+    /// What one message logged: a console line, repeats included, or a request as it starts (`started`), ends or
+    /// fails. A Resource Timing row starts and ends at once.
+    public enum Entry {
+        case console(DevConsoleEntry)
+        case network(DevNetworkEntry, started: Bool)
+    }
+    /// Hears each entry as it is logged: chrome.debugger turns them into the CDP events of its client.
+    @ObservationIgnored public var onEntry: ((Entry) -> Void)?
 
     /// The handler is in the page world, so any frame can post; one frame gets this many a second.
     static let perFrameLimit = 200
@@ -119,12 +129,14 @@ public final class DevCapture {
     private func ingestConsole(_ m: [String: Any], frameURL: String?) {
         guard let level = m["level"] as? String, let text = m["msg"] as? String else { return }
         let location = m["at"] as? String
+        let entry = DevConsoleEntry(level: level, message: text, location: location, frameURL: frameURL)
         if let last = console.items.last, last.level == level, last.message == text, last.location == location {
             console.updateLast { $0.repeatCount += 1 }
         } else {
-            console.append(DevConsoleEntry(level: level, message: text, location: location, frameURL: frameURL))
+            console.append(entry)
         }
         if console.items.last?.isError == true { errorCount += 1 }
+        onEntry?(.console(entry))
     }
 
     private func ingestNetwork(_ m: [String: Any], frameURL: String?) {
@@ -146,6 +158,7 @@ public final class DevCapture {
                 entry.status = status
             }
             network.append(entry)
+            onEntry?(.network(entry, started: true))
         case "end":
             network.update(key: id) { e in
                 e.state = .done
@@ -155,6 +168,7 @@ public final class DevCapture {
                 e.responseHeaders = m["resH"] as? [String: String] ?? [:]
                 e.responseBody = m["resB"] as? String
             }
+            reportChange(id)
         // A body arrives on its own, so a stream that never ends cannot hold back the status.
         case "body":
             network.update(key: id) { $0.responseBody = m["resB"] as? String }
@@ -165,8 +179,15 @@ public final class DevCapture {
                 e.error = m["err"] as? String ?? "Failed"
             }
             errorCount += 1
+            reportChange(id)
         default:
             return
         }
+    }
+
+    /// Tells `onEntry` of a request's row as it stands now.
+    private func reportChange(_ id: String) {
+        guard let onEntry, let row = network.items.last(where: { $0.key == id }) else { return }
+        onEntry(.network(row, started: false))
     }
 }

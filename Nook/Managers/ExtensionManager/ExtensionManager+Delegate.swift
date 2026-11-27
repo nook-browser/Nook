@@ -393,6 +393,7 @@ extension ExtensionManager {
                 self?.extensionPopupWindows.removeAll { $0 === window }
                 closed?()
             })
+        popup.tab.sawTab = { [weak self] id, context in self?.compatDebugger.sawTab(id, in: context) }
         extensionPopupWindows.append(popup)
         controller.didOpenWindow(popup)
         controller.didOpenTab(popup.tab)

@@ -28,9 +28,10 @@ extension BrowserManager: WebViewProvider {
         webViewCoordinator?.getAllWebViews(for: itemID) ?? []
     }
 
-    /// Every unload comes through here, so a sidebar showing the page lets go of it first.
+    /// Every unload comes through here, so a sidebar showing the page, or a debugger driving it, lets go of it first.
     func releaseWebViews(for session: PageSession) {
         exitSidebarPiP(showing: session.itemID)
+        releaseDrivenPage(session)
         webViewCoordinator?.removeAllWebViews(for: session)
     }
 

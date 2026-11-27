@@ -51,6 +51,8 @@ extension PageSession: WKNavigationDelegate {
         _ webView: WKWebView,
         didCommit navigation: WKNavigation!
     ) {
+        // First: the observers told of this commit read it.
+        if webView === primaryWebView { committedURL = webView.url }
         loadingState = .didCommit
         loadError = nil
         nookBeganNavigation = false
@@ -239,6 +241,7 @@ extension PageSession: WKNavigationDelegate {
         // Loading about:blank here would overwrite and persist the tab's real URL.
         guard webProcessCrashCount <= 4 else {
             Self.log.error("Giving up on item \(self.itemID.uuidString, privacy: .public) after \(self.webProcessCrashCount) consecutive crashes")
+            onProcessGone?()
             return
         }
 

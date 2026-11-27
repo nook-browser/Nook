@@ -19,6 +19,8 @@ struct DebuggerPage {
     let webView: WKWebView
     /// Selects the tab in its window.
     let bringToFront: () -> Void
+    /// Readies the page for an `Input.*` command: keys type only into the first responder of their window.
+    let prepareInput: () -> Void
 }
 
 @MainActor
@@ -149,6 +151,16 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
 
     func tabClosed(_ itemID: UUID) { end(itemID, reason: "target_closed") }
 
+    func isAttached(_ itemID: UUID) -> Bool { sessions[itemID] != nil }
+
+    /// The tab's main frame committed a document. The client hears of it or, when the app no longer lets it see the
+    /// page, the session ends at once, before a command still running there can answer from the new document.
+    func documentCommitted(_ itemID: UUID, frame: [String: Any]) {
+        guard let session = sessions[itemID] else { return }
+        guard let context = session.context, page(itemID, context) != nil else { return end(itemID, reason: "target_closed") }
+        event("Page.frameNavigated", ["frame": frame, "type": "Navigation"], in: session, of: itemID)
+    }
+
     /// An event of the page, for the client that enabled its domain. Dropped while the app refuses it the page;
     /// the session stays.
     func pageEvent(_ itemID: UUID, method: String, params: [String: Any]) {
@@ -193,6 +205,7 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
             page.bringToFront()
             return reply(.success([String: Any]()))
         }
+        if method.hasPrefix("Input.") { page.prepareInput() }
         commands += 1
         let number = commands
         var timer: Task<Void, Never>?

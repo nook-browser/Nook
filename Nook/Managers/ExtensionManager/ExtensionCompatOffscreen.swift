@@ -20,13 +20,24 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
     private final class HiddenTab: NSObject, WKWebExtensionTab {
         weak var view: WKWebView?
         let owner: String
-        init(view: WKWebView, owner: String) { self.view = view; self.owner = owner }
+        /// Names no page, so the debugger's probe never takes this tab for another.
+        let id = UUID()
+        let sawTab: (UUID, WKWebExtensionContext) -> Void
+        init(view: WKWebView, owner: String, sawTab: @escaping (UUID, WKWebExtensionContext) -> Void) {
+            self.view = view
+            self.owner = owner
+            self.sawTab = sawTab
+        }
         private func mine(_ context: WKWebExtensionContext) -> WKWebView? { context.uniqueIdentifier == owner ? view : nil }
         func webView(for context: WKWebExtensionContext) -> WKWebView? { mine(context) }
         func window(for context: WKWebExtensionContext) -> (any WKWebExtensionWindow)? { nil }
         func url(for context: WKWebExtensionContext) -> URL? { mine(context)?.url }
         func isLoadingComplete(for context: WKWebExtensionContext) -> Bool { view?.isLoading == false }
         func isSelected(for context: WKWebExtensionContext) -> Bool { false }
+        func zoomFactor(for context: WKWebExtensionContext) -> Double {
+            sawTab(id, context)
+            return Double(view?.pageZoom ?? 1)
+        }
     }
 
     @MainActor
@@ -38,10 +49,10 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
         let id = UUID().uuidString
         /// Answers `createDocument` once the page has loaded or failed.
         var loaded: ((Result<Any?, ExtensionCompatError>) -> Void)?
-        init(view: WKWebView, url: URL, context: WKWebExtensionContext) {
+        init(view: WKWebView, url: URL, context: WKWebExtensionContext, sawTab: @escaping (UUID, WKWebExtensionContext) -> Void) {
             self.view = view
             self.url = url
-            self.tab = HiddenTab(view: view, owner: context.uniqueIdentifier)
+            self.tab = HiddenTab(view: view, owner: context.uniqueIdentifier, sawTab: sawTab)
             self.context = context
         }
     }
@@ -52,6 +63,8 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
 
     /// The package's compatibility shim, which the document runs first as every other context does.
     var shimSource: ((WKWebExtensionContext) -> String?)?
+    /// Told when WebKit asks a document's tab its zoom: the debugger's probe must hear of every tab.
+    var sawTab: ((UUID, WKWebExtensionContext) -> Void)?
 
     /// The live document's view, for the harness and for diagnostics.
     func view(for context: WKWebExtensionContext) -> WKWebView? { documents[context.uniqueIdentifier]?.view }
@@ -118,7 +131,7 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
         view.navigationDelegate = self
         view.uiDelegate = self
         view.isInspectable = true
-        let document = Document(view: view, url: url, context: context)
+        let document = Document(view: view, url: url, context: context) { [weak self] in self?.sawTab?($0, $1) }
         document.loaded = reply
         documents[id] = document
         // The context's own call, where the controller's would tell every extension of the tab.

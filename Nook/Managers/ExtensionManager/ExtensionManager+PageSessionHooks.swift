@@ -125,6 +125,7 @@ extension ExtensionManager {
 
     /// The item's page ended (item closed, pinned page closed, private window closed).
     func notifyTabClosed(itemID: UUID) {
+        compatDebugger.tabClosed(itemID)
         defer {
             tabAdapters[itemID] = nil
             openedTabIDs.remove(itemID)
@@ -151,6 +152,7 @@ extension ExtensionManager {
     }
 
     func notifyTabPropertiesChanged(_ session: PageSession, properties: WKWebExtension.TabChangedProperties) {
+        if properties.contains(.loading) { debuggerLoadingChanged(session) }
         guard let controller = extensionController,
               let adapter = openedAdapter(for: session.itemID)
         else { return }

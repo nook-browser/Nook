@@ -4,6 +4,7 @@
 //  Nook
 //
 //  Developer Mode on a page: the capture handler on each of its views, and the evaluate field.
+//  A debugger client forces the same capture on the page it drives.
 //
 
 import Foundation
@@ -19,13 +20,27 @@ extension PageSession {
         return views
     }
 
-    /// Developer Mode changed: script and handler on or off for every view, capture made or dropped.
+    /// Developer Mode changed: script and handler on or off for every view, capture made or dropped. A capture a
+    /// debugger client forced stays.
     func setDeveloperMode(_ on: Bool) {
+        let on = on || captureForced
         for view in allViews {
             DevCaptureScript.setInstalled(on, in: view.configuration.userContentController)
             on ? attachDevCaptureHandler(to: view) : detachDevCaptureHandler(from: view)
         }
         if on, devCapture == nil, primaryWebView != nil { devCapture = DevCapture() }
+        if !on { devCapture = nil }
+    }
+
+    /// A debugger client attached (on) or left (off): capture on this page's views, and on the document it shows
+    /// now, whatever Developer Mode says. Off leaves Developer Mode's own capture as it was.
+    public func setCaptureForced(_ on: Bool) {
+        captureForced = on
+        guard on || !developerModeOn else { return }
+        for view in allViews {
+            on ? attachDevCaptureHandler(to: view) : detachDevCaptureHandler(from: view)
+            DevCaptureScript.setForced(on, in: view)
+        }
         if !on { devCapture = nil }
     }
 

@@ -29,6 +29,8 @@ final class FocusableWKWebView: WKWebView, SessionWebView {
     override func mouseDown(with event: NSEvent) {
         // Store Option key state for Peek functionality
         owningSession?.isOptionKeyDown = event.modifierFlags.contains(.option)
+        // A debugger client's click selects no tab, takes no first responder and drags no window.
+        if isDriverInput(event) { return super.mouseDown(with: event) }
 
         owningSession?.activate()
         // Ensure this webview becomes first responder so it can receive menu events
@@ -93,12 +95,18 @@ final class FocusableWKWebView: WKWebView, SessionWebView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        if isDriverInput(event) { return super.rightMouseDown(with: event) }
         owningSession?.activate()
         // Ensure this webview becomes first responder so willOpenMenu gets called
         if window?.firstResponder != self {
             window?.makeFirstResponder(self)
         }
         super.rightMouseDown(with: event)
+    }
+
+    /// DebuggerProtocol hands a driven page its events directly, so AppKit is dispatching another one.
+    private func isDriverInput(_ event: NSEvent) -> Bool {
+        event !== NSApp.currentEvent && owningSession.map { DrivenPagePanel.isDriven($0.itemID) } == true
     }
 
     /// Never while hidden under the person's page as the agent's: it would take their typing.
@@ -126,10 +134,12 @@ final class FocusableWKWebView: WKWebView, SessionWebView {
     }
 
     /// The agent's page leaving a window (the person left the Agent space) goes back under
-    /// their page, once the compositor has finished moving views.
+    /// their page, and a driven page to its panel, once the compositor has finished moving views.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window == nil, let session = owningSession, session.isAgentPage, !session.isQuiet else { return }
+        guard window == nil else { return }
+        DrivenPagePanel.viewLeftWindow(self)
+        guard let session = owningSession, session.isAgentPage, !session.isQuiet else { return }
         DispatchQueue.main.async { [weak session] in
             guard let session else { return }
             session.controller?.onAgentPage?(session)
