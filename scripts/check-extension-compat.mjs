@@ -35,6 +35,7 @@ const webkit = `
       if (application !== 'com.gstudios.nook.compat') return Promise.reject(new Error('host not found'));
       if (request.api === 'debugger' && globalThis.NOOK_DEBUGGER) return Promise.resolve(NOOK_DEBUGGER.call(request.method, request.args));
       if (request.api === 'tabGroups' && globalThis.NOOK_GROUPS) return Promise.resolve(NOOK_GROUPS.call(request.method, request.args));
+      if (request.api === 'downloads' && globalThis.NOOK_DOWNLOADS) return Promise.resolve(NOOK_DOWNLOADS.call(request.method, request.args));
       const key = request.api + '.' + request.method;
       if (key === 'offscreen.createDocument') {
         if (nook.document) return Promise.resolve({ error: 'Only a single offscreen document may be created.' });
@@ -1824,6 +1825,142 @@ for (const other of [socketShim({ scope: '' }), socketShim({ kind: 'content' })]
     assert.equal(thrown(shim, `(function () { 'use strict'; WebSocket.OPEN = 9; })()`).startsWith('TypeError'), true);
     assert.equal(shim.run(`['url', 'readyState', 'protocol', 'extensions', 'bufferedAmount', 'binaryType', 'onopen', 'send', 'close'].every(k => k in WebSocket.prototype && !Object.prototype.hasOwnProperty.call(ws, k))`), true);
 }
+// chrome.downloads, the part an export needs. The check plays Nook: it keeps each request and the extension's downloads,
+// and writes nothing. `madeElsewhere` is a blob another page of the extension made, which Nook reads where it was made.
+function downloadsNook() {
+    return {
+        items: [], asked: [], madeElsewhere: false,
+        call(method, [first]) {
+            this.asked.push({ method, first });
+            if (method === 'search') return { result: this.items.filter(i => Object.keys(first || {}).every(k => i[k] === first[k])) };
+            if (method !== 'download') return { error: 'downloads.' + method + ' is not available' };
+            if (typeof first.filename === 'string' && first.filename.split('/').includes('..')) return { error: 'Invalid filename' };
+            const unread = /^blob:/.test(first.url) && first.data === undefined && !this.madeElsewhere;
+            if (!/^(blob|data|https?):/.test(first.url) || unread) return { error: 'Invalid URL' };
+            const id = this.items.length + 1;
+            this.items.push({ id, url: first.url, filename: '/Users/me/Downloads/' + (first.filename || 'download'), state: 'complete' });
+            return { result: id };
+        },
+    };
+}
+// fetch where the extension calls: a blob this page made reads, one another page made does not, as WebKit may answer.
+const downloading = (nook, { permissions = ['downloads'], before = '' } = {}) => load('chrome', 'extension', {
+    permissions, globals: { NOOK_DOWNLOADS: nook, NODE_FETCH: fetch, btoa }, before: `
+  globalThis.BLOBS = {}; globalThis.fetched = [];
+  globalThis.fetch = url => {
+    fetched.push(url);
+    if (url.startsWith('data:')) return NODE_FETCH(url);
+    const made = BLOBS[url];
+    return made ? Promise.resolve({ ok: true, headers: { get: () => made.type }, arrayBuffer: () => Promise.resolve(made.bytes.buffer) })
+                : Promise.reject(new TypeError('Load failed'));
+  };
+  ${before}` });
+const downloadsAsked = nook => nook.asked.filter(a => a.method === 'download').map(a => a.first);
+
+// downloadsHiddenWithoutPermission: no namespace for an extension that does not declare `downloads`, and Nook is never asked.
+const undeclaredNook = downloadsNook();
+const undeclared = downloading(undeclaredNook, { permissions: ['tabs'] });
+assert.equal(undeclared.run('typeof chrome.downloads'), 'undefined');
+assert.equal(undeclaredNook.asked.length, 0);
+
+// The namespace: download, search and onChanged reach Nook. Every other member is the generic stub, which asks nobody.
+const downloadNook = downloadsNook();
+const dl = downloading(downloadNook);
+assert.equal(dl.run(`[typeof chrome.downloads.download, typeof chrome.downloads.search, typeof chrome.downloads.onChanged.addListener,
+  chrome.downloads.State.COMPLETE, chrome.downloads.InterruptReason.NETWORK_FAILED].join()`), 'function,function,function,complete,NETWORK_FAILED');
+const downloadRequests = dl.run('nook.requests.length');
+assert.equal(await dl.run('chrome.downloads.pause(1)'), undefined);
+assert.equal(await dl.run('new Promise(done => chrome.downloads.cancel(1, () => done("called")))'), 'called');
+dl.run('chrome.downloads.onCreated.addListener(() => {}); chrome.downloads.onDeterminingFilename.addListener(() => {})');
+await pause(5);
+assert.equal(dl.run('nook.requests.length') + ' ' + dl.run('nook.ports.length'), downloadRequests + ' 0');
+
+// downloadReadsBlobInContext: a blob: URL this context can read is read here, and its bytes and type cross once, as base64.
+dl.run(`BLOBS['blob:webkit-extension://abc/made-here'] = { type: 'image/gif', bytes: new Uint8Array([71, 73, 70, 56, 57, 97, 0, 255]) }`);
+assert.equal(await dl.run(`chrome.downloads.download({ url: 'blob:webkit-extension://abc/made-here', filename: 'here.gif', saveAs: false })`), 1);
+let downloadSent = downloadsAsked(downloadNook).at(-1);
+assert.deepEqual([downloadSent.url, downloadSent.filename, downloadSent.saveAs, downloadSent.mime],
+                 ['blob:webkit-extension://abc/made-here', 'here.gif', false, 'image/gif']);
+assert.equal(downloadSent.data, Buffer.from([71, 73, 70, 56, 57, 97, 0, 255]).toString('base64'));
+// A data: URL is read here too, and keeps only its header as the URL: the bytes cross once.
+assert.equal(await dl.run(`chrome.downloads.download({ url: 'data:image/gif;base64,R0lGODlh', filename: 'data.gif' })`), 2);
+downloadSent = downloadsAsked(downloadNook).at(-1);
+assert.deepEqual([downloadSent.url, Buffer.from(downloadSent.data, 'base64').toString(), downloadSent.mime], ['data:image/gif;base64,', 'GIF89a', 'image/gif']);
+// An http(s) URL is Nook's to fetch with the profile's cookies: nothing is read here.
+const readsBefore = dl.run('fetched.length');
+assert.equal(await dl.run(`chrome.downloads.download({ url: 'https://example.com/a.gif' })`), 3);
+assert.equal(dl.run('fetched.length'), readsBefore);
+assert.deepEqual([downloadsAsked(downloadNook).at(-1).url, downloadsAsked(downloadNook).at(-1).data], ['https://example.com/a.gif', undefined]);
+
+// downloadHandsNookUnreadBlob (ruling R41): a blob: URL another page made, which this context cannot read, goes to Nook as
+// it is, to be read where it was made. One nobody can read, and a URL of a kind Nook does not take, are Chrome's `Invalid URL`.
+downloadNook.madeElsewhere = true;
+assert.equal(await dl.run(`chrome.downloads.download({ url: 'blob:webkit-extension://abc/offscreen-made', filename: 'r.gif' })`), 4);
+downloadSent = downloadsAsked(downloadNook).at(-1);
+assert.deepEqual([downloadSent.url, downloadSent.data, downloadSent.mime], ['blob:webkit-extension://abc/offscreen-made', undefined, undefined]);
+downloadNook.madeElsewhere = false;
+assert.equal(await refusal(dl, `chrome.downloads.download({ url: 'blob:webkit-extension://abc/revoked', filename: 'r.gif' })`), 'Invalid URL');
+assert.equal(await refusal(dl, `chrome.downloads.download({ url: 'file:///etc/passwd' })`), 'Invalid URL');
+assert.equal(await refusal(dl, `chrome.downloads.download({})`), 'Invalid URL');
+assert.equal(downloadsAsked(downloadNook).at(-1).url, '');
+
+// A name with folders goes to Nook as asked; Nook makes them inside the Downloads folder and refuses one that leaves it.
+assert.equal(await dl.run(`chrome.downloads.download({ url: 'data:,x', filename: 'exports/2026/x.txt' })`), 5);
+assert.equal(downloadsAsked(downloadNook).at(-1).filename, 'exports/2026/x.txt');
+assert.equal(await refusal(dl, `chrome.downloads.download({ url: 'data:,x', filename: '../x.txt' })`), 'Invalid filename');
+
+// callbackForms: download and search answer a callback, and a refusal sets runtime.lastError for the length of the callback.
+const downloadCalled = code => dl.run(`new Promise(done => ${code})`);
+assert.equal(await downloadCalled(`chrome.downloads.download({ url: 'data:,y', filename: 'y.txt' }, id => done(id))`), 6);
+assert.equal(await downloadCalled(`chrome.downloads.download({ url: 'ftp://x/y' }, id => done(String(id) + ' ' + (chrome.runtime.lastError && nook.raised)))`),
+             'undefined Invalid URL');
+assert.equal(await downloadCalled(`chrome.downloads.search({ id: 1 }, items => done(items.map(i => i.id).join()))`), '1');
+assert.equal(dl.run('chrome.runtime.lastError'), undefined);
+
+// realCallerSequence: Claude 1.0.109's export, as measured. Its offscreen document made the URL; the worker downloads it,
+// listens for the end and asks search at once. Nook answered once the file was written, so search already says complete.
+downloadNook.madeElsewhere = true;
+assert.equal(await dl.run(`(async () => {
+  const id = await chrome.downloads.download({ url: 'blob:webkit-extension://abc/recording', filename: 'recording-1764240000000.gif', saveAs: false });
+  if (typeof id !== 'number') return 'not a number: ' + id;
+  return new Promise(resolve => {
+    const listener = delta => {
+      if (delta.id === id && delta.state && (delta.state.current === 'complete' || delta.state.current === 'interrupted')) {
+        chrome.downloads.onChanged.removeListener(listener);
+        resolve('heard ' + delta.state.current);
+      }
+    };
+    chrome.downloads.onChanged.addListener(listener);
+    chrome.downloads.search({ id }).then(([item]) => {
+      if (item && item.state !== 'in_progress') { chrome.downloads.onChanged.removeListener(listener); resolve('searched ' + item.state); }
+    });
+  });
+})()`), 'searched complete');
+downloadNook.madeElsewhere = false;
+
+// onChangedReachesListeners: the first listener tells Nook this context listens, and Nook's event reaches each listener.
+dl.run(`globalThis.changes = []; chrome.downloads.onChanged.addListener(d => changes.push(JSON.stringify(d)))`);
+await pause(5);
+assert.ok(dl.run('nook.ports.at(-1).posted.at(-1).subscribe.includes("downloads.onChanged")'));
+dl.run(`nook.post({ event: 'downloads.onChanged', args: [{ id: 9, state: { previous: 'in_progress', current: 'complete' } }] })`);
+assert.equal(dl.run('changes.join()'), '{"id":9,"state":{"previous":"in_progress","current":"complete"}}');
+
+// bothRoots: `browser` has the namespace too, and reaches the same Nook.
+const twoRootsNook = downloadsNook();
+const twoRootDownloads = downloading(twoRootsNook, { before: 'globalThis.browser = Object.assign({}, chrome);' });
+assert.equal(await twoRootDownloads.run(`browser.downloads.download({ url: 'data:,z', filename: 'z.txt' })`), 1);
+assert.equal(await twoRootDownloads.run('chrome.downloads.search({}).then(items => items.length)'), 1);
+assert.equal(await twoRootDownloads.run('browser.downloads.pause(1)'), undefined);
+assert.equal(downloadsAsked(twoRootsNook).length, 1);
+
+// largeDownload: a GIF of tens of megabytes is read here and crosses whole.
+const bigNook = downloadsNook();
+const bigDownload = downloading(bigNook);
+bigDownload.run(`BLOBS['blob:webkit-extension://abc/big'] = { type: 'image/gif', bytes: new Uint8Array(30 << 20) };
+  for (let i = 0; i < BLOBS['blob:webkit-extension://abc/big'].bytes.length; i += 4093) BLOBS['blob:webkit-extension://abc/big'].bytes[i] = i & 255;`);
+assert.equal(await bigDownload.run(`chrome.downloads.download({ url: 'blob:webkit-extension://abc/big', filename: 'big.gif' })`), 1);
+assert.ok(downloadsAsked(bigNook)[0].data === Buffer.from(bigDownload.run(`BLOBS['blob:webkit-extension://abc/big'].bytes.buffer`)).toString('base64'),
+          'the large download crossed changed');
 
 console.log('extension compat shim: all checks passed');
 // The relay's message ports stay open, and would keep the process alive.

@@ -615,6 +615,8 @@
     if (root.debugger && root.tabs && T.bridged.debugger && declared.indexOf('debugger') >= 0) Object.assign(root.debugger, debuggerAPI(root));
     // Nook keeps the extension's tab groups, and the shim shows them where Chrome does.
     if (root.tabGroups && root.tabs && T.bridged.tabGroups && declared.indexOf('tabGroups') >= 0) tabGroupsAPI(root);
+    // Nook saves the file; the shim reads a blob: or data: URL where the extension calls.
+    if (root.downloads && T.bridged.downloads && declared.indexOf('downloads') >= 0) downloadsAPI(root, T.bridged.downloads);
     Object.keys(T.bridgedEvents).forEach(function (path) {
       if (declared.indexOf(T.bridgedEvents[path]) >= 0) add(root, path, function () { return tabEvent(root, path); });
     });
@@ -972,6 +974,38 @@
       closed.nookLink = true;
       tabs.onRemoved.addListener(closed);
     }
+  }
+
+  // chrome.downloads, the part an export needs: download, search and onChanged reach Nook, every other member is the
+  // generic stub. Claude 1.0.109's offscreen document makes its GIF a blob: URL, and its worker or side panel downloads it
+  // (measured). The bytes are read where the extension calls and cross once, as base64; a URL this context cannot read
+  // goes to Nook as it is, and Nook reads it in the pages it hosts, where it was made (ruling R41). Nook fetches http(s).
+  function downloadsAPI(root, def) {
+    var downloads = root.downloads;
+    def.functions.forEach(function (f) { if (f !== 'download' && f !== 'search') downloads[f] = stubFunction(f); });
+    def.events.forEach(function (e) { if (e !== 'onChanged') downloads[e] = inertEvent(); });
+    downloads.download = function (options) {
+      var asked = Object.assign({}, options);
+      var url = asked.url = asked.url === undefined ? '' : String(asked.url);
+      var read = !/^(blob|data):/i.test(url) ? Promise.resolve() : readURL(url).then(function (found) {
+        asked.data = found.data;
+        asked.mime = found.mime;
+        // The bytes cross once: a data: URL keeps only its header.
+        if (/^data:/i.test(url)) asked.url = url.slice(0, url.indexOf(',') + 1);
+      }, function () {});
+      return settle(root, arguments, read.then(function () { return native('downloads', 'download', [asked]); }));
+    };
+  }
+  // A URL's bytes as base64, with their type. In slices: fromCharCode takes only so many arguments.
+  function readURL(url) {
+    return Promise.resolve().then(function () { return g.fetch(url); }).then(function (response) {
+      if (!response.ok) throw new Error(url + ' could not be read');
+      return response.arrayBuffer().then(function (buffer) {
+        var bytes = new Uint8Array(buffer), parts = [];
+        for (var i = 0; i < bytes.length; i += 0x8000) parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)));
+        return { data: g.btoa(parts.join('')), mime: response.headers.get('Content-Type') || '' };
+      });
+    });
   }
 
   // A build told it runs in Chrome or Edge opens its new tabs at the browser's new-tab address (Claude 1.0.109 opens its
