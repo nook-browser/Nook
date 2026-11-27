@@ -1,0 +1,389 @@
+// Licensed under GPL-3.0. See LICENSE.
+//
+//  DebuggerProtocolCheck.swift
+//  Nook
+//
+//  chrome.debugger's CDP commands on real web views: where clicks, wheels and keys land, what a
+//  screenshot and Runtime.evaluate return, and that driving a background page never takes the
+//  person's key window, first responder or typing. Also measures the input routing recorded at
+//  the top of DebuggerProtocol.swift. Activates itself for a few seconds, so the person's window
+//  is truly key. Compiles the shipped source:
+//
+//    swiftc Nook/Managers/ExtensionManager/DebuggerProtocol.swift scripts/tests/DebuggerProtocolCheck.swift \
+//           -o /tmp/debugger-protocol-check && /tmp/debugger-protocol-check
+//
+
+import AppKit
+import WebKit
+
+/// The person's window; counts the keys AppKit hands it.
+final class PersonWindow: NSWindow {
+    var keys = 0
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown { keys += 1 }
+        super.sendEvent(event)
+    }
+}
+
+/// Hosts the driven page off screen, as decided in DebuggerProtocol.swift; must never become key.
+final class DrivenPanel: NSPanel {
+    var keyRequests = 0
+    override func makeKey() { keyRequests += 1; super.makeKey() }
+    override func becomeKey() { keyRequests += 1; super.becomeKey() }
+}
+
+final class MenuProbe: NSObject {
+    var fired = 0
+    @objc func fire(_ sender: Any?) { fired += 1 }
+}
+
+@MainActor
+final class Loaded: NSObject, WKNavigationDelegate {
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func navigate(_ start: () -> Void) async {
+        await withCheckedContinuation { continuation = $0; start() }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+@main
+struct DebuggerProtocolCheck {
+    static let fixture = """
+        <!doctype html>
+        <style>
+          body { margin: 0; height: 3000px; background: #fff }
+          #target { position: absolute; left: 40px; top: 500px; width: 120px; height: 60px; background: #c00; border: 0 }
+          #mark { position: absolute; left: 300px; top: 450px; width: 200px; height: 100px; background: #00c }
+          #field { position: absolute; left: 40px; top: 600px; width: 200px; height: 24px }
+        </style>
+        <button id=target>target</button>
+        <div id=mark></div>
+        <form onsubmit="event.preventDefault(); log.push(['submit'])"><input id=field></form>
+        <script>
+          window.log = [];
+          for (const type of ['click', 'mousemove', 'contextmenu', 'keydown', 'input', 'wheel'])
+            addEventListener(type, e => log.push([type, e.target.id, e.isTrusted, e.clientX, e.clientY, e.key]), true);
+        </script>
+        """
+
+    @MainActor static func main() {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            await run()
+            print("DebuggerProtocolCheck passed")
+            exit(0)
+        }
+        NSApp.run()
+    }
+
+    @MainActor static func run() async {
+        // The person: a key window whose text view has the focus, and a menu item on Cmd-J.
+        let probe = MenuProbe()
+        let appItem = NSMenuItem()
+        appItem.submenu = NSMenu()
+        appItem.submenu!.addItem(withTitle: "Probe", action: #selector(MenuProbe.fire(_:)), keyEquivalent: "j").target = probe
+        NSApp.mainMenu = NSMenu()
+        NSApp.mainMenu!.addItem(appItem)
+        let person = PersonWindow(contentRect: NSRect(x: -7000, y: -7000, width: 800, height: 600),
+                                  styleMask: [.titled], backing: .buffered, defer: false)
+        person.isReleasedWhenClosed = false
+        let text = NSTextView(frame: NSRect(x: 0, y: 500, width: 800, height: 100))
+        person.contentView!.addSubview(text)
+        person.makeFirstResponder(text)
+        person.makeKeyAndOrderFront(nil)
+        let deadline = Date() + 5
+        while !person.isKeyWindow && Date() < deadline {
+            NSApp.activate(ignoringOtherApps: true)
+            await pause(0.2)
+        }
+        precondition(person.isKeyWindow, "could not make the person's window key, so focus is not measured")
+
+        // The driven page, hosted as DebuggerProtocol.swift's decision says: first responder of
+        // its own off-screen panel that cannot become key.
+        let panel = DrivenPanel(contentRect: NSRect(x: -6000, y: -6000, width: 800, height: 600),
+                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        let web = WKWebView(frame: panel.contentView!.bounds)
+        panel.contentView!.addSubview(web)
+        panel.orderBack(nil)
+        let loaded = Loaded()
+        web.navigationDelegate = loaded
+        await loaded.navigate { web.loadHTMLString(fixture, baseURL: URL(string: "https://example.test/")) }
+        panel.makeFirstResponder(web)
+
+        // The other hosting measured: hidden in the person's key window, like AgentPageHostView.
+        let host = NSView(frame: person.contentView!.bounds.offsetBy(dx: -20_000, dy: 0))
+        host.alphaValue = 0
+        host.clipsToBounds = true
+        person.contentView!.addSubview(host, positioned: .below, relativeTo: nil)
+        let hidden = WKWebView(frame: host.bounds)
+        host.addSubview(hidden)
+        let hiddenLoaded = Loaded()
+        hidden.navigationDelegate = hiddenLoaded
+        await hiddenLoaded.navigate { hidden.loadHTMLString(fixture, baseURL: URL(string: "https://example.test/")) }
+
+        await routing(panel: web, hidden: hidden, person: person, text: text)
+        await clickLandsAtCSSPoint(web)
+        await typesIntoFocusedInput(web)
+        await insertTextFillsValue(web)
+        await screenshotNotBlank(web)
+        await evaluateReturnsByValue(web)
+        await unknownMethod(web)
+        await backgroundTabKeepsUserFocus(web, person: person, text: text, panel: panel, probe: probe)
+        await frameTreeFollowsDocument(web, loaded: loaded)
+    }
+
+    /// The input routing DebuggerProtocol.swift's header records. A failure here means WebKit
+    /// changed and that decision must be measured again.
+    @MainActor static func routing(panel: WKWebView, hidden: WKWebView, person: NSWindow, text: NSTextView) async {
+        for (name, view) in [("panel", panel), ("person's window", hidden)] {
+            await js("scrollTo(0, 400); document.activeElement.blur(); field.value = ''; log.length = 0", view)
+            // (a) A native click lands, trusted, on the element at the point, first responder or not.
+            await click(100, 130, view)
+            await expect("log.some(e => e[0] == 'click' && e[1] == 'target' && e[2])", view, "(a) \(name): no trusted click")
+            // (c) insertText reaches the focused field without first responder.
+            await js("field.focus()", view)
+            if view === hidden {
+                precondition(person.firstResponder === hidden,
+                             "page focus no longer takes the person's first responder: the hidden host may be usable")
+                person.makeFirstResponder(text)
+            }
+            _ = await cdp("Input.insertText", ["text": "xyz"], view)
+            await expect("field.value == 'xyz'", view, "(c) \(name): insertText did not fill the field")
+            // (b) Keys arrive, trusted, everywhere, but only type into a first responder.
+            await press("a", code: "KeyA", text: "a", view)
+            await expect("log.some(e => e[0] == 'keydown' && e[5] == 'a' && e[2])", view, "(b) \(name): no trusted keydown")
+            await pause(0.3)
+            let typed = await js("return field.value", view) as? String
+            precondition(typed == (view === panel ? "xyza" : "xyz"), "(b) \(name): keys typed \(typed ?? "nil")")
+        }
+        precondition(person.firstResponder === text && text.string.isEmpty, "the person's typing was touched")
+    }
+
+    @MainActor static func clickLandsAtCSSPoint(_ web: WKWebView) async {
+        web.pageZoom = 1.25
+        await js("document.activeElement.blur(); scrollTo(0, 400); log.length = 0", web)
+        await expect("scrollY == 400 && innerWidth == 640", web, "zoom and scroll did not apply")
+        let hit = await js("return document.elementFromPoint(100, 130).id", web) as? String
+        precondition(hit == "target", "elementFromPoint(100, 130) is \(hit ?? "nil")")
+        await click(100, 130, web)
+        await expect("log.some(e => e[0] == 'mousemove' && e[2] && Math.abs(e[3] - 100) <= 1 && Math.abs(e[4] - 130) <= 1)",
+                     web, "no trusted mousemove at (100, 130)")
+        await expect("log.some(e => e[0] == 'click' && e[1] == 'target' && e[2] && Math.abs(e[3] - 100) <= 1 && Math.abs(e[4] - 130) <= 1)",
+                     web, "the click did not land on #target at (100, 130)")
+
+        // A right press reaches the page; the native menu WebKit then opens must not stay up.
+        await click(100, 130, button: "right", web)
+        await expect("log.some(e => e[0] == 'contextmenu' && e[1] == 'target' && e[2])", web, "no trusted contextmenu")
+
+        _ = await cdp("Input.dispatchMouseEvent", ["type": "mouseWheel", "x": 100, "y": 130, "deltaX": 0, "deltaY": 200], web)
+        // WebKit scrolls first, so the wheel event targets what is under the point afterwards.
+        await expect("log.some(e => e[0] == 'wheel' && e[2]) && Math.abs(scrollY - 600) <= 2", web,
+                     "the wheel did not scroll 200 CSS px")
+        await js("scrollTo(0, 400)", web)
+        await expect("scrollY == 400", web, "scroll back")
+    }
+
+    @MainActor static func typesIntoFocusedInput(_ web: WKWebView) async {
+        await js("field.value = ''; log.length = 0", web)
+        await click(60, 212, web)
+        await expect("document.activeElement == field", web, "a click did not focus the field")
+        await press("a", code: "KeyA", text: "a", web)
+        await press("b", code: "KeyB", text: "b", web)
+        await press("Backspace", code: "Backspace", web)
+        await expect("field.value == 'a'", web, "a, b, Backspace did not leave 'a'")
+        await press("Enter", code: "Enter", text: "\r", web)
+        await expect("log.some(e => e[0] == 'submit')", web, "Enter did not submit the form")
+        await expect("log.filter(e => e[0] == 'keydown').every(e => e[2])", web, "a keydown was not trusted")
+    }
+
+    @MainActor static func insertTextFillsValue(_ web: WKWebView) async {
+        await js("field.value = ''; field.focus()", web)
+        _ = await cdp("Input.insertText", ["text": "héllo 👋"], web)
+        await expect("field.value == 'héllo 👋'", web, "insertText")
+    }
+
+    @MainActor static func screenshotNotBlank(_ web: WKWebView) async {
+        let backing = web.window!.backingScaleFactor
+        let full = image(await cdp("Page.captureScreenshot", ["format": "png"], web))
+        precondition(full.pixelsWide == Int(web.bounds.width * backing), "viewport capture is \(full.pixelsWide) px wide")
+        var colors = Set<[Int]>()
+        for x in stride(from: 0, to: full.pixelsWide, by: 8) {
+            for y in stride(from: 0, to: full.pixelsHigh, by: 8) { colors.insert(pixel(full, x, y)) }
+        }
+        precondition(colors.count > 1, "the background page captured blank")
+
+        // clip is in document CSS px (the extension sends scrollX/scrollY); #mark covers it.
+        let ratio = await js("return devicePixelRatio", web) as! Double
+        let clipped = image(await cdp("Page.captureScreenshot", [
+            "format": "png", "clip": ["x": 320, "y": 470, "width": 100, "height": 50, "scale": 0.5]], web))
+        precondition(abs(Double(clipped.pixelsWide) - 100 * ratio * 0.5) <= 1 && abs(Double(clipped.pixelsHigh) - 50 * ratio * 0.5) <= 1,
+                     "clip is \(clipped.pixelsWide)x\(clipped.pixelsHigh), expected 100x50 CSS px at \(ratio) x 0.5")
+        let center = pixel(clipped, clipped.pixelsWide / 2, clipped.pixelsHigh / 2)
+        precondition(center[0] < 60 && center[2] > 150, "clip missed #mark: \(center)")
+
+        let jpeg = await cdp("Page.captureScreenshot", ["format": "jpeg", "quality": 50], web)
+        precondition(Data(base64Encoded: jpeg["data"] as! String)!.starts(with: [0xFF, 0xD8]), "not a JPEG")
+    }
+
+    @MainActor static func evaluateReturnsByValue(_ web: WKWebView) async {
+        func evaluate(_ expression: String, await awaitPromise: Bool = false, repl: Bool = false, in view: WKWebView = web) async -> [String: Any] {
+            await cdp("Runtime.evaluate", ["expression": expression, "returnByValue": true,
+                                          "awaitPromise": awaitPromise, "replMode": repl], view)
+        }
+        func result(_ response: [String: Any]) -> [String: Any] { response["result"] as! [String: Any] }
+        func exception(_ response: [String: Any]) -> [String: Any] {
+            (response["exceptionDetails"] as! [String: Any])["exception"] as! [String: Any]
+        }
+
+        var r = result(await evaluate("1+1"))
+        precondition(r["type"] as? String == "number" && r["value"] as? Int == 2, "1+1: \(r)")
+        r = result(await evaluate("Promise.resolve('x')", await: true))
+        precondition(r["type"] as? String == "string" && r["value"] as? String == "x", "awaitPromise: \(r)")
+        let boom = await evaluate("throw new Error('boom')")
+        precondition((exception(boom)["description"] as? String)?.contains("boom") == true, "\(boom)")
+        let thrown = exception(await evaluate("throw 'P'"))
+        precondition(thrown["value"] as? String == "P", "a thrown string keeps its value: \(thrown)")
+
+        // replMode, as the extension wraps code: top-level await and return, completion value kept.
+        let wrap = { (code: String) in "{if(location.origin!==\"x\")0;P:{\(code);break P}\n}" }
+        r = result(await evaluate(wrap("const a = await Promise.resolve(2);\na * 3"), await: true, repl: true))
+        precondition(r["value"] as? Int == 6, "replMode await: \(r)")
+        r = result(await evaluate(wrap("const t = 'ok'; return t"), await: true, repl: true))
+        precondition(r["value"] as? String == "ok", "replMode return: \(r)")
+        // A SyntaxError the code throws while running is its result, not a reason to run it again.
+        let parse = await evaluate("window.runs = (window.runs || 0) + 1; JSON.parse('{')", repl: true)
+        precondition(exception(parse)["className"] as? String == "SyntaxError", "\(parse)")
+        let runs = await js("return runs", web) as? Int
+        precondition(runs == 1, "code ran \(runs ?? 0) times")
+
+        r = result(await evaluate("undefined"))
+        precondition(r["type"] as? String == "undefined" && r["value"] == nil, "\(r)")
+        r = result(await evaluate("null"))
+        precondition(r["type"] as? String == "object" && r["subtype"] as? String == "null" && r["value"] is NSNull, "\(r)")
+        r = result(await evaluate("[1, 'a']"))
+        precondition(r["subtype"] as? String == "array" && (r["value"] as? [Any])?.count == 2, "\(r)")
+        r = result(await evaluate("({a: {b: true}, n: document.body})"))
+        precondition(((r["value"] as? [String: Any])?["a"] as? [String: Any])?["b"] as? Bool == true, "\(r)")
+        r = result(await evaluate("NaN"))
+        precondition(r["unserializableValue"] as? String == "NaN", "\(r)")
+        precondition(DebuggerProtocol.remoteObject(true)["type"] as? String == "boolean")
+        precondition(DebuggerProtocol.remoteObject(1)["type"] as? String == "number")
+
+        // A page whose CSP forbids eval still runs expressions, with their completion value.
+        let strict = WKWebView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
+        let loaded = Loaded()
+        strict.navigationDelegate = loaded
+        await loaded.navigate {
+            strict.loadHTMLString("<meta http-equiv='Content-Security-Policy' content=\"script-src 'self'\">csp",
+                                  baseURL: URL(string: "https://example.test/"))
+        }
+        r = result(await evaluate("var g = 20; g + 1", in: strict))
+        precondition(r["value"] as? Int == 21, "under CSP: \(r)")
+        r = result(await evaluate(wrap("await Promise.resolve(5)"), await: true, repl: true, in: strict))
+        precondition(r["value"] as? Int == 5, "under CSP with await: \(r)")
+    }
+
+    @MainActor static func unknownMethod(_ web: WKWebView) async {
+        do {
+            _ = try await DebuggerProtocol.run("Nope.nothing", [:], in: web)
+            preconditionFailure("an unknown method succeeded")
+        } catch let error as DebuggerProtocolError {
+            precondition(error.code == -32601 && error.message == "'Nope.nothing' wasn't found", "\(error)")
+        } catch {
+            preconditionFailure("\(error)")
+        }
+        for method in ["Page.enable", "Runtime.enable", "Network.enable", "Network.disable", "Network.setBypassServiceWorker",
+                       "Page.startScreencast", "Page.stopScreencast", "Input.cancelDragging", "Emulation.setFocusEmulationEnabled"] {
+            let answer = await cdp(method, [:], web)
+            precondition(answer.isEmpty, "\(method): \(answer)")
+        }
+    }
+
+    /// After all of the above, plus keys the page leaves unhandled (WebKit passes those on to the
+    /// app), the person's window is still key, with their text view focused and empty.
+    @MainActor static func backgroundTabKeepsUserFocus(_ web: WKWebView, person: PersonWindow, text: NSTextView,
+                                                      panel: DrivenPanel, probe: MenuProbe) async {
+        await js("document.activeElement.blur(); log.length = 0", web)
+        await press("q", code: "KeyQ", text: "q", web)
+        await press("j", code: "KeyJ", text: "j", modifiers: 4, web)
+        await press("Escape", code: "Escape", web)
+        await expect("log.filter(e => e[0] == 'keydown').length == 3", web, "the unhandled keys did not reach the page")
+        await pause(0.5)
+        precondition(person.isKeyWindow && NSApp.keyWindow === person, "the person's window lost key status")
+        precondition(person.firstResponder === text, "the person's first responder changed")
+        precondition(panel.keyRequests == 0 && !panel.isKeyWindow, "the driven page's panel became key")
+        precondition(person.keys == 0 && text.string.isEmpty, "a driven key reached the person's window: \(text.string.debugDescription)")
+        precondition(probe.fired == 0, "a driven key fired a menu item")
+    }
+
+    @MainActor static func frameTreeFollowsDocument(_ web: WKWebView, loaded: Loaded) async {
+        func frame() async -> [String: Any] {
+            ((await cdp("Page.getFrameTree", [:], web))["frameTree"] as! [String: Any])["frame"] as! [String: Any]
+        }
+        let first = await frame()
+        precondition(first["url"] as? String == web.url?.absoluteString, "\(first)")
+        let again = await frame()
+        precondition(again["loaderId"] as? String == first["loaderId"] as? String, "loaderId changed without a load")
+        await loaded.navigate { web.loadHTMLString("<p>next", baseURL: URL(string: "https://example.test/next")) }
+        let reloaded = await frame()
+        precondition(reloaded["loaderId"] as? String != first["loaderId"] as? String, "loaderId kept across a load")
+    }
+
+    // MARK: - Helpers
+
+    /// A command that must succeed.
+    @MainActor static func cdp(_ method: String, _ params: [String: Any], _ view: WKWebView) async -> [String: Any] {
+        do { return try await DebuggerProtocol.run(method, params, in: view) } catch {
+            preconditionFailure("\(method) failed: \(error)")
+        }
+    }
+
+    @discardableResult
+    @MainActor static func js(_ body: String, _ view: WKWebView) async -> Any? {
+        try! await view.callAsyncJavaScript(body, contentWorld: .page)
+    }
+
+    @MainActor static func expect(_ condition: String, _ view: WKWebView, _ what: String) async {
+        for _ in 0..<60 {
+            if await js("return Boolean(\(condition))", view) as? Bool == true { return }
+            await pause(0.05)
+        }
+        let log = await js("return JSON.stringify(window.log)", view) ?? "none"
+        preconditionFailure("\(what); page log: \(log)")
+    }
+
+    @MainActor static func click(_ x: Double, _ y: Double, button: String = "left", _ view: WKWebView) async {
+        _ = await cdp("Input.dispatchMouseEvent", ["type": "mouseMoved", "x": x, "y": y, "button": "none"], view)
+        for type in ["mousePressed", "mouseReleased"] {
+            _ = await cdp("Input.dispatchMouseEvent", ["type": type, "x": x, "y": y, "button": button, "clickCount": 1], view)
+        }
+    }
+
+    /// As the extension sends a key: keyDown with text, rawKeyDown without.
+    @MainActor static func press(_ key: String, code: String, text: String = "", modifiers: Int = 0, _ view: WKWebView) async {
+        _ = await cdp("Input.dispatchKeyEvent", ["type": text.isEmpty ? "rawKeyDown" : "keyDown", "key": key, "code": code,
+                                                 "text": text, "modifiers": modifiers], view)
+        _ = await cdp("Input.dispatchKeyEvent", ["type": "keyUp", "key": key, "code": code, "modifiers": modifiers], view)
+    }
+
+    static func image(_ response: [String: Any]) -> NSBitmapImageRep {
+        NSBitmapImageRep(data: Data(base64Encoded: response["data"] as! String)!)!
+    }
+
+    static func pixel(_ rep: NSBitmapImageRep, _ x: Int, _ y: Int) -> [Int] {
+        var p = [Int](repeating: 0, count: 4)
+        rep.getPixel(&p, atX: x, y: y)
+        return p
+    }
+
+    static func pause(_ seconds: Double) async {
+        try? await Task.sleep(for: .seconds(seconds))
+    }
+}
