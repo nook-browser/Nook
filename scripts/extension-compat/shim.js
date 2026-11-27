@@ -637,7 +637,10 @@
     return function (filter) {
       var wanted = filter && typeof filter === 'object' ? filter : {};
       function allows(key, value) { return !Array.isArray(wanted[key]) || wanted[key].indexOf(value) >= 0; }
-      var found = Promise.all([offscreen ? native('offscreen', 'document') : null, panels ? native('sidePanel', 'contexts') : null]);
+      // Nook is asked only for the kinds the filter can keep: the Claude worker asks for its panels on every toolbar click.
+      function asks(declared, type) { return declared && allows('contextTypes', type); }
+      var found = Promise.all([asks(offscreen, 'OFFSCREEN_DOCUMENT') ? native('offscreen', 'document') : null,
+                               asks(panels, 'SIDE_PANEL') ? native('sidePanel', 'contexts') : null]);
       return settle(root, arguments, found.then(function (docs) {
         if (wanted.incognito === true) return [];
         var all = (docs[0] ? [context('OFFSCREEN_DOCUMENT', docs[0])] : [])
@@ -1139,10 +1142,13 @@
   // one that sits in no window. The extension must not see that tab: its tab events are dropped, and its messages carry
   // no sender.tab.
   function windowless(info) { return !!info && info.windowId === -1; }
-  // WebKit's tabs.getCurrent answers that tab, Chrome's undefined: the Claude panel starts only then (measured).
+  // WebKit's tabs.getCurrent answers that tab, Chrome's undefined: the Claude panel starts only then (measured). Both
+  // names of the namespace may share the tabs object: each is wrapped once.
+  var currentTabs = [];
   function noCurrentTab(root) {
     var tabs = root.tabs, getCurrent = tabs && tabs.getCurrent;
-    if (typeof getCurrent !== 'function') return;
+    if (typeof getCurrent !== 'function' || currentTabs.indexOf(tabs) >= 0) return;
+    currentTabs.push(tabs);
     keep.push(tabs);
     function current(tab) { return windowless(tab) ? undefined : tab; }
     tabs.getCurrent = function () {

@@ -404,7 +404,14 @@ const worker = load('chrome', 'extension', { permissions: ['offscreen'], globals
   globalThis.dispatchEvent = e => target.dispatchEvent(e);
   globalThis.addEventListener = (type, f) => target.addEventListener(type, f);
   globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };` });
-worker.run(`globalThis.ownPorts = []; chrome.runtime.onConnect.addListener(p => ownPorts.push(p.name));
+// A port no listener of the extension's hears closes, once, as with no listener at all; one it hears stays open.
+const [, offscreenUnheard] = portPair('own', {});
+worker.context.chrome.runtime.onConnect.fire(offscreenUnheard);
+worker.run(`globalThis.ownPorts = []; chrome.runtime.onConnect.addListener(p => ownPorts.push(p.name));`);
+const [, offscreenHeard] = portPair('own', {});
+worker.context.chrome.runtime.onConnect.fire(offscreenHeard);
+assert.equal(offscreenUnheard.closed + ' ' + offscreenHeard.closed + ' ' + worker.run('ownPorts.splice(0).join()'), '1 0 own');
+worker.run(`
   globalThis.heard = [];
   addEventListener('message', e => {
     heard.push(e.data);
@@ -1115,6 +1122,7 @@ for (const permissions of [['tabGroups', 'sidePanel'], ['tabGroups', 'offscreen'
     assert.equal(await panelPage.run('chrome.tabs.getCurrent()'), undefined, permissions.join());
     assert.equal(await panelPage.run('new Promise(done => chrome.tabs.getCurrent(t => done(String(t) + " " + chrome.runtime.lastError)))'), 'undefined undefined');
     assert.equal(await panelPage.run('browser.tabs.getCurrent()'), undefined);
+    assert.equal(await panelPage.run('new Promise(done => browser.tabs.getCurrent(t => done(String(t))))'), 'undefined');
     assert.equal(JSON.stringify(panelNook.asked), '[]');
 }
 // getCurrentKeepsARealTab: a page of the extension in a tab, as an options page that closes itself by it, reads its tab
@@ -1174,6 +1182,22 @@ for (const [filter, expected] of Object.entries(filterCases)) {
     if (got !== expected) filterMisses.push(`${filter || '(none)'} gave '${got}', not '${expected}'`);
 }
 assert.equal(filterMisses.length + ' misses: ' + filterMisses.join(' | '), '0 misses: ');
+// getContextsAsksOnlyForWantedTypes: Nook is asked only for the kinds contextTypes keeps. The Claude worker asks for its
+// panels on every toolbar click, at one round trip; an empty list, or one naming neither kind, asks nothing.
+const askedFor = async filter => {
+    const before = sided.run('nook.requests.length'), ids = await contextIds(filter);
+    return sided.run(`nook.requests.slice(${before}).map(r => r.split(' ')[1]).join()`) + ' -> ' + ids;
+};
+assert.equal(await askedFor("{ contextTypes: ['SIDE_PANEL'] }"), 'sidePanel.contexts -> panel-1,panel-2');
+assert.equal(await askedFor("{ contextTypes: ['OFFSCREEN_DOCUMENT'] }"), 'offscreen.document -> doc-1');
+assert.equal(await askedFor("{ contextTypes: ['SIDE_PANEL', 'OFFSCREEN_DOCUMENT'] }"), 'offscreen.document,sidePanel.contexts -> doc-1,panel-1,panel-2');
+assert.equal(await askedFor(`{ documentUrls: ['${panelUrl(14)}'] }`), 'offscreen.document,sidePanel.contexts -> panel-1');
+assert.equal(await askedFor('{ contextTypes: [] }'), ' -> ');
+assert.equal(await askedFor("{ contextTypes: ['TAB', 'POPUP'] }"), ' -> ');
+// The offscreen document is found while the panels cannot be; a call that asks for them still fails.
+sided.run('nook.panels = null');
+assert.equal(await askedFor("{ contextTypes: ['OFFSCREEN_DOCUMENT'] }"), 'offscreen.document -> doc-1');
+await assert.rejects(sided.run("chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'] })"), /^Error: sidePanel\.contexts is not available$/);
 // getContextsWithoutOffscreen: an extension with a side panel and no offscreen document lists its panels, and Nook is asked
 // of no offscreen document. One with an offscreen document and no side panel is never asked of panels, and one with
 // neither keeps the function a Chrome build gets, which finds nothing.
