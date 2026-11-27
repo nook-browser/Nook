@@ -25,6 +25,8 @@ final class ExtensionCompatSidePanel: ExtensionCompatAPI {
     /// Shows one of the extension's pages as a panel: of `tab` when given, else of the extension. `closed` is for
     /// the panel ending without being asked: the page closed itself, or its tab or window closed.
     var present: ((_ url: URL, _ context: WKWebExtensionContext, _ tab: Int?, _ closed: @escaping () -> Void) -> Panel?)?
+    /// The side of the window the app docks panels on, `"left"` or `"right"`.
+    var side: () -> String = { "right" }
 
     struct Options: Equatable {
         var path: String?
@@ -105,7 +107,7 @@ final class ExtensionCompatSidePanel: ExtensionCompatAPI {
             let open = states[id].map { Array($0.open.values) } ?? []
             reply(.success(open.map { ["url": $0.url.absoluteString, "documentId": $0.panel.documentId] }))
         case "getLayout":
-            reply(.success(["side": "right"]))
+            reply(.success(["side": side()]))
         default:
             reply(.failure(ExtensionCompatError("sidePanel.\(method) is not available")))
         }

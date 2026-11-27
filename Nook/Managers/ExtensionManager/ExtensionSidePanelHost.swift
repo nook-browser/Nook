@@ -32,9 +32,11 @@ final class ExtensionSidePanelHost {
         fileprivate let tab: ExtensionCompatOffscreen.HiddenTab
         fileprivate weak var context: WKWebExtensionContext?
         fileprivate let closed: () -> Void
-        fileprivate let uiDelegate: PanelUIDelegate
+        fileprivate let delegate: PanelDelegate
         /// Takes first responder the first time it shows, as a panel the person just opened does.
         fileprivate var isNew = true
+        /// Set by the column that last took the page; one that is leaving never takes it back.
+        var holder = 0
 
         fileprivate init(view: WKWebView, context: WKWebExtensionContext, set: UUID, window: BrowserWindowState, itemID: UUID?,
                          sawTab: @escaping (UUID, WKWebExtensionContext) -> Void, closed: @escaping () -> Void) {
@@ -46,7 +48,7 @@ final class ExtensionSidePanelHost {
             tab = ExtensionCompatOffscreen.HiddenTab(view: view, owner: context.uniqueIdentifier, sawTab: sawTab)
             self.context = context
             self.closed = closed
-            uiDelegate = PanelUIDelegate(webView: view)
+            delegate = PanelDelegate(webView: view)
         }
     }
 
@@ -77,13 +79,17 @@ final class ExtensionSidePanelHost {
               let configuration = context.webViewConfiguration else { return nil }
         // Handlers are keyed by name, so the view gets a controller of its own, as an extension tab does.
         configuration.userContentController = WKUserContentController()
+        PopupClipboardHandler.install(in: configuration.userContentController, retainedBy: manager)
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 720), configuration: configuration)
         view.isInspectable = true
         let panel = Panel(view: view, context: context, set: manager.setID, window: window, itemID: perTab ? window.selectedItemID : nil,
                           sawTab: { [weak manager] id, context in manager?.compatDebugger.sawTab(id, in: context) }, closed: closed)
-        panel.uiDelegate.closed = { [weak self, weak panel] in if let panel { self?.close(panel) } }
-        view.uiDelegate = panel.uiDelegate
-        PopupClipboardHandler.install(on: view, retainedBy: manager)
+        panel.delegate.extensionName = context.webExtension.displayName
+        panel.delegate.home = url
+        panel.delegate.closed = { [weak self, weak panel] in if let panel { self?.close(panel) } }
+        panel.delegate.openTab = { [weak self, weak panel] url in if let panel { self?.openTab(url, from: panel) } }
+        view.uiDelegate = panel.delegate
+        view.navigationDelegate = panel.delegate
         withAnimation(NookDesign.Motion.standard) { panels.append(panel) }
         typingInPanel[window.id] = panel.documentId
         watchInput()
@@ -109,6 +115,12 @@ final class ExtensionSidePanelHost {
     /// Ends a panel: the compat class asked, the page called `window.close()`, or its tab, window or extension went.
     func close(_ panel: Panel) {
         guard let index = panels.firstIndex(where: { $0 === panel }) else { return }
+        // Keys that went to the panel go to the page again, not nowhere until a click.
+        if let nsWindow = panel.view.window, let responder = nsWindow.firstResponder as? NSView, responder.isDescendant(of: panel.view),
+           let window = panel.window, let item = window.selectedItemID,
+           let page = ExtensionSetRegistry.shared.browserManager?.getWebView(for: item, in: window.id) {
+            nsWindow.makeFirstResponder(page)
+        }
         // The view leaves the window with the column, so the panel slides out with its page.
         withAnimation(NookDesign.Motion.standard) { _ = panels.remove(at: index) }
         if let window = panel.window, typingInPanel[window.id] == panel.documentId { typingInPanel[window.id] = nil }
@@ -116,14 +128,44 @@ final class ExtensionSidePanelHost {
             NSEvent.removeMonitor(monitor)
             self.monitor = nil
         }
+        // The extension loses the tab now; the page stays on screen for the slide out (Motion.standard, 0.22 s) and
+        // goes with the column.
         panel.context?.didCloseTab(panel.tab, windowIsClosing: false)
         panel.view.uiDelegate = nil
+        panel.view.navigationDelegate = nil
         panel.view.stopLoading()
         panel.closed()
     }
 
+    /// A link the panel's page follows away from the extension, or opens in a new window: a new tab in front, in the
+    /// space its window shows. Only where the extension may send a tab.
+    private func openTab(_ url: URL, from panel: Panel) {
+        guard let window = panel.window, let context = panel.context, ExtensionManager.extensionMayOpen(url, for: context)
+        else { return }
+        ExtensionSetRegistry.shared.browserManager?.tabs.open(url: url, in: window, placement: .newTab)
+    }
+
     func tabClosed(_ itemID: UUID) {
         panels.filter { $0.itemID == itemID }.forEach(close)
+    }
+
+    /// A tab that moved to a space another window shows takes its panel along; one that left the set closes it.
+    func tabMoved(_ itemID: UUID) {
+        let registry = ExtensionSetRegistry.shared
+        guard let windows = registry.browserManager?.windowRegistry,
+              let space = registry.browserManager?.tabs.tree.spaceID(of: itemID) else { return }
+        let moving = panels.filter { $0.itemID == itemID && $0.window?.spaceID != space }
+        guard !moving.isEmpty else { return }
+        for panel in moving {
+            guard let window = ((windows.activeWindow.map { [$0] } ?? []) + windows.allWindows)
+                .first(where: { $0.spaceID == space && $0.window != nil }) else { continue }
+            guard registry.setID(for: window) == panel.set else { close(panel); continue }
+            panel.window = window
+            // Any column of the new window may take the page.
+            panel.holder = 0
+        }
+        // Which window a panel shows in is not observed: the list changing is what views watch.
+        panels = panels
     }
 
     // MARK: - Showing
@@ -134,11 +176,15 @@ final class ExtensionSidePanelHost {
         return mine.last { $0.itemID != nil && $0.itemID == window.selectedItemID } ?? mine.last { $0.itemID == nil }
     }
 
-    /// The column put the panel's page in its window.
+    /// The column put the panel's page in its window. First responder changes on the next turn, out of SwiftUI's update.
     func didShow(_ panel: Panel) {
-        guard panel.isNew, let window = panel.view.window else { return }
-        panel.isNew = false
-        window.makeFirstResponder(panel.view)
+        guard panel.isNew else { return }
+        DispatchQueue.main.async { [weak self, weak panel] in
+            guard let self, let panel, panel.isNew, self.panels.contains(where: { $0 === panel }),
+                  let window = panel.view.window else { return }
+            panel.isNew = false
+            window.makeFirstResponder(panel.view)
+        }
     }
 
     /// Brings the panel's page keyboard focus while it shows. It selects no tab.
@@ -155,7 +201,8 @@ final class ExtensionSidePanelHost {
     // MARK: - Keyboard (ruling R30)
 
     /// A window has one first responder, which the agent takes for the page it drives. The person's own keys go where
-    /// they last clicked: into the panel when that was the panel, or when they just opened it.
+    /// they last clicked: into the panel when that was the panel, or when they just opened it. Only real input reaches
+    /// this monitor because `DebuggerProtocol` hands its events to the view and never through `NSApp.sendEvent`.
     private func watchInput() {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) { [weak self] event in
@@ -195,10 +242,33 @@ final class ExtensionSidePanelHost {
     }
 }
 
-/// The panel page's UI is an extension popup's; `window.close()` closes the panel, as the Claude panel does when its
-/// toolbar button is clicked again.
-private final class PanelUIDelegate: PopupUIDelegate {
+/// The panel page's dialogs and file pickers are an extension popup's. `window.close()` closes the panel, as the Claude
+/// panel does when its toolbar button is clicked again. Its main frame stays on the extension: a link elsewhere, or
+/// one for a new window, opens in a tab.
+private final class PanelDelegate: PopupUIDelegate, WKNavigationDelegate {
     var closed: (() -> Void)?
+    var openTab: ((URL) -> Void)?
+    /// The page the panel opened, whose origin its main frame keeps.
+    var home: URL?
 
     func webViewDidClose(_ webView: WKWebView) { closed?() }
+
+    /// No "Reload Extension Popup": reloading the panel would lose what it holds, a conversation for one.
+    override func webView(_ webView: WKWebView, contextMenu: NSMenu) -> NSMenu { contextMenu }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard navigationAction.targetFrame?.isMainFrame == true, let url = navigationAction.request.url,
+              url.scheme != home?.scheme || url.host != home?.host else { return decisionHandler(.allow) }
+        decisionHandler(.cancel)
+        openTab?(url)
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url, !url.absoluteString.isEmpty, url.absoluteString != "about:blank" {
+            openTab?(url)
+        }
+        return nil
+    }
 }

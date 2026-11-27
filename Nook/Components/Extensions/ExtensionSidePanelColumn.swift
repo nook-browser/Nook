@@ -73,8 +73,13 @@ private struct PanelPage: NSViewRepresentable {
 
 private final class PanelContainer: NSView {
     private var panel: ExtensionSidePanelHost.Panel?
+    /// Containers made later are newer: a column still sliding out never takes a page back from its successor.
+    private static var made = 0
+    private let generation: Int
 
     init() {
+        Self.made += 1
+        generation = Self.made
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerCurve = .continuous
@@ -85,6 +90,8 @@ private final class PanelContainer: NSView {
 
     /// Puts this panel's page in, in place of another's. A page that leaves stays loaded.
     func show(_ panel: ExtensionSidePanelHost.Panel) {
+        guard generation >= panel.holder else { return }
+        panel.holder = generation
         self.panel = panel
         guard panel.view.superview !== self else { return }
         subviews.forEach { $0.removeFromSuperview() }
@@ -96,12 +103,17 @@ private final class PanelContainer: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        paintBackground()
         if let panel { ExtensionSidePanelHost.shared.didShow(panel) }
     }
 
-    /// The page's colour until it draws, in either appearance.
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        paintBackground()
+    }
+
+    /// The page's colour until it draws, in the window's appearance.
+    private func paintBackground() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
         }

@@ -313,8 +313,9 @@ struct WindowView: View {
                     .zIndex(10)
             }
         }
-        // Apply padding similar to regular sidebar: remove padding when sidebar/AI is visible on that side
-        // When sidebar is on left, AI appears on right (trailing); when sidebar is on right, AI appears on left (leading)
+        // No outer padding on a side where the sidebar or the AI column sits flush with the window edge, or where a side
+        // panel brings its own inset. With the sidebar on the left those columns sit on the right (trailing), and the
+        // other way round.
         .padding(.trailing, !bordered || (sidebarVisible && sidebarOnRight) || (columnVisible && sidebarOnLeft) ? 0 : NookDesign.Chrome.pageInset)
         .padding(.leading, !bordered || (sidebarVisible && sidebarOnLeft) || (columnVisible && sidebarOnRight) ? 0 : NookDesign.Chrome.pageInset)
     }

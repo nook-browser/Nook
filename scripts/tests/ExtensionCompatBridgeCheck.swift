@@ -32,6 +32,7 @@ struct ExtensionCompatBridgeCheck {
         sidePanelCloseOneTab()
         sidePanelDisabledTabCloses()
         sidePanelClosedByPageForgetsIt()
+        sidePanelLayoutSide()
         consent()
         debuggerSessions()
         debuggerAccess()
@@ -343,7 +344,9 @@ struct ExtensionCompatBridgeCheck {
         panels.present = { url, _, tab, closed in
             let record = PanelRecord(url: url.absoluteString, tab: tab, documentId: "doc\(records.count + 1)", closedByApp: closed)
             records.append(record)
-            return ExtensionCompatSidePanel.Panel(documentId: record.documentId, focus: { record.focused += 1 }, close: { record.closed += 1 })
+            // As the app's host does, a panel asked to close also reports that it ended.
+            return ExtensionCompatSidePanel.Panel(documentId: record.documentId, focus: { record.focused += 1 },
+                                                  close: { record.closed += 1; record.closedByApp() })
         }
         func call(_ method: String, _ args: [Any], from caller: WKWebExtensionContext?) -> Result<Any?, ExtensionCompatError> {
             var answers: [Result<Any?, ExtensionCompatError>] = []
@@ -387,6 +390,16 @@ struct ExtensionCompatBridgeCheck {
         _ = call("open", [["windowId": 5]], nil)
         _ = call("open", [["tabId": 9]], nil)
         precondition(shown().count == 4 && shown()[3].focused == 2)
+        precondition(panelDocuments(call("contexts", [], nil)) == ["doc2", "doc3", "doc4"])
+    }
+
+    /// `getLayout` names the side the app docks panels on.
+    @MainActor
+    static func sidePanelLayoutSide() {
+        let (call, _, _, _, panels) = sidePanelHarness()
+        precondition((try? call("getLayout", [], nil).get()) as? [String: String] == ["side": "right"])
+        panels.side = { "left" }
+        precondition((try? call("getLayout", [], nil).get()) as? [String: String] == ["side": "left"])
     }
 
     /// `contexts` lists every open panel of the extension that asks, with its page and document, and no other's.

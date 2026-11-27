@@ -8,6 +8,7 @@
 
 import AppKit
 import Foundation
+import NookSettings
 import NookWeb
 import SwiftData
 import UserNotifications
@@ -65,6 +66,8 @@ extension ExtensionManager {
         compatSidePanel.present = { [weak self] url, context, tab, closed in
             self.flatMap { ExtensionSidePanelHost.shared.open(url, context: context, perTab: tab != nil, manager: $0, closed: closed) }
         }
+        // Panels dock on the side the developer column uses: the left when the sidebar is on the right.
+        compatSidePanel.side = { [weak self] in self?.browserManagerRef?.nookSettings?.sidebarPosition == .right ? "left" : "right" }
         compatBridge.register(compatSidePanel)
         // The agent's keys reach the page it drives while the person's focus was in this set's side panel.
         debuggerMayTakeFocus = { [weak self] responder, _ in

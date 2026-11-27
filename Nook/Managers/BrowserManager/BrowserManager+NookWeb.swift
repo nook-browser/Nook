@@ -160,6 +160,7 @@ extension BrowserManager: TabEventObserver {
         for manager in ExtensionSetRegistry.shared.loadedManagers {
             manager.notifyTabMoved(itemID: itemID, from: oldIndex, in: oldWindow, pinnedChanged: pinnedChanged)
         }
+        ExtensionSidePanelHost.shared.tabMoved(itemID)
     }
 
     func tabPropertiesChanged(_ session: PageSession, properties: WKWebExtension.TabChangedProperties) {
