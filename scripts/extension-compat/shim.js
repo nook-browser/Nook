@@ -980,12 +980,13 @@
   // generic stub. Claude 1.0.109's offscreen document makes its GIF a blob: URL, and its worker downloads it (measured).
   // No context of that extension can fetch a blob: or data: URL: its CSP's connect-src names neither (measured in Nook,
   // the offscreen document's own blob included). So a blob the calling page made is read here, from the Blob itself;
-  // any other URL goes as it is, and Nook reads the blob in the page it hosts that made it (ruling R41), decodes a data:
-  // URL and fetches http(s).
+  // any other URL goes as it is, and Nook reads the blob in the page it hosts that made it (ruling R41) or decodes a data:
+  // URL. Nook refuses http(s) (ruling R47).
   function downloadsAPI(root, def) {
     var downloads = root.downloads;
     def.functions.forEach(function (f) { if (f !== 'download' && f !== 'search') downloads[f] = stubFunction(f); });
     def.events.forEach(function (e) { if (e !== 'onChanged') downloads[e] = inertEvent(); });
+    downloads.onChanged = downloadChanges().event;
     downloads.download = function (options) {
       var asked = Object.assign({}, options);
       var url = asked.url = asked.url === undefined ? '' : String(asked.url), blob = blobs[url];
@@ -993,8 +994,47 @@
         asked.data = base64(new Uint8Array(buffer));
         asked.mime = blob.type;
       }, function () {});
+      // Subscribed before the call goes out, so that the end Nook tells right after its answer reaches this context.
+      downloadChanges().listen();
       return settle(root, arguments, read.then(function () { return native('downloads', 'download', [asked]); }));
     };
+  }
+
+  // downloads.onChanged. Nook writes the file before download() answers and tells its end right after, before a listener
+  // added in the answer's then exists, as in the common download(o).then(id => onChanged.addListener(...)). A change no
+  // listener of this context heard is held, and handed once and in order to the first listener added within 2 s; after
+  // that it is dropped. One for every root: a held change goes to one listener only. Once the shim listens it stays
+  // subscribed: the changes are the extension's own downloads.
+  var HOLD_MS = 2000, changes = null;
+  function downloadChanges() {
+    if (changes) return changes;
+    var event = nativeEvent('downloads.onChanged'), listeners = [], held = [], timer = null, listening = false;
+    function call(f, delta) { if (listeners.indexOf(f) >= 0) try { f(delta); } catch (e) { console.error(e); } }
+    function hear(delta) {
+      if (listeners.length) return listeners.slice().forEach(function (f) { call(f, delta); });
+      held.push(delta);
+      if (!timer) timer = setTimeout(function () { held = []; timer = null; }, HOLD_MS);
+    }
+    changes = {
+      listen: function () { if (!listening) { listening = true; event.addListener(hear); } },
+      event: {
+        addListener: function (f) {
+          if (typeof f !== 'function' || listeners.indexOf(f) >= 0) return;
+          listeners.push(f);
+          changes.listen();
+          if (!held.length) return;
+          var given = held;
+          held = [];
+          clearTimeout(timer);
+          timer = null;
+          Promise.resolve().then(function () { given.forEach(function (delta) { call(f, delta); }); });
+        },
+        removeListener: function (f) { listeners = listeners.filter(function (x) { return x !== f; }); },
+        hasListener: function (f) { return listeners.indexOf(f) >= 0; },
+        hasListeners: function () { return listeners.length > 0; }
+      }
+    };
+    return changes;
   }
   // In slices: fromCharCode takes only so many arguments.
   function base64(bytes) {

@@ -1855,6 +1855,7 @@ function downloadsNook() {
             if (method === 'search') return { result: this.items.filter(i => Object.keys(first || {}).every(k => i[k] === first[k])) };
             if (method !== 'download') return { error: 'downloads.' + method + ' is not available' };
             if (typeof first.filename === 'string' && first.filename.split('/').includes('..')) return { error: 'Invalid filename' };
+            if (/^https?:/i.test(first.url)) return { error: 'downloads.download is not available for http(s) addresses' };
             const unread = /^blob:/.test(first.url) && first.data === undefined && !this.madeElsewhere;
             if (!/^(blob|data|https?):/.test(first.url) || unread) return { error: 'Invalid URL' };
             const id = this.items.length + 1;
@@ -1873,6 +1874,7 @@ const downloading = (nook, { permissions = ['downloads'], before = '' } = {}) =>
   let made = 0;
   URL.createObjectURL = () => 'blob:webkit-extension://abc/' + (++made);
   URL.revokeObjectURL = () => {};
+  globalThis.ownCreate = URL.createObjectURL;
   ${before}` });
 const downloadsAsked = nook => nook.asked.filter(a => a.method === 'download').map(a => a.first);
 
@@ -1904,18 +1906,18 @@ assert.deepEqual([downloadSent.url, downloadSent.filename, downloadSent.saveAs, 
 assert.equal(downloadSent.data, Buffer.from([71, 73, 70, 56, 57, 97, 0, 255]).toString('base64'));
 dl.run('URL.revokeObjectURL(here)');
 assert.equal(dl.run('here in __nookCompat.blobs') + ' ' + dl.run('URL.createObjectURL({ source: "media" }) in __nookCompat.blobs'), 'false false');
-// A data: URL goes as it is: Nook decodes it. An http(s) URL is Nook's to fetch with the profile's cookies.
+// A data: URL goes as it is: Nook decodes it. An http(s) URL goes as it is, and Nook's refusal reaches the caller (ruling R47).
 assert.equal(await dl.run(`chrome.downloads.download({ url: 'data:image/gif;base64,R0lGODlh', filename: 'data.gif' })`), 2);
 downloadSent = downloadsAsked(downloadNook).at(-1);
 assert.deepEqual([downloadSent.url, downloadSent.data, downloadSent.mime], ['data:image/gif;base64,R0lGODlh', undefined, undefined]);
-assert.equal(await dl.run(`chrome.downloads.download({ url: 'https://example.com/a.gif' })`), 3);
+assert.equal(await refusal(dl, `chrome.downloads.download({ url: 'https://example.com/a.gif' })`), 'downloads.download is not available for http(s) addresses');
 assert.deepEqual([downloadsAsked(downloadNook).at(-1).url, downloadsAsked(downloadNook).at(-1).data], ['https://example.com/a.gif', undefined]);
 assert.equal(dl.run('fetched.length'), 0);
 
 // downloadHandsNookUnreadBlob (ruling R41): a blob: URL another page made goes to Nook as it is, to be read in the page that
 // made it. One nobody can read, and a URL of a kind Nook does not take, are Chrome's `Invalid URL`.
 downloadNook.madeElsewhere = true;
-assert.equal(await dl.run(`chrome.downloads.download({ url: 'blob:webkit-extension://abc/offscreen-made', filename: 'r.gif' })`), 4);
+assert.equal(await dl.run(`chrome.downloads.download({ url: 'blob:webkit-extension://abc/offscreen-made', filename: 'r.gif' })`), 3);
 downloadSent = downloadsAsked(downloadNook).at(-1);
 assert.deepEqual([downloadSent.url, downloadSent.data, downloadSent.mime], ['blob:webkit-extension://abc/offscreen-made', undefined, undefined]);
 downloadNook.madeElsewhere = false;
@@ -1925,13 +1927,13 @@ assert.equal(await refusal(dl, `chrome.downloads.download({})`), 'Invalid URL');
 assert.equal(downloadsAsked(downloadNook).at(-1).url, '');
 
 // A name with folders goes to Nook as asked; Nook makes them inside the Downloads folder and refuses one that leaves it.
-assert.equal(await dl.run(`chrome.downloads.download({ url: 'data:,x', filename: 'exports/2026/x.txt' })`), 5);
+assert.equal(await dl.run(`chrome.downloads.download({ url: 'data:,x', filename: 'exports/2026/x.txt' })`), 4);
 assert.equal(downloadsAsked(downloadNook).at(-1).filename, 'exports/2026/x.txt');
 assert.equal(await refusal(dl, `chrome.downloads.download({ url: 'data:,x', filename: '../x.txt' })`), 'Invalid filename');
 
 // callbackForms: download and search answer a callback, and a refusal sets runtime.lastError for the length of the callback.
 const downloadCalled = code => dl.run(`new Promise(done => ${code})`);
-assert.equal(await downloadCalled(`chrome.downloads.download({ url: 'data:,y', filename: 'y.txt' }, id => done(id))`), 6);
+assert.equal(await downloadCalled(`chrome.downloads.download({ url: 'data:,y', filename: 'y.txt' }, id => done(id))`), 5);
 assert.equal(await downloadCalled(`chrome.downloads.download({ url: 'ftp://x/y' }, id => done(String(id) + ' ' + (chrome.runtime.lastError && nook.raised)))`),
              'undefined Invalid URL');
 assert.equal(await downloadCalled(`chrome.downloads.search({ id: 1 }, items => done(items.map(i => i.id).join()))`), '1');
@@ -1972,6 +1974,86 @@ assert.equal(await twoRootDownloads.run(`browser.downloads.download({ url: 'data
 assert.equal(await twoRootDownloads.run('chrome.downloads.search({}).then(items => items.length)'), 1);
 assert.equal(await twoRootDownloads.run('browser.downloads.pause(1)'), undefined);
 assert.equal(downloadsAsked(twoRootsNook).length, 1);
+
+// blobStoreOnlyWhereNeeded: the wrap of URL.createObjectURL is there only for an extension that declares `downloads`, and
+// never in a content script.
+assert.equal(undeclared.run('URL.createObjectURL === ownCreate') + ' ' + dl.run('URL.createObjectURL === ownCreate'), 'true false');
+const contentDownloads = load('chrome', 'content', { globals: { Blob }, before: `
+  chrome.runtime.getManifest = () => ({ name: 'N', version: '1.2', permissions: ['downloads'] });
+  globalThis.URL = class extends URL {};
+  URL.createObjectURL = () => 'blob:https://site.test/1';
+  globalThis.ownCreate = URL.createObjectURL;` });
+assert.equal(contentDownloads.run('URL.createObjectURL === ownCreate'), true);
+
+// A download's end, as Nook tells it: right after its answer, to the ports that subscribed to it only. The shim's timers
+// are counted: none may stay armed once nothing is held.
+function heldDownloads() {
+    const nook = downloadsNook(), live = new Set();
+    const timers = {
+        setTimeout: (f, ms) => { const t = setTimeout(() => { live.delete(t); f(); }, ms); live.add(t); return t; },
+        clearTimeout: t => { live.delete(t); clearTimeout(t); },
+    };
+    const shim = load('chrome', 'extension', { permissions: ['downloads'], globals: { NOOK_DOWNLOADS: nook, Blob, btoa, ...timers }, before: `
+      globalThis.order = [];
+      const connect = chrome.runtime.connectNative, sendNative = chrome.runtime.sendNativeMessage;
+      chrome.runtime.connectNative = application => {
+        const port = connect(application), post = port.postMessage;
+        port.postMessage = function (m) { order.push('subscribe ' + (m.subscribe || []).join('+')); return post.call(this, m); };
+        return port;
+      };
+      globalThis.emitChange = m => nook.ports.filter(p => ((p.posted.at(-1) || {}).subscribe || []).includes(m.event)).forEach(p => p.deliver(m));
+      chrome.runtime.sendNativeMessage = function (application, request, callback) {
+        if (callback || request.api !== 'downloads') return sendNative.apply(this, arguments);
+        order.push('request ' + request.method);
+        return sendNative.call(this, application, request).then(reply => {
+          if (request.method === 'download' && typeof reply.result === 'number') {
+            emitChange({ event: 'downloads.onChanged', args: [{ id: reply.result, state: { previous: 'in_progress', current: 'complete' } }] });
+          }
+          return reply;
+        });
+      };` });
+    return { shim, live };
+}
+// heldChangeListenerBefore: a listener added before download() hears the end once, as it happens.
+const heldBefore = heldDownloads();
+heldBefore.shim.run(`globalThis.heard = []; chrome.downloads.onChanged.addListener(d => heard.push(d.id + ' ' + d.state.current));`);
+assert.equal(await heldBefore.shim.run(`chrome.downloads.download({ url: 'data:,a', filename: 'a.txt' })`), 1);
+await pause(20);
+assert.equal(heldBefore.shim.run('heard.join()') + ' ' + heldBefore.live.size, '1 complete 0');
+// heldChangeListenerInThen: the shim subscribed before the request went out, and a listener added in the answer's then
+// hears the end once, held for it. Nothing stays armed.
+const heldThen = heldDownloads();
+assert.equal(await heldThen.shim.run(`chrome.downloads.download({ url: 'data:,b', filename: 'b.txt' }).then(id => new Promise(done => {
+  globalThis.heard = [];
+  chrome.downloads.onChanged.addListener(d => heard.push(d.id + ' ' + d.state.current));
+  setTimeout(() => done(heard.join()), 30);
+}))`), '1 complete');
+assert.equal(heldThen.shim.run('order.join()'), 'subscribe downloads.onChanged,request download');
+assert.equal(heldThen.live.size, 0);
+// heldChangeDropped: a listener added 3 s later hears nothing; the hold lasted 2 s and no timer is left.
+const heldLate = heldDownloads();
+assert.equal(await heldLate.shim.run(`chrome.downloads.download({ url: 'data:,c', filename: 'c.txt' })`), 1);
+await pause(20);
+assert.equal(heldLate.live.size, 1);
+await pause(3000);
+assert.equal(heldLate.live.size, 0);
+heldLate.shim.run(`globalThis.heard = []; chrome.downloads.onChanged.addListener(d => heard.push(d.id))`);
+await pause(20);
+assert.equal(heldLate.shim.run('heard.length'), 0);
+// heldChangeToFirstListenerOnly: of two listeners added in the then, the first gets the held end, once; a later change
+// reaches both.
+const heldTwo = heldDownloads();
+assert.equal(await heldTwo.shim.run(`chrome.downloads.download({ url: 'data:,d', filename: 'd.txt' }).then(id => {
+  globalThis.first = []; globalThis.second = [];
+  chrome.downloads.onChanged.addListener(d => first.push(d.id + ' ' + d.state.current));
+  chrome.downloads.onChanged.addListener(d => second.push(d.id + ' ' + d.state.current));
+  return id;
+})`), 1);
+await pause(20);
+assert.equal(heldTwo.shim.run('first.join() + " | " + second.join()'), '1 complete | ');
+heldTwo.shim.run(`emitChange({ event: 'downloads.onChanged', args: [{ id: 7, state: { previous: 'in_progress', current: 'interrupted' } }] })`);
+assert.equal(heldTwo.shim.run('first.join() + " | " + second.join()'), '1 complete,7 interrupted | 7 interrupted');
+assert.equal(heldTwo.live.size, 0);
 
 // largeDownload: a GIF of tens of megabytes is read here and crosses whole.
 const bigNook = downloadsNook();

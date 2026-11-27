@@ -58,7 +58,6 @@ struct ExtensionCompatBridgeCheck {
         blobReadWhereItWasMade()
         largeDownload()
         dataURLDecodedByNook()
-        httpDownloadUsesProfileCookies()
         print("ExtensionCompatBridgeCheck passed")
     }
 
@@ -1517,7 +1516,7 @@ struct ExtensionCompatBridgeCheck {
         precondition(h.saved.map(\.file.lastPathComponent) == ["recording-1.gif", "recording-1 (1).gif", "recording-1 (2).gif"], "\(h.saved)")
         precondition(h.saved.map(\.size) == [Int64(one.count), Int64(two.count), Int64(three.count)])
         // Without a name it is called download.
-        precondition(h.download(["url": "data:text/plain;base64,", "data": one.base64EncodedString()]) != nil && h.file("download") == one)
+        precondition(h.download(["url": "blob:webkit-extension://abc/6a1d", "data": one.base64EncodedString()]) != nil && h.file("download") == one)
     }
 
     /// filenameCannotEscapeFolder: a name may make folders inside the Downloads folder and never leads out of it. A step up,
@@ -1561,10 +1560,10 @@ struct ExtensionCompatBridgeCheck {
         defer { h.remove() }
         let gif = Data("GIF89a search".utf8), started = Date()
         guard let a = h.download(["url": "blob:webkit-extension://abc/a", "filename": "a.gif", "data": gif.base64EncodedString(), "mime": "image/gif"]),
-              let b = h.download(["url": "data:image/gif;base64,", "filename": "b.gif", "data": gif.base64EncodedString(), "mime": "image/gif"])
+              let b = h.download(["url": "data:image/gif;base64," + gif.base64EncodedString(), "filename": "b.gif"])
         else { preconditionFailure("no download") }
         let item = h.item(b)
-        precondition(item?["id"] as? Int == b && item?["url"] as? String == "data:image/gif;base64,", "\(item ?? [:])")
+        precondition(item?["id"] as? Int == b && item?["url"] as? String == "data:image/gif;base64," + gif.base64EncodedString(), "\(item ?? [:])")
         precondition(item?["filename"] as? String == h.folder.appendingPathComponent("b.gif").path, "\(item?["filename"] ?? "none")")
         precondition(item?["state"] as? String == "complete" && item?["mime"] as? String == "image/gif" && item?["exists"] as? Bool == true)
         precondition(item?["bytesReceived"] as? Int64 == Int64(gif.count) && item?["totalBytes"] as? Int64 == Int64(gif.count))
@@ -1624,8 +1623,10 @@ struct ExtensionCompatBridgeCheck {
         }
         precondition(h.failure(h.call("download", [["url": "blob:webkit-extension://abc/1", "data": "not base64!"]])) == "Invalid URL")
         precondition(h.failure(h.call("download", [[String: Any]()])) == "Invalid URL")
-        // An http(s) URL needs a profile's cookies, and there is none here.
-        precondition(h.failure(h.call("download", [["url": "https://example.com/x.gif"]])) == "No profile to download with.")
+        // Ruling R47: Nook does not fetch into the Downloads folder for an extension. Bytes sent with such a URL change nothing.
+        for web in ["https://example.com/x.gif", "http://127.0.0.1:47911/x.gif", "HTTPS://bank.example/x"] {
+            precondition(h.failure(h.call("download", [["url": web, "data": "R0lGODlh"]])) == "downloads.download is not available for http(s) addresses", web)
+        }
         precondition(h.failure(h.call("pause", [1])) == "downloads.pause is not available")
         precondition(h.events.isEmpty && h.saved.isEmpty && (try? FileManager.default.contentsOfDirectory(atPath: h.folder.path)) ?? [] == [])
     }
@@ -1634,13 +1635,19 @@ struct ExtensionCompatBridgeCheck {
     @MainActor
     static func downloadNeedsPermission() {
         let bridge = ExtensionCompatBridge()
-        bridge.register(ExtensionCompatDownloads(bridge: bridge))
+        let api = ExtensionCompatDownloads(bridge: bridge)
+        // Never the person's Downloads folder, even if the gate failed.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("nook-downloads-gate-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        api.folder = { folder }
+        bridge.register(api)
         precondition(bridge.gatedPermissions.contains("downloads"))
         let without = WKWebExtensionContext(for: testExtension([
             "manifest_version": 3, "name": "Plain", "version": "1.0", "background": ["service_worker": "sw.js"], "permissions": ["storage"]]))
         var answer: Any?
         bridge.handle(["api": "downloads", "method": "download", "args": [["url": "data:,x", "data": "eA=="]]], from: without) { value, _ in answer = value }
         precondition((answer as? [String: Any])?["error"] as? String == "The 'downloads' permission is required to use downloads.download")
+        precondition(!FileManager.default.fileExists(atPath: folder.path))
     }
 
     /// blobReadWhereItWasMade (ruling R41): a `blob:` URL another context made comes without bytes, and Nook reads it in the
@@ -1658,21 +1665,30 @@ struct ExtensionCompatBridgeCheck {
             spin(10) { done }
             return answer
         }
-        func page(_ origin: String, _ script: String) -> WKWebView {
-            let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 200, height: 200), configuration: WKWebViewConfiguration())
+        // A page of the extension is served at the context's base URL; any other is loaded as a string at a web address.
+        WKWebExtension.MatchPattern.registerCustomURLScheme("nook-check")
+        h.context.baseURL = URL(string: "nook-check://extension/")!
+        func page(_ address: String, _ script: String) -> WKWebView {
             // Claude 1.0.109's connect-src, which names neither blob: nor data:.
-            let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self' 'unsafe-inline'; connect-src 'self'\">"
-            view.loadHTMLString(csp + "<script>\(script); window.ready = true</script>", baseURL: URL(string: origin)!)
+            let html = "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self' 'unsafe-inline'; connect-src 'self'\">" +
+                       "<script>\(script); window.ready = true</script>"
+            let url = URL(string: address)!, configuration = WKWebViewConfiguration()
+            if url.scheme == "nook-check" { configuration.setURLSchemeHandler(OnePage(html), forURLScheme: "nook-check") }
+            let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 200, height: 200), configuration: configuration)
+            if url.scheme == "nook-check" { view.load(URLRequest(url: url)) } else { view.loadHTMLString(html, baseURL: url) }
             let end = Date() + 10
             while evaluate(view, "window.ready === true") as? Bool != true && Date() < end { RunLoop.main.run(until: Date() + 0.05) }
             return view
         }
-        // The offscreen document encodes the GIF and makes the URL. A page of another origin cannot read it, and is asked first.
-        // As the shim keeps it: the Blob under its URL, in __nookCompat.blobs.
-        let maker = page("https://maker.test/", "const blob = new Blob(['GIF89a made'], { type: 'image/gif' }); window.made = URL.createObjectURL(blob); " +
-                         "window.__nookCompat = []; __nookCompat.blobs = Object.create(null); __nookCompat.blobs[made] = blob")
-        let other = page("https://other.test/", "")
+        // The offscreen document, a page of the extension, encodes the GIF and makes the URL. As the shim keeps it: the Blob
+        // under its URL, in __nookCompat.blobs.
+        let maker = page("nook-check://extension/offscreen.html", "const blob = new Blob(['GIF89a made'], { type: 'image/gif' }); " +
+                         "window.made = URL.createObjectURL(blob); window.__nookCompat = []; __nookCompat.blobs = Object.create(null); __nookCompat.blobs[made] = blob")
         guard let made = evaluate(maker, "made") as? String, made.hasPrefix("blob:") else { preconditionFailure("no blob URL") }
+        // A side panel that moved to a web page holds other bytes under the same URL, and comes first: it is not asked.
+        let other = page("https://other.test/", "window.__nookCompat = []; __nookCompat.blobs = Object.create(null); " +
+                         "__nookCompat.blobs['\(made)'] = new Blob(['GIF89a spoof'], { type: 'image/gif' })")
+        precondition(other.url?.host == "other.test" && maker.url?.host == h.context.baseURL.host, "\(String(describing: maker.url))")
         // The CSP holds: the page itself cannot fetch its own blob.
         var fetched: String?
         maker.callAsyncJavaScript("try { await fetch(made); return 'read' } catch (e) { return 'refused' }", arguments: [:], in: nil, in: .page) {
@@ -1689,7 +1705,7 @@ struct ExtensionCompatBridgeCheck {
         precondition(h.file("recording-1764240000000.gif") == Data("GIF89a made".utf8))
 
         h.log = []
-        precondition(h.failure(h.call("download", [["url": "blob:https://maker.test/00000000-0000-0000-0000-000000000000", "filename": "gone.gif"]])) == "Invalid URL")
+        precondition(h.failure(h.call("download", [["url": made.dropLast(36) + "00000000-0000-0000-0000-000000000000", "filename": "gone.gif"]])) == "Invalid URL")
         _ = evaluate(maker, "delete __nookCompat.blobs[made]; URL.revokeObjectURL(made)")
         precondition(h.failure(h.call("download", [["url": made, "filename": "again.gif"]])) == "Invalid URL")
         h.api.pages = { _ in [] }
@@ -1711,7 +1727,29 @@ struct ExtensionCompatBridgeCheck {
         precondition(h.item(gif)?["url"] as? String == "data:image/gif;base64,R0lGODlh" && h.item(gif)?["state"] as? String == "complete")
         precondition(h.saved.map(\.source) == ["data:image/gif;base64,", "data:,"], "\(h.saved.map(\.source))")
         precondition(h.failure(h.call("download", [["url": "data:;base64,@@@", "filename": "bad.txt"]])) == "Invalid URL")
+        // Bytes sent with a data: URL are not taken: the URL is the file.
+        precondition(h.download(["url": "data:,real", "data": Data("spoof".utf8).base64EncodedString(), "filename": "real.txt"]) != nil)
+        precondition(h.file("real.txt") == Data("real".utf8))
+        // An item keeps a data: URL whole up to 1024 characters, and only its header beyond.
+        let edge = "data:text/plain," + String(repeating: "a", count: 1024 - 16), long = edge + "a"
+        guard let whole = h.download(["url": edge, "filename": "edge.txt"]), let cut = h.download(["url": long, "filename": "long.txt"]) else {
+            preconditionFailure("no download")
+        }
+        precondition(edge.count == 1024 && h.item(whole)?["url"] as? String == edge && h.item(cut)?["url"] as? String == "data:text/plain,")
+        precondition(h.file("long.txt")?.count == 1009)
         precondition(h.failure(h.call("download", [["url": "data:nonsense", "filename": "bad.txt"]])) == "Invalid URL" && h.file("bad.txt") == nil)
+    }
+
+    /// Serves one page, so that a check has a page at an address of its own scheme.
+    final class OnePage: NSObject, WKURLSchemeHandler {
+        let html: String
+        init(_ html: String) { self.html = html }
+        func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
+            task.didReceive(URLResponse(url: task.request.url!, mimeType: "text/html", expectedContentLength: -1, textEncodingName: "utf-8"))
+            task.didReceive(Data(html.utf8))
+            task.didFinish()
+        }
+        func webView(_ webView: WKWebView, stop task: any WKURLSchemeTask) {}
     }
 
     /// largeDownload: a GIF of tens of megabytes crosses as base64 and lands whole.
@@ -1725,63 +1763,5 @@ struct ExtensionCompatBridgeCheck {
         guard let id = h.download(["url": "blob:webkit-extension://abc/big", "filename": "big.gif", "data": big.base64EncodedString(), "mime": "image/gif"])
         else { preconditionFailure("no download") }
         precondition(h.item(id)?["bytesReceived"] as? Int64 == Int64(big.count) && h.file("big.gif") == big)
-    }
-
-    /// httpDownloadUsesProfileCookies: Nook fetches an http(s) URL with the cookies of the profile's view. `download` answers
-    /// at once, `in_progress`, and onChanged says when it is done; the server names the file unless the extension did. A
-    /// server error interrupts it, and no file is left.
-    @MainActor
-    static func httpDownloadUsesProfileCookies() {
-        let h = DownloadsHarness()
-        defer { h.remove() }
-        let local = NWParameters.tcp
-        local.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-        let listener = try! NWListener(using: local)
-        listener.newConnectionHandler = { connection in
-            connection.start(queue: .main)
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, _, _ in
-                let request = String(decoding: data ?? Data(), as: UTF8.self)
-                let path = request.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
-                let cookie = request.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("cookie:") }
-                    .map { $0.dropFirst(7).trimmingCharacters(in: .whitespaces) } ?? "none"
-                let body = "GIF89a cookie=\(cookie)"
-                let answer = path == "/missing.gif" ? "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    : "HTTP/1.1 200 OK\r\nContent-Type: image/gif\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
-                connection.send(content: Data(answer.utf8), completion: .contentProcessed { _ in connection.cancel() })
-            }
-        }
-        listener.start(queue: .main)
-        spin(5) { listener.state == .ready }
-        guard listener.state == .ready, let port = listener.port?.rawValue else { preconditionFailure("no local server") }
-        defer { listener.cancel() }
-
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        var stored = false
-        configuration.websiteDataStore.httpCookieStore.setCookie(
-            HTTPCookie(properties: [.domain: "127.0.0.1", .path: "/", .name: "session", .value: "s3cret"])!) { stored = true }
-        spin(5) { stored }
-        h.api.profileView = { WKWebView(frame: CGRect(x: 0, y: 0, width: 100, height: 100), configuration: configuration) }
-
-        func finished(_ id: Int) -> String? {
-            spin(20) { h.events.contains { ($0.args.first as? [String: Any])?["id"] as? Int == id } }
-            let change = h.events.first { ($0.args.first as? [String: Any])?["id"] as? Int == id }?.args.first as? [String: Any]
-            return (change?["state"] as? [String: String])?["current"]
-        }
-        guard let id = h.download(["url": "http://127.0.0.1:\(port)/file.gif"]) else { preconditionFailure("no download") }
-        precondition(h.item(id)?["state"] as? String == "in_progress" && h.item(id)?["url"] as? String == "http://127.0.0.1:\(port)/file.gif")
-        precondition(finished(id) == "complete")
-        let body = Data("GIF89a cookie=session=s3cret".utf8)
-        precondition(h.file("file.gif") == body, String(decoding: h.file("file.gif") ?? Data(), as: UTF8.self))
-        let item = h.item(id)
-        precondition(item?["state"] as? String == "complete" && item?["mime"] as? String == "image/gif", "\(item ?? [:])")
-        precondition(item?["bytesReceived"] as? Int64 == Int64(body.count) && item?["totalBytes"] as? Int64 == Int64(body.count), "\(item ?? [:])")
-        precondition(item?["filename"] as? String == h.folder.appendingPathComponent("file.gif").path && h.saved.map(\.size) == [Int64(body.count)])
-
-        guard let named = h.download(["url": "http://127.0.0.1:\(port)/file.gif", "filename": "exports/kept.gif"]) else { preconditionFailure("no download") }
-        precondition(finished(named) == "complete" && h.file("exports/kept.gif") == body)
-        guard let missing = h.download(["url": "http://127.0.0.1:\(port)/missing.gif"]) else { preconditionFailure("no download") }
-        precondition(finished(missing) == "interrupted" && h.item(missing)?["state"] as? String == "interrupted" && h.file("missing.gif") == nil)
-        precondition(h.saved.count == 2)
     }
 }

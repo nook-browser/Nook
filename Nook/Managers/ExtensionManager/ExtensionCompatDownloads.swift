@@ -6,16 +6,17 @@
 //  `chrome.downloads`, the part an export needs: `download` saves a file in the Downloads folder, `search` lists what the
 //  extension saved, and `onChanged` says when each is done. The shim sends the bytes of a blob the calling page made; any
 //  other `blob:` URL is read in the extension's page Nook hosts that made it (ruling R41), from the Blob the shim keeps
-//  there, since the extension's CSP may forbid fetching it. Nook decodes a `data:` URL, and fetches an `http(s)` URL with
-//  the cookies of the extension set's profile. Each extension sees only its own downloads, kept in memory for the run.
-//  Foundation and WebKit only, so the bridge's check compiles this file as it is.
+//  there, since the extension's CSP may forbid fetching it. Nook decodes a `data:` URL. An `http(s)` URL is not taken
+//  (ruling R47): a fetch into the Downloads folder belongs to Nook's own downloads, where it shows and can be stopped.
+//  Each download is written before `download` answers. Each extension sees only its own downloads, kept in memory for
+//  the run. Foundation and WebKit only, so the bridge's check compiles this file as it is.
 //
 
 import Foundation
 import WebKit
 
 @MainActor
-final class ExtensionCompatDownloads: NSObject, ExtensionCompatAPI, WKNavigationDelegate, WKDownloadDelegate {
+final class ExtensionCompatDownloads: ExtensionCompatAPI {
     let name = "downloads"
     let permission: String? = "downloads"
 
@@ -25,40 +26,23 @@ final class ExtensionCompatDownloads: NSObject, ExtensionCompatAPI, WKNavigation
     var folder: () -> URL? = { FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first }
     /// The extension's pages Nook hosts, the offscreen document first: one of them made a `blob:` URL another context downloads.
     var pages: (WKWebExtensionContext) -> [WKWebView] = { _ in [] }
-    /// A web view in no window with the cookies of the extension set's profile, for an `http(s)` URL.
-    var profileView: () -> WKWebView? = { nil }
     /// A file was saved: the app lists it with its own downloads.
     var saved: ((_ file: URL, _ source: URL?, _ size: Int64) -> Void)?
 
     init(bridge: ExtensionCompatBridge) {
         emit = { [weak bridge] event, arguments, context in bridge?.emit(event, arguments, to: context) }
-        super.init()
     }
 
-    @MainActor
-    private final class Item {
+    /// A download, finished when it is made: the file is written before `download` answers.
+    private struct Item {
         let id: Int
         let url: String
-        let start = Date()
-        weak var context: WKWebExtensionContext?
-        var mime: String
-        var path = ""
-        var state = "in_progress"
-        var received: Int64 = 0
-        var total: Int64 = 0
-        var end: Date?
-        /// An `http(s)` download in flight: the view that loads it with the profile's cookies, the download its response
-        /// became, and where it goes.
-        var transfer: WKDownload?
-        var view: WKWebView?
-        var name: [String]?
-        var folder: URL?
-        init(id: Int, url: String, mime: String, context: WKWebExtensionContext) {
-            self.id = id
-            self.url = url
-            self.mime = mime
-            self.context = context
-        }
+        let mime: String
+        let path: String
+        let state: String
+        let size: Int64
+        let start: Date
+        let end = Date()
     }
     /// By context identifier, oldest first.
     private var items: [String: [Item]] = [:]
@@ -128,12 +112,14 @@ final class ExtensionCompatDownloads: NSObject, ExtensionCompatAPI, WKNavigation
     }
 
     func contextUnloaded(_ context: WKWebExtensionContext) {
-        items.removeValue(forKey: context.uniqueIdentifier)?.forEach {
-            $0.transfer?.cancel()
-            $0.transfer = nil
-            $0.view?.stopLoading()
-            $0.view = nil
-        }
+        items[context.uniqueIdentifier] = nil
+    }
+
+    /// shortcut: a data: URL over 1024 characters is kept as its header only, since it is the file again, and search
+    /// reports that. Upgrade if an extension compares the whole URL of a large data: download.
+    static func kept(_ address: String) -> String {
+        guard address.utf8.count > 1024, address.lowercased().hasPrefix("data:") else { return address }
+        return String(address.prefix { $0 != "," }) + ","
     }
 
     // MARK: - Downloading
@@ -143,14 +129,18 @@ final class ExtensionCompatDownloads: NSObject, ExtensionCompatAPI, WKNavigation
                           reply: @escaping (Result<Any?, ExtensionCompatError>) -> Void) {
         let address = options["url"] as? String ?? ""
         let scheme = address.contains(":") ? address.prefix { $0 != ":" }.lowercased() : ""
-        guard ["blob", "data", "http", "https"].contains(scheme) else { return reply(.failure(ExtensionCompatError("Invalid URL"))) }
+        if scheme == "http" || scheme == "https" {
+            return reply(.failure(ExtensionCompatError("downloads.download is not available for http(s) addresses")))
+        }
+        guard scheme == "blob" || scheme == "data" else { return reply(.failure(ExtensionCompatError("Invalid URL"))) }
         var name: [String]?
         if let filename = options["filename"] as? String {
             guard let parts = Self.components(of: filename) else { return reply(.failure(ExtensionCompatError("Invalid filename"))) }
             name = parts
         }
         guard let folder = folder() else { return reply(.failure(ExtensionCompatError("The Downloads folder is not available."))) }
-        if let encoded = options["data"] as? String {
+        // Bytes come only for a blob the calling page made: a source URL of any other kind would be unchecked.
+        if scheme == "blob", let encoded = options["data"] as? String {
             guard let data = Data(base64Encoded: encoded) else { return reply(.failure(ExtensionCompatError("Invalid URL"))) }
             return save(data, mime: options["mime"] as? String ?? "", from: address, as: name, in: folder, for: context, reply: reply)
         }
@@ -162,24 +152,13 @@ final class ExtensionCompatDownloads: NSObject, ExtensionCompatAPI, WKNavigation
             let mime = String(address.dropFirst(5).prefix { $0 != ";" && $0 != "," })
             return save(data, mime: mime, from: address, as: name, in: folder, for: context, reply: reply)
         }
-        if scheme == "blob" {
-            return Self.read(address, in: pages(context)) { [weak self] found in
-                guard let self, let found else { return reply(.failure(ExtensionCompatError("Invalid URL"))) }
-                self.save(found.data, mime: found.mime, from: address, as: name, in: folder, for: context, reply: reply)
-            }
+        // Only a view that still shows a page of the extension: a panel that moved to the web must not answer.
+        let base = context.baseURL
+        let own = pages(context).filter { $0.url?.scheme == base.scheme && $0.url?.host == base.host }
+        Self.read(address, in: own) { [weak self] found in
+            guard let self, let found else { return reply(.failure(ExtensionCompatError("Invalid URL"))) }
+            self.save(found.data, mime: found.mime, from: address, as: name, in: folder, for: context, reply: reply)
         }
-        guard let url = URL(string: address) else { return reply(.failure(ExtensionCompatError("Invalid URL"))) }
-        guard let view = profileView() else { return reply(.failure(ExtensionCompatError("No profile to download with."))) }
-        // As in Chrome, the id comes once the download has started, and onChanged tells its end.
-        let item = add(address, mime: "", for: context)
-        item.view = view
-        item.name = name
-        item.folder = folder
-        reply(.success(item.id))
-        // A navigation the response turns into a download: WebKit's startDownload from a view with no page sends no
-        // cookies, a top-level load sends the profile's (measured).
-        view.navigationDelegate = self
-        view.load(URLRequest(url: url))
     }
 
     /// Bytes Nook holds: written before `download` answers, so the file is complete when the extension hears of it.
@@ -188,47 +167,25 @@ final class ExtensionCompatDownloads: NSObject, ExtensionCompatAPI, WKNavigation
         guard let file = Self.destination(for: name ?? ["download"], in: folder) else {
             return reply(.failure(ExtensionCompatError("Invalid filename")))
         }
-        let item = add(address, mime: mime, for: context)
-        item.path = file.path
-        item.total = Int64(data.count)
+        let start = Date()
         let written = (try? data.write(to: file, options: .withoutOverwriting)) != nil
-        if written { item.received = item.total }
-        settle(item, written ? "complete" : "interrupted")
-        reply(.success(item.id))
-        announce(item)
-    }
-
-    private func add(_ address: String, mime: String, for context: WKWebExtensionContext) -> Item {
         lastID += 1
-        let item = Item(id: lastID, url: address, mime: mime, context: context)
+        let item = Item(id: lastID, url: Self.kept(address), mime: mime, path: file.path, state: written ? "complete" : "interrupted",
+                        size: Int64(data.count), start: start)
         items[context.uniqueIdentifier, default: []].append(item)
-        return item
-    }
-
-    private func settle(_ item: Item, _ state: String) {
-        item.state = state
-        item.end = Date()
-        item.transfer = nil
-        item.view = nil
         // A data: URL is its bytes: the list keeps its header only.
         let source = item.url.lowercased().hasPrefix("data:") ? String(item.url.prefix { $0 != "," }) + "," : item.url
-        if state == "complete" { saved?(URL(fileURLWithPath: item.path), URL(string: source), item.received) }
-    }
-
-    /// onChanged, to every context of the extension that listens.
-    private func announce(_ item: Item) {
-        guard let context = item.context else { return }
+        if written { saved?(file, URL(string: source), item.size) }
+        reply(.success(item.id))
+        // onChanged, to every context of the extension that listens.
         emit("downloads.onChanged", [["id": item.id, "state": ["previous": "in_progress", "current": item.state]]], context)
     }
 
     private func info(_ item: Item) -> [String: Any] {
-        let exists = !item.path.isEmpty && FileManager.default.fileExists(atPath: item.path)
-        var out: [String: Any] = [
-            "id": item.id, "url": item.url, "filename": item.path, "state": item.state, "mime": item.mime, "exists": exists,
-            "bytesReceived": item.transfer?.progress.completedUnitCount ?? item.received, "totalBytes": item.total,
-            "startTime": Self.time(item.start)]
-        out["endTime"] = item.end.map(Self.time)
-        return out
+        let exists = FileManager.default.fileExists(atPath: item.path)
+        return ["id": item.id, "url": item.url, "filename": item.path, "state": item.state, "mime": item.mime, "exists": exists,
+                "bytesReceived": item.state == "complete" ? item.size : 0, "totalBytes": item.size,
+                "startTime": Self.time(item.start), "endTime": Self.time(item.end)]
     }
 
     private static func time(_ date: Date) -> String { date.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)) }
@@ -256,64 +213,4 @@ final class ExtensionCompatDownloads: NSObject, ExtensionCompatAPI, WKNavigation
         for (let i = 0; i < bytes.length; i += 0x8000) parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)));
         return [blob.type, btoa(parts.join(''))];
         """
-
-    // MARK: - WKNavigationDelegate and WKDownloadDelegate
-
-    private func item(for view: WKWebView) -> Item? { items.values.lazy.flatMap { $0 }.first { $0.view === view } }
-    private func item(for transfer: WKDownload) -> Item? { items.values.lazy.flatMap { $0 }.first { $0.transfer === transfer } }
-
-    private func interrupt(_ item: Item) {
-        item.view?.stopLoading()
-        settle(item, "interrupted")
-        announce(item)
-    }
-
-    /// The response becomes the download. A server error is no file, as in Chrome.
-    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
-                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        guard let item = item(for: webView) else { return decisionHandler(.cancel) }
-        if let status = (navigationResponse.response as? HTTPURLResponse)?.statusCode, !(200..<300).contains(status) {
-            decisionHandler(.cancel)
-            return interrupt(item)
-        }
-        decisionHandler(.download)
-    }
-
-    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome transfer: WKDownload) {
-        guard let item = item(for: webView) else { return transfer.cancel() }
-        item.transfer = transfer
-        transfer.delegate = self
-    }
-
-    /// The load failed before any download. The one that ends when the download takes over is no failure (measured).
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        guard let item = item(for: webView), item.transfer == nil else { return }
-        interrupt(item)
-    }
-
-    /// Where the file goes: the name the extension asked for, else the server's.
-    func download(_ transfer: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
-                  completionHandler: @escaping (URL?) -> Void) {
-        guard let item = item(for: transfer), let folder = item.folder else { return completionHandler(nil) }
-        let name = item.name ?? Self.components(of: suggestedFilename) ?? ["download"]
-        guard let file = Self.destination(for: name, in: folder) else {
-            completionHandler(nil)
-            return interrupt(item)
-        }
-        item.path = file.path
-        item.mime = response.mimeType ?? ""
-        item.total = response.expectedContentLength
-        completionHandler(file)
-    }
-
-    func downloadDidFinish(_ transfer: WKDownload) {
-        guard let item = item(for: transfer) else { return }
-        item.received = transfer.progress.completedUnitCount
-        settle(item, "complete")
-        announce(item)
-    }
-
-    func download(_ transfer: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        item(for: transfer).map(interrupt)
-    }
 }

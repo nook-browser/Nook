@@ -46,21 +46,18 @@ extension ExtensionManager {
         UNUserNotificationCenter.current().delegate = notificationCenter
         compatBridge.register(notifications)
 
-        // A view in no window with the cookies of the space in front: a silent sign-in loads in it, a download fetches with it.
-        let profileView: () -> WKWebView? = { [weak self] in
+        let identity = ExtensionCompatIdentity()
+        identity.present = { [weak self] url, redirected, closed in self?.presentAuthFlow(url, redirected: redirected, closed: closed) }
+        identity.hiddenView = { [weak self] in
             // Never a private window's cookies: the extension may not be allowed in one.
             guard let profile = self?.authFlowSpace()?.profile, !profile.isEphemeral else { return nil }
             return ExtensionCompatSilentPage.view(dataStore: profile.dataStore, userAgent: PlatformUserAgent.custom)
         }
-        let identity = ExtensionCompatIdentity()
-        identity.present = { [weak self] url, redirected, closed in self?.presentAuthFlow(url, redirected: redirected, closed: closed) }
-        identity.hiddenView = profileView
         identity.log = { Self.logger.debug("\($0, privacy: .public)") }
         compatBridge.register(identity)
 
         let downloads = ExtensionCompatDownloads(bridge: compatBridge)
-        downloads.profileView = profileView
-        // A blob: URL the caller could not read is read where it was made: the offscreen document, or a side panel of this set.
+        // A blob: URL another context made is read where it was made: the offscreen document, or a side panel of this set.
         downloads.pages = { [weak self, weak offscreen] context in
             let panels = ExtensionSidePanelHost.shared.panels.filter { $0.set == self?.setID && $0.extensionID == context.uniqueIdentifier }
             return (offscreen?.view(for: context).map { [$0] } ?? []) + panels.map(\.view)
