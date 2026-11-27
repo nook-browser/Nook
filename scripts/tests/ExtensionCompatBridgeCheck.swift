@@ -6,6 +6,7 @@
 //  The rules of the extension bridge that need no running extension. Compiles the shipped sources:
 //
 //    swiftc Nook/Managers/ExtensionManager/ExtensionCompat[A-Z]*.swift \
+//           Nook/Managers/ExtensionManager/DebuggerProtocol.swift \
 //           scripts/tests/ExtensionCompatBridgeCheck.swift \
 //           -o /tmp/extension-bridge-check && /tmp/extension-bridge-check
 //
@@ -27,6 +28,7 @@ struct ExtensionCompatBridgeCheck {
         silentFlow()
         sidePanel()
         consent()
+        debuggerSessions()
         print("ExtensionCompatBridgeCheck passed")
     }
 
@@ -38,25 +40,36 @@ struct ExtensionCompatBridgeCheck {
         [ExtensionCompatIdentity(), ExtensionCompatOffscreen(), ExtensionCompatSidePanel()].forEach(bridge.register)
         precondition(bridge.gatedPermissions == ["identity", "offscreen", "sidePanel"])
 
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("nook-consent-check-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let manifest: [String: Any] = [
+        let loaded = testExtension([
             "manifest_version": 3, "name": "Consent", "version": "1.0", "background": ["service_worker": "sw.js"],
             "permissions": ["storage", "management", "identity", "nativeMessaging", "notARealPermission"],
-            "optional_permissions": ["idle"]]
-        try! JSONSerialization.data(withJSONObject: manifest).write(to: folder.appendingPathComponent("manifest.json"))
-        try! Data().write(to: folder.appendingPathComponent("sw.js"))
-        var loaded: WKWebExtension?
-        Task { @MainActor in loaded = try? await WKWebExtension(resourceBaseURL: folder) }
-        let end = Date() + 10
-        while loaded == nil && Date() < end { RunLoop.main.run(until: Date() + 0.02) }
-        guard let loaded else { preconditionFailure("the test extension did not load") }
+            "optional_permissions": ["idle"]])
 
         // Nook's own channel stays hidden. A name nothing answers stays out, and so does an optional one.
         let bridged: Set = ["offscreen", "idle", "notifications", "management", "identity", "sidePanel", "webNavigation"]
         let shown = B.consentPermissions(of: loaded, hiding: ["nativeMessaging"], bridged: bridged)
         precondition(shown == ["storage", "management", "identity"], "\(shown.sorted())")
+    }
+
+    /// An extension package with this manifest and an empty service worker, loaded by WebKit.
+    @MainActor
+    static func testExtension(_ manifest: [String: Any]) -> WKWebExtension {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("nook-bridge-check-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try! JSONSerialization.data(withJSONObject: manifest).write(to: folder.appendingPathComponent("manifest.json"))
+        try! Data().write(to: folder.appendingPathComponent("sw.js"))
+        var loaded: WKWebExtension?
+        Task { @MainActor in loaded = try? await WKWebExtension(resourceBaseURL: folder) }
+        spin(10) { loaded != nil }
+        guard let loaded else { preconditionFailure("the test extension did not load") }
+        return loaded
+    }
+
+    @MainActor
+    static func spin(_ seconds: TimeInterval, until done: () -> Bool) {
+        let end = Date() + seconds
+        while !done() && Date() < end { RunLoop.main.run(until: Date() + 0.02) }
     }
 
     /// An event for a background that listens wakes it unless the event just reached the background's own port.
@@ -204,10 +217,6 @@ struct ExtensionCompatBridgeCheck {
             precondition(!I.mayLoadUnseen(at: URL(string: bad)!), bad)
         }
 
-        func spin(_ seconds: TimeInterval, until done: () -> Bool) {
-            let end = Date() + seconds
-            while !done() && Date() < end { RunLoop.main.run(until: Date() + 0.02) }
-        }
         let back = "https://abcdef.chromiumapp.org/cb?code=1"
         let local = NWParameters.tcp
         local.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -308,5 +317,191 @@ struct ExtensionCompatBridgeCheck {
         precondition(event("https://a.test/x#one", "https://a.test/x") == fragment)
         // Nothing changed, nothing to report.
         precondition(event("https://a.test/x#one", "https://a.test/x#one") == nil)
+    }
+
+    /// `debugger`: the tab a probe names, one client per tab, events by enabled domain, dialogs, and
+    /// sessions that end with every command answered when the tab closes or the extension goes.
+    @MainActor
+    static func debuggerSessions() {
+        typealias Reply = Result<Any?, ExtensionCompatError>
+        let package = testExtension(["manifest_version": 3, "name": "Debugger", "version": "1.0",
+                                     "background": ["service_worker": "sw.js"], "permissions": ["debugger"]])
+        let a = WKWebExtensionContext(for: package), b = WKWebExtensionContext(for: package)
+        precondition(a.uniqueIdentifier != b.uniqueIdentifier)
+
+        let debugger = ExtensionCompatDebugger(bridge: ExtensionCompatBridge())
+        var events: [(event: String, args: [Any], context: String)] = []
+        debugger.emit = { events.append(($0, $1, $2.uniqueIdentifier)) }
+        var clock = Date()
+        debugger.now = { clock }
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        view.loadHTMLString("<p>page</p>", baseURL: nil)
+        spin(10) { !view.isLoading }
+        let tab = UUID(), other = UUID()
+        let handle = tab.uuidString, otherHandle = other.uuidString
+        var driven: [UUID: [Bool]] = [:]
+        var fronted = 0
+        debugger.page = { id in
+            [tab, other].contains(id)
+                ? DebuggerPage(webView: view, bringToFront: { fronted += 1 }, setDriven: { driven[id, default: []].append($0) })
+                : nil
+        }
+
+        /// Starts a call; what it answered so far, and it must answer once.
+        func send(_ method: String, _ args: [Any], from context: WKWebExtensionContext = a) -> () -> [Reply] {
+            var answers: [Reply] = []
+            debugger.call(method, args, from: context) { answers.append($0) }
+            return { answers }
+        }
+        func call(_ method: String, _ args: [Any], from context: WKWebExtensionContext = a) -> Reply {
+            let answers = send(method, args, from: context)
+            spin(10) { !answers().isEmpty }
+            precondition(answers().count == 1, "\(method) \(args): \(answers().count) answers")
+            return answers()[0]
+        }
+        func failure(_ reply: Reply) -> String? {
+            if case .failure(let error) = reply { return error.message }
+            return nil
+        }
+        func command(_ itemHandle: String, _ method: String, _ params: [String: Any] = [:],
+                     from context: WKWebExtensionContext = a) -> Reply {
+            call("sendCommand", [itemHandle, method, params], from: context)
+        }
+        func object(_ value: Any?, _ key: String) -> [String: Any]? { (value as? [String: Any])?[key] as? [String: Any] }
+
+        // probeResolves: the tab WebKit asked the extension about while its probe was open.
+        func probe(_ seen: [(UUID, WKWebExtensionContext)], after wait: TimeInterval = 0) -> String? {
+            let token = (try? call("beginProbe", []).get()) as? String ?? ""
+            seen.forEach { debugger.sawTab($0.0, in: $0.1) }
+            clock += wait
+            return (try? call("endProbe", [token]).get()) as? String
+        }
+        precondition(probe([(other, b), (tab, a)]) == handle)
+        // Another extension's hit is not this one's, and two tabs at once name neither.
+        precondition(probe([]) == nil)
+        precondition(probe([(other, b)]) == nil)
+        precondition(probe([(tab, a), (other, a)]) == nil)
+        // A token lasts 2 s, serves once, and only the extension that took it.
+        precondition(probe([(tab, a)], after: 1.9) == handle)
+        precondition(probe([(tab, a)], after: 2.1) == nil)
+        let token = (try? call("beginProbe", []).get()) as? String ?? ""
+        debugger.sawTab(tab, in: a)
+        precondition((try? call("endProbe", [token], from: b).get()) as? String == nil)
+        precondition((try? call("endProbe", [token]).get()) as? String == handle)
+        precondition((try? call("endProbe", [token]).get()) as? String == nil)
+
+        // attachThenCommand: commands reach DebuggerProtocol on the tab's web view.
+        precondition(failure(call("attach", [handle, "2.0"])) == "Requested protocol version is not supported: 2.0.")
+        precondition(failure(call("attach", [UUID().uuidString, "1.3"])) == "noTab")
+        precondition(failure(call("attach", ["not a handle", "1.3"])) == "noTab")
+        precondition(driven.isEmpty)
+        precondition(failure(call("attach", [handle, "1.3"])) == nil && driven[tab] == [true])
+        let evaluated = try? command(handle, "Runtime.evaluate", ["expression": "6 * 7", "returnByValue": true]).get()
+        precondition(object(evaluated, "result")?["value"] as? Int == 42, "\(String(describing: evaluated))")
+        // A CDP error reaches the extension as Chrome writes it in runtime.lastError.
+        precondition(failure(command(handle, "Nope.nothing")) == #"{"code":-32601,"message":"'Nope.nothing' wasn't found"}"#)
+        precondition(failure(command(handle, "Page.bringToFront")) == nil && fronted == 1)
+        // Only the extension that attached drives the tab.
+        precondition(failure(command(handle, "Runtime.evaluate", ["expression": "1"], from: b)) == "notAttached")
+        precondition(failure(call("detach", [handle], from: b)) == "notAttached")
+        precondition(failure(command(otherHandle, "Page.enable")) == "notAttached")
+
+        // secondAttachRejected: one client per tab, of any extension. The shim words Chrome's message.
+        precondition(failure(call("attach", [handle, "1.3"])) == "alreadyAttached")
+        precondition(failure(call("attach", [handle, "1.3"], from: b)) == "alreadyAttached")
+        precondition(driven[tab] == [true])
+
+        // evaluateTimeout: a script past its timeout is answered as Chrome answers one it terminated.
+        let started = Date()
+        let slow = try? command(handle, "Runtime.evaluate",
+                                ["expression": "new Promise(r => setTimeout(r, 3000))", "awaitPromise": true, "timeout": 100]).get()
+        precondition(Date().timeIntervalSince(started) < 2)
+        precondition(object(slow, "result")?["subtype"] as? String == "error")
+        precondition(object(object(slow, "exceptionDetails"), "exception")?["description"] as? String == "Execution was terminated")
+        precondition(object(slow, "exceptionDetails")?["text"] as? String == "Uncaught")
+
+        // eventsGatedByDomain: a domain's events flow once the client enabled it, and stop when it disables it.
+        let console: [String: Any] = ["type": "log", "args": [["type": "string", "value": "hi"]]]
+        events = []
+        debugger.pageEvent(tab, method: "Runtime.consoleAPICalled", params: console)
+        precondition(events.isEmpty)
+        precondition(failure(command(handle, "Runtime.enable")) == nil)
+        debugger.pageEvent(tab, method: "Runtime.consoleAPICalled", params: console)
+        debugger.pageEvent(tab, method: "Network.requestWillBeSent", params: ["requestId": "1"])
+        debugger.pageEvent(other, method: "Runtime.consoleAPICalled", params: console)
+        precondition(events.count == 1 && events[0].event == "debugger.onEvent" && events[0].context == a.uniqueIdentifier)
+        precondition(events[0].args[0] as? String == handle && events[0].args[1] as? String == "Runtime.consoleAPICalled")
+        precondition((events[0].args[2] as? [String: Any])?["type"] as? String == "log")
+        precondition(failure(command(handle, "Network.enable")) == nil)
+        debugger.pageEvent(tab, method: "Network.requestWillBeSent", params: ["requestId": "1"])
+        precondition(failure(command(handle, "Network.disable")) == nil)
+        debugger.pageEvent(tab, method: "Network.requestWillBeSent", params: ["requestId": "2"])
+        precondition(events.count == 2 && (events[1].args[2] as? [String: Any])?["requestId"] as? String == "1")
+
+        // dialogRoundTrip: a client with Page enabled answers the page's dialog.
+        var answered: [(accept: Bool, text: String?)] = []
+        func dialog(on itemID: UUID = tab) -> Bool {
+            debugger.interceptDialog(itemID, type: "prompt", message: "Name?", defaultPrompt: "Bob", url: "https://a.test/",
+                                     respond: { answered.append(($0, $1)) })
+        }
+        let noDialog = #"{"code":-32602,"message":"No dialog is showing"}"#
+        precondition(!dialog() && !dialog(on: other) && answered.isEmpty)
+        precondition(failure(command(handle, "Page.handleJavaScriptDialog", ["accept": true])) == noDialog)
+        precondition(failure(command(handle, "Page.enable")) == nil)
+        events = []
+        precondition(dialog())
+        let opening = events.last?.args[2] as? [String: Any]
+        precondition(events.count == 1 && events[0].args[1] as? String == "Page.javascriptDialogOpening")
+        precondition(opening?["url"] as? String == "https://a.test/" && opening?["message"] as? String == "Name?")
+        precondition(opening?["type"] as? String == "prompt" && opening?["defaultPrompt"] as? String == "Bob")
+        precondition(opening?["hasBrowserHandler"] as? Bool == true)
+        precondition(failure(command(handle, "Page.handleJavaScriptDialog", ["accept": true, "promptText": "Ada"])) == nil)
+        precondition(answered.count == 1 && answered[0].accept && answered[0].text == "Ada")
+        let closed = events.last?.args[2] as? [String: Any]
+        precondition(events.count == 2 && events[1].args[1] as? String == "Page.javascriptDialogClosed")
+        precondition(closed?["result"] as? Bool == true && closed?["userInput"] as? String == "Ada")
+        precondition(failure(command(handle, "Page.handleJavaScriptDialog", ["accept": true])) == noDialog)
+
+        // detachOnClose: the command in flight and the dialog waiting are answered, and the client told once.
+        precondition(dialog())
+        let inFlight = send("sendCommand", [handle, "Runtime.evaluate",
+                                            ["expression": "new Promise(r => setTimeout(r, 300))", "awaitPromise": true]])
+        spin(0.1) { false }
+        events = []
+        debugger.tabClosed(tab)
+        debugger.tabClosed(tab)
+        precondition(inFlight().count == 1 && failure(inFlight()[0]) == "Detached while handling command.")
+        precondition(answered.count == 2 && !answered[1].accept && answered[1].text == nil)
+        precondition(events.count == 1 && events[0].event == "debugger.onDetach" && events[0].context == a.uniqueIdentifier)
+        precondition(events[0].args[0] as? String == handle && events[0].args[1] as? String == "target_closed")
+        precondition(driven[tab] == [true, false])
+        precondition(failure(command(handle, "Page.enable")) == "notAttached")
+        // The page's own answer comes later and is dropped.
+        spin(0.6) { false }
+        precondition(inFlight().count == 1)
+        // Detaching is no news to the extension that did it, as in Chrome; the tab is free again.
+        precondition(failure(call("attach", [otherHandle, "1.3"])) == nil)
+        precondition(failure(call("detach", [otherHandle])) == nil && driven[other] == [true, false] && events.count == 1)
+        precondition(failure(call("detach", [otherHandle])) == "notAttached")
+
+        // contextUnloadDetaches: an extension that goes takes its sessions and probes along, and only its own.
+        precondition(failure(call("attach", [handle, "1.3"])) == nil)
+        precondition(failure(call("attach", [otherHandle, "1.3"], from: b)) == nil)
+        let unloading = send("sendCommand", [handle, "Runtime.evaluate",
+                                             ["expression": "new Promise(r => setTimeout(r, 300))", "awaitPromise": true]])
+        let open = (try? call("beginProbe", []).get()) as? String ?? ""
+        spin(0.1) { false }
+        events = []
+        debugger.contextUnloaded(a)
+        precondition(unloading().count == 1 && failure(unloading()[0]) == "Detached while handling command.")
+        precondition(driven[tab]?.last == false && driven[other]?.last == true)
+        // Nothing is sent to an extension that is gone.
+        precondition(events.isEmpty)
+        debugger.sawTab(tab, in: a)
+        precondition((try? call("endProbe", [open]).get()) as? String == nil)
+        precondition(failure(command(otherHandle, "Page.enable", from: b)) == nil)
+        precondition(failure(call("attach", [handle, "1.3"], from: b)) == nil)
+        debugger.contextUnloaded(b)
+        precondition(driven[tab]?.last == false && driven[other]?.last == false)
     }
 }

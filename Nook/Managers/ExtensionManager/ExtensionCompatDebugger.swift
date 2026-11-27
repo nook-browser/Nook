@@ -1,0 +1,229 @@
+// Licensed under GPL-3.0. See LICENSE.
+//
+//  ExtensionCompatDebugger.swift
+//  Nook
+//
+//  `chrome.debugger`: an extension attaches to a tab and drives it with Chrome DevTools Protocol
+//  commands, which DebuggerProtocol runs on the tab's web view. The shim names a tab by a handle,
+//  the tab's item id, learned from a probe: between `beginProbe` and `endProbe` it asks
+//  `chrome.tabs.getZoom` about the tab, and the app reports which tab WebKit asked about. One
+//  client at a time may attach to a tab. Foundation and WebKit only, so the bridge's check
+//  compiles this file as it is.
+//
+
+import Foundation
+import WebKit
+
+/// A tab as the debugger drives it. The app supplies it.
+struct DebuggerPage {
+    let webView: WKWebView
+    /// Selects the tab in its window.
+    let bringToFront: () -> Void
+    /// On while a client is attached: the app keeps the page loaded where input reaches it.
+    let setDriven: (Bool) -> Void
+}
+
+@MainActor
+final class ExtensionCompatDebugger: ExtensionCompatAPI {
+    let name = "debugger"
+    let permission: String? = "debugger"
+
+    /// The tab with this item id, or nil when there is none.
+    var page: (UUID) -> DebuggerPage? = { _ in nil }
+    /// Sends an event to one extension: through the bridge, except in the harness.
+    var emit: (_ event: String, _ arguments: [Any], _ context: WKWebExtensionContext) -> Void
+    var now: () -> Date = Date.init
+
+    init(bridge: ExtensionCompatBridge) {
+        emit = { [weak bridge] event, arguments, context in bridge?.emit(event, arguments, to: context) }
+    }
+
+    /// The protocol versions Chrome attaches with.
+    static let versions: Set = ["1.0", "1.1", "1.2", "1.3"]
+    static let probeLifetime: TimeInterval = 2
+
+    @MainActor private final class Session {
+        let contextID: String
+        weak var context: WKWebExtensionContext?
+        /// The tab as it was at attach, which is told when the session ends even if the tab is gone.
+        let page: DebuggerPage
+        /// Domains whose events the client asked for with `<Domain>.enable`.
+        var domains: Set<String> = []
+        /// Commands not answered yet, by number.
+        var pending: [Int: (Result<Any?, ExtensionCompatError>) -> Void] = [:]
+        /// The page's JavaScript dialog, waiting for the client's `Page.handleJavaScriptDialog`.
+        var pendingDialog: ((Bool, String?) -> Void)?
+        init(_ context: WKWebExtensionContext, _ page: DebuggerPage) {
+            contextID = context.uniqueIdentifier
+            self.context = context
+            self.page = page
+        }
+    }
+    /// By item id: one client per tab, whichever extension holds it.
+    private var sessions: [UUID: Session] = [:]
+    private var commands = 0
+    private var probes: [String: (contextID: String, started: Date, seen: Set<UUID>)] = [:]
+
+    // MARK: - Rules
+
+    /// A CDP error as Chrome puts it in `runtime.lastError.message`.
+    static func failure(_ error: DebuggerProtocolError) -> ExtensionCompatError {
+        let json = try? JSONSerialization.data(withJSONObject: ["code": error.code, "message": error.message],
+                                               options: [.sortedKeys, .withoutEscapingSlashes])
+        return ExtensionCompatError(json.map { String(decoding: $0, as: UTF8.self) } ?? error.message)
+    }
+
+    /// Chrome's answer to an evaluation its timeout terminated.
+    static let terminated: [String: Any] = {
+        let error: [String: Any] = ["type": "object", "subtype": "error", "description": "Execution was terminated"]
+        return ["result": error, "exceptionDetails": ["text": "Uncaught", "exception": error]]
+    }()
+
+    // MARK: - ExtensionCompatAPI
+
+    func call(_ method: String, _ arguments: [Any], from context: WKWebExtensionContext,
+              reply: @escaping (Result<Any?, ExtensionCompatError>) -> Void) {
+        let id = context.uniqueIdentifier
+        let itemID = (arguments.first as? String).flatMap(UUID.init(uuidString:))
+        // Where Chrome's message names the tab, the shim words it: only it knows the tab id.
+        func fail(_ message: String) { reply(.failure(ExtensionCompatError(message))) }
+        switch method {
+        case "beginProbe":
+            let now = now()
+            probes = probes.filter { now.timeIntervalSince($0.value.started) < Self.probeLifetime }
+            let token = UUID().uuidString
+            probes[token] = (id, now, [])
+            reply(.success(token))
+        case "endProbe":
+            guard let token = arguments.first as? String, let probe = probes[token], probe.contextID == id else {
+                return reply(.success(nil))
+            }
+            probes[token] = nil
+            let fresh = now().timeIntervalSince(probe.started) < Self.probeLifetime
+            // Two tabs seen is no answer: the extension asked about another tab meanwhile.
+            reply(.success(fresh && probe.seen.count == 1 ? probe.seen.first?.uuidString : nil))
+        case "attach":
+            let version = arguments.dropFirst().first as? String ?? ""
+            guard let itemID else { return fail("noTab") }
+            guard Self.versions.contains(version) else { return fail("Requested protocol version is not supported: \(version).") }
+            guard sessions[itemID] == nil else { return fail("alreadyAttached") }
+            guard let page = page(itemID) else { return fail("noTab") }
+            sessions[itemID] = Session(context, page)
+            page.setDriven(true)
+            reply(.success(nil))
+        case "detach":
+            guard let itemID, sessions[itemID]?.contextID == id else { return fail("notAttached") }
+            end(itemID, reason: nil)
+            reply(.success(nil))
+        case "sendCommand":
+            guard let itemID, let session = sessions[itemID], session.contextID == id else { return fail("notAttached") }
+            send(arguments.dropFirst().first as? String ?? "", arguments.dropFirst(2).first as? [String: Any] ?? [:],
+                 to: session, of: itemID, reply: reply)
+        default:
+            fail("debugger.\(method) is not available")
+        }
+    }
+
+    /// The extension is gone, and there is no one left to tell.
+    func contextUnloaded(_ context: WKWebExtensionContext) {
+        let id = context.uniqueIdentifier
+        probes = probes.filter { $0.value.contextID != id }
+        for (itemID, session) in sessions where session.contextID == id { end(itemID, reason: nil) }
+    }
+
+    // MARK: - App
+
+    /// WebKit asked about this tab for the extension: the answer to its open probes.
+    func sawTab(_ itemID: UUID, in context: WKWebExtensionContext) {
+        let id = context.uniqueIdentifier
+        for (token, probe) in probes where probe.contextID == id { probes[token]?.seen.insert(itemID) }
+    }
+
+    func tabClosed(_ itemID: UUID) { end(itemID, reason: "target_closed") }
+
+    /// An event of the page, for the client that enabled its domain.
+    func pageEvent(_ itemID: UUID, method: String, params: [String: Any]) {
+        guard let session = sessions[itemID] else { return }
+        event(method, params, in: session, of: itemID)
+    }
+
+    /// A JavaScript dialog of the page. True when the client takes it: it enabled `Page`, is told,
+    /// and `respond` waits for its `Page.handleJavaScriptDialog`, or for the session to end.
+    func interceptDialog(_ itemID: UUID, type: String, message: String, defaultPrompt: String?, url: String,
+                         respond: @escaping (Bool, String?) -> Void) -> Bool {
+        guard let session = sessions[itemID], session.domains.contains("Page") else { return false }
+        // One left waiting would never be answered, and its page would hang.
+        session.pendingDialog?(false, nil)
+        session.pendingDialog = respond
+        event("Page.javascriptDialogOpening", ["url": url, "message": message, "type": type,
+                                               "hasBrowserHandler": true, "defaultPrompt": defaultPrompt ?? ""],
+              in: session, of: itemID)
+        return true
+    }
+
+    // MARK: - Sessions
+
+    private func send(_ method: String, _ params: [String: Any], to session: Session, of itemID: UUID,
+                      reply: @escaping (Result<Any?, ExtensionCompatError>) -> Void) {
+        // The tab's view now: the app may have reloaded an unloaded tab into a new one.
+        let target = page(itemID) ?? session.page
+        switch method {
+        case "Page.bringToFront":
+            target.bringToFront()
+            return reply(.success([String: Any]()))
+        case "Page.handleJavaScriptDialog":
+            guard let respond = session.pendingDialog else {
+                return reply(.failure(Self.failure(DebuggerProtocolError(code: -32602, message: "No dialog is showing"))))
+            }
+            session.pendingDialog = nil
+            let accept = params["accept"] as? Bool ?? false, text = params["promptText"] as? String
+            respond(accept, text)
+            event("Page.javascriptDialogClosed", ["result": accept, "userInput": text ?? ""], in: session, of: itemID)
+            return reply(.success([String: Any]()))
+        default:
+            break
+        }
+        commands += 1
+        let number = commands
+        session.pending[number] = reply
+        let domain = String(method.prefix { $0 != "." })
+        Task {
+            let result: Result<Any?, ExtensionCompatError>
+            do {
+                result = .success(try await DebuggerProtocol.run(method, params, in: target.webView))
+                if method == domain + ".enable" { session.domains.insert(domain) }
+                if method == domain + ".disable" { session.domains.remove(domain) }
+            } catch {
+                result = .failure(Self.failure(error as? DebuggerProtocolError ?? DebuggerProtocolError(code: -32000, message: error.localizedDescription)))
+            }
+            // Nil when the timeout or the session's end answered first.
+            session.pending.removeValue(forKey: number)?(result)
+        }
+        // WebKit cannot stop a script, so the timeout answers in its place, as Chrome does on terminating it.
+        if method == "Runtime.evaluate", let timeout = (params["timeout"] as? NSNumber)?.doubleValue, timeout.isFinite {
+            Task {
+                // Clamped: a Duration that large would trap.
+                try? await Task.sleep(for: .milliseconds(min(max(timeout, 0), 1e9)))
+                session.pending.removeValue(forKey: number)?(.success(Self.terminated))
+            }
+        }
+    }
+
+    private func event(_ method: String, _ params: [String: Any], in session: Session, of itemID: UUID) {
+        guard session.domains.contains(String(method.prefix { $0 != "." })), let context = session.context else { return }
+        emit("debugger.onEvent", [itemID.uuidString, method, params], context)
+    }
+
+    /// Ends the session on a tab: its commands fail, its dialog is dismissed and the app lets the page go.
+    /// `reason` goes to the client as `onDetach`; nil when it detached itself or is gone.
+    private func end(_ itemID: UUID, reason: String?) {
+        guard let session = sessions.removeValue(forKey: itemID) else { return }
+        let waiting = session.pending.values
+        session.pending = [:]
+        waiting.forEach { $0(.failure(ExtensionCompatError("Detached while handling command."))) }
+        session.pendingDialog?(false, nil)
+        session.pendingDialog = nil
+        session.page.setDriven(false)
+        if let reason, let context = session.context { emit("debugger.onDetach", [itemID.uuidString, reason], context) }
+    }
+}
