@@ -27,7 +27,8 @@ enum ExtensionCompatPatcher {
     /// The permission the shim's channel to Nook rides on (`runtime.sendNativeMessage`).
     static let channelPermission = "nativeMessaging"
     /// Permissions whose APIs `ExtensionCompatBridge` answers natively. A package that declares
-    /// one gets the channel; a package that declares none is left without it.
+    /// one gets the channel; a package that declares none is left without it, unless its
+    /// background is a service worker, whose WebSocket rides on the channel (E18).
     static let bridgedPermissions: Set<String> = ["offscreen", "webNavigation", "idle", "notifications", "management", "identity", "sidePanel", "debugger", "tabGroups", "downloads"]
     static let pageTag = "<script src=\"/\(shimFile)\"></script>"
     private static let maxPageBytes = 4 << 20
@@ -140,12 +141,14 @@ enum ExtensionCompatPatcher {
 
     // MARK: - Channel
 
-    /// Adds the channel permission when the manifest declares an API the bridge answers and
-    /// does not already require native messaging itself.
+    /// Adds the channel permission when the manifest declares an API the bridge answers, or has a
+    /// service worker that loads the shim, and does not already require native messaging itself.
     private static func patchChannel(_ manifest: inout [String: Any]) -> Bool {
         var permissions = manifest["permissions"] as? [Any] ?? []
         let declared = Set(permissions.compactMap { $0 as? String })
-        guard !declared.isDisjoint(with: bridgedPermissions), !declared.contains(channelPermission) else { return false }
+        let shimmedWorker = ((manifest["background"] as? [String: Any])?["service_worker"] as? String)
+            .map { (packagePath($0) as NSString).lastPathComponent == workerFile } ?? false
+        guard shimmedWorker || !declared.isDisjoint(with: bridgedPermissions), !declared.contains(channelPermission) else { return false }
         permissions.append(channelPermission)
         manifest["permissions"] = permissions
         return true

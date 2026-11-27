@@ -218,12 +218,38 @@ struct ExtensionCompatPatcherCheck {
         precondition(ExtensionCompatPatcher.addedPermissions(packageAt: declaredRoot).isEmpty)
         precondition(read(declaredRoot, "nook_compat.js") == "owns:false as:chrome")
 
-        // No API the bridge answers, no channel.
+        // No API the bridge answers and no service worker, no channel: a background page keeps WebKit's own WebSocket.
         var plain: [String: Any] = ["permissions": ["storage", "tabs"]]
         let plainRoot = try package("plain", ["readme.txt": ""])
         precondition(!patch(&plain, plainRoot, shim: channelShim))
         precondition(plain["permissions"] as? [String] == ["storage", "tabs"])
         precondition(read(plainRoot, "nook_compat.js") == "owns:false as:chrome")
+        var paged: [String: Any] = ["background": ["page": "bg.html"], "permissions": ["storage"]]
+        let pagedRoot = try package("paged", ["bg.html": "<html><head></head><body></body></html>"])
+        _ = patch(&paged, pagedRoot, shim: channelShim)
+        precondition(paged["permissions"] as? [String] == ["storage"] && ExtensionCompatPatcher.addedPermissions(packageAt: pagedRoot).isEmpty)
+        precondition(read(pagedRoot, "nook_compat.js") == "owns:false as:chrome")
+
+        // A service worker gets the channel whatever it declares: its WebSocket rides on it (E18). The name stays
+        // Nook's, so the consent sheet lists what the package asked for and nothing more.
+        var worker: [String: Any] = ["background": ["service_worker": "sw.js"], "permissions": ["storage"]]
+        let workerRoot = try package("worker", ["sw.js": "self.x = 1;"])
+        precondition(patch(&worker, workerRoot, shim: channelShim))
+        precondition(worker["permissions"] as? [String] == ["storage", "nativeMessaging"], "\(worker["permissions"] ?? "none")")
+        precondition(ExtensionCompatPatcher.addedPermissions(packageAt: workerRoot) == ["nativeMessaging"])
+        precondition(read(workerRoot, "nook_compat.js") == "owns:true as:chrome")
+        precondition(Set(worker["permissions"] as? [String] ?? []).subtracting(ExtensionCompatPatcher.addedPermissions(packageAt: workerRoot)) == ["storage"])
+        precondition(!patch(&worker, workerRoot, shim: channelShim))
+        // One with no permissions at all, and a worker that asked for nativeMessaging itself, which keeps it as its own.
+        var bareWorker: [String: Any] = ["background": ["service_worker": "sw.js"]]
+        let bareWorkerRoot = try package("bare-worker", ["sw.js": "self.x = 1;"])
+        precondition(patch(&bareWorker, bareWorkerRoot, shim: channelShim))
+        precondition(bareWorker["permissions"] as? [String] == ["nativeMessaging"] && ExtensionCompatPatcher.addedPermissions(packageAt: bareWorkerRoot) == ["nativeMessaging"])
+        var ownWorker: [String: Any] = ["background": ["service_worker": "sw.js"], "permissions": ["nativeMessaging"]]
+        let ownWorkerRoot = try package("own-worker", ["sw.js": "self.x = 1;"])
+        _ = patch(&ownWorker, ownWorkerRoot, shim: channelShim)
+        precondition(ownWorker["permissions"] as? [String] == ["nativeMessaging"] && ExtensionCompatPatcher.addedPermissions(packageAt: ownWorkerRoot).isEmpty)
+        precondition(read(ownWorkerRoot, "nook_compat.js") == "owns:false as:chrome")
 
         // What the consent sheet lists is what the package requests, less `addedPermissions`. A package
         // gets no say in that: the record it ships under Nook's file name is gone before anything reads it.
@@ -294,7 +320,8 @@ struct ExtensionCompatPatcherCheck {
         let plantedRoot = try package("planted", ["sw.js": "importScripts('/real.js');", "real.js": "var a = 1;", "nook_compat.json": "{\"emptyScripts\":[\"real.js\"]}"])
         precondition(patch(&planted, plantedRoot, shim: listShim))
         precondition(ExtensionCompatPatcher.emptyScripts(packageAt: plantedRoot).isEmpty)
-        precondition(read(plantedRoot, "nook_compat.js") == "empty:\"[]\" owns:false")
+        // A worker gets the channel, for its WebSocket.
+        precondition(read(plantedRoot, "nook_compat.js") == "empty:\"[]\" owns:true")
         var none: [String: Any] = ["name": "none"]
         let noneRoot = try package("none", ["a.js": "1"])
         precondition(!patch(&none, noneRoot, shim: listShim))

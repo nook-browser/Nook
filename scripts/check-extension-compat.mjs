@@ -1741,7 +1741,15 @@ for (const other of [socketShim({ scope: '' }), socketShim({ kind: 'content' })]
         "connect-src 'none'": { 'wss://any.test/': false },
         "connect-src 'self'": { 'wss://abc/': false },
         'connect-src WSS://Upper.Test': { 'wss://upper.test/': true },
-        'connect-src wss://path.test/only/': { 'wss://path.test/only/x': false },
+        // CSP3's path part: a prefix when it ends in '/', else the whole path; each piece percent-decoded; case kept.
+        'connect-src wss://path.test/only/': { 'wss://path.test/only/x': true, 'wss://path.test/only/': true, 'wss://path.test/only': false,
+                                               'wss://path.test/other/x': false, 'wss://path.test/only/x?q=1': true },
+        'connect-src wss://path.test/': { 'wss://path.test/': true, 'wss://path.test/a/b': true },
+        'connect-src wss://path.test/exact': { 'wss://path.test/exact': true, 'wss://path.test/exact/': false, 'wss://path.test/exactly': false,
+                                               'wss://path.test/Exact': false, 'wss://path.test/exact?x=1': true },
+        'connect-src wss://path.test/a%20b/': { 'wss://path.test/a b/c': true, 'wss://path.test/a%20b/c': true },
+        'connect-src wss://*.claude.test:8443/chrome/': { 'wss://bridge.claude.test:8443/chrome/acc': true, 'wss://bridge.claude.test/chrome/acc': false },
+        "connect-src 'nonce-abc' 'sha256-abc' 'unsafe-inline' wss://ok.test": { 'wss://ok.test/': true, 'wss://other.test/': false },
         'connect-src bridge.test': { 'wss://bridge.test/': false },
         "default-src 'self' wss://d.test": { 'wss://d.test/': true, 'wss://e.test/': false },
         'default-src *; connect-src wss://c.test': { 'wss://c.test/': true, 'wss://d.test/': false },
@@ -1763,6 +1771,18 @@ for (const other of [socketShim({ scope: '' }), socketShim({ kind: 'content' })]
     const open = socketShim();
     for (const url of ['wss://any.test/', 'ws://localhost:1/', 'ws://127.0.0.1/', 'ws://[::1]/']) assert.equal(thrown(open, `new WebSocket('${url}')`), 'no error', url);
     for (const url of ['ws://192.0.2.1/', 'ws://example.test/', 'ws://localhost.example.test/']) assert.equal(thrown(open, `new WebSocket('${url}')`), 'SecurityError: The operation is insecure.', url);
+}
+
+// socketWithoutChannelFails: a store build's worker without Nook's channel still gets the shim's WebSocket, never
+// WebKit's, which would freeze it; each socket fails as a dropped connection, after the constructor returned.
+{
+    const unbridged = socketShim({ extra: ` delete chrome.runtime.sendNativeMessage; delete chrome.runtime.connectNative;` });
+    assert.equal(unbridged.run('WebSocket === WebKitWebSocket'), false);
+    unbridged.run(`globalThis.ws = watch(new WebSocket('wss://x.test/'));`);
+    assert.equal(unbridged.run('ws.readyState + " " + seen.length + " " + sockets.length'), '0 0 0');
+    await tick();
+    assert.equal(unbridged.run('seen.join(" | ")'), 'error 3 | close 3 1006 "" false');
+    assert.equal(thrown(unbridged, `new WebSocket('ws://192.0.2.1/')`), 'SecurityError: The operation is insecure.');
 }
 
 // socketDropFiresErrorThenClose: a connection that fails or drops fires error, then close with 1006, as in a browser;

@@ -1460,11 +1460,12 @@
   // WebSocket::connect, WorkerThreadableWebSocketChannel, waitWithSTWParticipation, BinarySemaphore::waitUntil). The
   // worker, the offscreen document and the side panel share that process, so the whole extension freezes for good.
   // That cannot be detected without freezing, so a store build's worker always gets this one: one native port per
-  // socket, and Nook opens the connection. Pages keep WebKit's, which works there. Remove it once WebKit is repaired.
+  // socket, and Nook opens the connection. Without that channel each socket fails as a dropped connection, which is
+  // still better than a frozen extension. Pages keep WebKit's, which works there. Remove it once WebKit is repaired.
   var SOCKET_TEXT = { SyntaxError: 'The string did not match the expected pattern.', SecurityError: 'The operation is insecure.',
                       InvalidStateError: 'The object is in an invalid state.', InvalidAccessError: 'The object does not support the operation or argument.' };
   function webSockets() {
-    if (!connect || !(g.clients && g.registration) || typeof g.EventTarget !== 'function' || typeof g.CloseEvent !== 'function') return;
+    if (!inExtensionOrigin || !(g.clients && g.registration) || typeof g.EventTarget !== 'function' || typeof g.CloseEvent !== 'function') return;
     var CONNECTING = 0, OPEN = 1, CLOSING = 2, CLOSED = 3, states = new WeakMap(), add = EventTarget.prototype.addEventListener,
         remove = EventTarget.prototype.removeEventListener, dispatch = EventTarget.prototype.dispatchEvent;
     function error(name) { return new DOMException(SOCKET_TEXT[name], name); }
@@ -1634,7 +1635,7 @@
     function mayConnect(u) {
       if (u.protocol === 'ws:' && LOCAL.indexOf(u.hostname) < 0) return false;
       if (policy === undefined) policy = connectSources();
-      return !policy || policy.some(function (source) { return sourceMatches(source.toLowerCase(), u); });
+      return !policy || policy.some(function (source) { return sourceMatches(source, u); });
     }
     // connect-src, else default-src, of content_security_policy.extension_pages; null when neither is there.
     function connectSources() {
@@ -1649,22 +1650,31 @@
       return directives['connect-src'] || directives['default-src'] || null;
     }
     // CSP3 matches the address the handshake fetches, which is http: for ws: and https: for wss:.
-    // shortcut: scheme sources, host sources with a `*.` wildcard and a port, 'self', * and 'none' only; any other form, a
-    // path included, matches nothing (ruling R43). Read more forms when an extension needs them.
+    // shortcut: scheme sources, host sources (a `*.` wildcard, a port, a path), 'self', * and 'none' only; a nonce, a
+    // hash or another keyword matches nothing (ruling R43). Read more forms when an extension needs them.
     function sourceMatches(source, u) {
-      var scheme = u.protocol === 'wss:' ? 'https' : 'http', own = g.location.protocol.slice(0, -1);
+      var scheme = u.protocol === 'wss:' ? 'https' : 'http', own = g.location.protocol.slice(0, -1), lower = source.toLowerCase();
       function schemeMatches(a) { return a === scheme || (a === 'http' && scheme === 'https') || a === 'ws' || (a === 'wss' && scheme === 'https'); }
-      if (source === '*') return true;
-      if (source === "'self'") return u.protocol === g.location.protocol && u.host === g.location.host;
-      var only = /^([a-z][a-z0-9+.\-]*):$/.exec(source);
+      if (lower === '*') return true;
+      if (lower === "'self'") return u.protocol === g.location.protocol && u.host === g.location.host;
+      var only = /^([a-z][a-z0-9+.\-]*):$/.exec(lower);
       if (only) return schemeMatches(only[1]);
-      var m = /^(?:([a-z][a-z0-9+.\-]*):\/\/)?(\*|(?:\*\.)?[a-z0-9\-]+(?:\.[a-z0-9\-]+)*)(?::(\d+|\*))?$/.exec(source);
-      if (!m || !schemeMatches(m[1] || own)) return false;
-      var host = m[2], port = m[3];
+      var m = /^(?:([a-z][a-z0-9+.\-]*):\/\/)?(\*|(?:\*\.)?[a-z0-9\-]+(?:\.[a-z0-9\-]+)*)(?::(\d+|\*))?(\/[^?#]*)?$/i.exec(source);
+      if (!m || !schemeMatches((m[1] || own).toLowerCase())) return false;
+      var host = m[2].toLowerCase(), port = m[3];
       if (host !== '*' && (host.indexOf('*.') === 0 ? u.hostname.slice(-(host.length - 1)) !== host.slice(1) : u.hostname !== host)) return false;
-      if (port === '*') return true;
       // No port in the source is the default port only.
-      return port === undefined ? u.port === '' : Number(port) === Number(u.port || (scheme === 'https' ? 443 : 80));
+      if (port !== '*' && (port === undefined ? u.port !== '' : Number(port) !== Number(u.port || (scheme === 'https' ? 443 : 80)))) return false;
+      return pathMatches(m[4] || '', u.pathname);
+    }
+    // CSP3's path-part match: a path ending in '/' is a prefix, any other the whole path, piece by decoded piece.
+    function pathMatches(a, b) {
+      if (!a || (a === '/' && !b)) return true;
+      var exact = a.charAt(a.length - 1) !== '/', listA = a.split('/'), listB = b.split('/');
+      if (listA.length > listB.length || (exact && listA.length !== listB.length)) return false;
+      if (!exact) listA.pop();
+      function decoded(piece) { try { return decodeURIComponent(piece); } catch (e) { return piece; } }
+      return listA.every(function (piece, i) { return decoded(piece) === decoded(listB[i]); });
     }
   }
 
