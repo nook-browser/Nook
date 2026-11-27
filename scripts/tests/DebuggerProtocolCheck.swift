@@ -302,9 +302,9 @@ struct DebuggerProtocolCheck {
         precondition(counted == Array(1...20), "a click did not land before the next command; the counter read \(counted)")
     }
 
-    /// What a client evaluating right after a wheel sees, printed, not asserted: WebKit routes wheels apart from keys
-    /// and mouse buttons. Measured 2026-11-27, 20 of 20 rounds: the page's non-passive listener has run, its scroll
-    /// lands after the answer; with a passive listener both are done.
+    /// A wheel has reached the page's listener by the time the client evaluates right after it. Whether its scroll has
+    /// landed is printed, not asserted: WebKit routes wheels apart from keys and mouse buttons. Measured 2026-11-27, 20
+    /// of 20 rounds: with a non-passive listener the scroll lands after the answer; with a passive one, before.
     @MainActor static func wheelThenEvaluateSeesIt(_ web: WKWebView) async {
         await js("""
             document.activeElement.blur(); window.wheels = 0;
@@ -323,6 +323,7 @@ struct DebuggerProtocolCheck {
         let scrolled = seen.filter { $0.count == 2 && abs($0[0] - 500) <= 2 }.count
         let heard = seen.enumerated().filter { $1.count == 2 && $1[1] == $0 + 1 }.count
         print("wheel, then Runtime.evaluate at once, non-passive listener taking 30 ms: scrolled in \(scrolled) of 20 rounds, listener had run in \(heard) of 20")
+        precondition(heard == 20, "a wheel had not reached the page before the next command; [scrollY, wheels] read \(seen)")
     }
 
     /// A page that cannot handle a key for 2 s holds its command at most 500 ms, and the next one still works.
@@ -336,9 +337,9 @@ struct DebuggerProtocolCheck {
         _ = await cdp("Input.dispatchKeyEvent", ["type": "rawKeyDown", "key": "Escape", "code": "Escape"], web)
         let took = Date().timeIntervalSince(sent)
         precondition(took < 1, "a key-down to a busy page answered after \(took) s")
+        // Queued behind the busy key-down, the key-up runs out the bound too.
         let upSent = Date()
         _ = await cdp("Input.dispatchKeyEvent", ["type": "keyUp", "key": "Escape", "code": "Escape"], web)
-        // Queued behind the busy key-down, it runs out the bound too.
         let upTook = Date().timeIntervalSince(upSent)
         precondition(upTook < 1, "the key-up after a busy key-down answered after \(upTook) s")
         let keys = await evaluated("removeEventListener('keydown', busy, true), busyKeys", web) as? Int
