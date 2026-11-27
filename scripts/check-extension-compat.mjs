@@ -1843,17 +1843,16 @@ function downloadsNook() {
         },
     };
 }
-// fetch where the extension calls: a blob this page made reads, one another page made does not, as WebKit may answer.
+// A page of the extension, with URL.createObjectURL of its own. Its fetch fails as Claude 1.0.109's CSP makes it fail for a
+// blob: or data: URL in Nook (measured), and downloads must not need it.
 const downloading = (nook, { permissions = ['downloads'], before = '' } = {}) => load('chrome', 'extension', {
-    permissions, globals: { NOOK_DOWNLOADS: nook, NODE_FETCH: fetch, btoa }, before: `
-  globalThis.BLOBS = {}; globalThis.fetched = [];
-  globalThis.fetch = url => {
-    fetched.push(url);
-    if (url.startsWith('data:')) return NODE_FETCH(url);
-    const made = BLOBS[url];
-    return made ? Promise.resolve({ ok: true, headers: { get: () => made.type }, arrayBuffer: () => Promise.resolve(made.bytes.buffer) })
-                : Promise.reject(new TypeError('Load failed'));
-  };
+    permissions, globals: { NOOK_DOWNLOADS: nook, Blob, btoa }, before: `
+  globalThis.fetched = [];
+  globalThis.fetch = url => { fetched.push(url); return Promise.reject(new TypeError('Load failed')); };
+  globalThis.URL = class extends URL {};
+  let made = 0;
+  URL.createObjectURL = () => 'blob:webkit-extension://abc/' + (++made);
+  URL.revokeObjectURL = () => {};
   ${before}` });
 const downloadsAsked = nook => nook.asked.filter(a => a.method === 'download').map(a => a.first);
 
@@ -1875,25 +1874,26 @@ dl.run('chrome.downloads.onCreated.addListener(() => {}); chrome.downloads.onDet
 await pause(5);
 assert.equal(dl.run('nook.requests.length') + ' ' + dl.run('nook.ports.length'), downloadRequests + ' 0');
 
-// downloadReadsBlobInContext: a blob: URL this context can read is read here, and its bytes and type cross once, as base64.
-dl.run(`BLOBS['blob:webkit-extension://abc/made-here'] = { type: 'image/gif', bytes: new Uint8Array([71, 73, 70, 56, 57, 97, 0, 255]) }`);
-assert.equal(await dl.run(`chrome.downloads.download({ url: 'blob:webkit-extension://abc/made-here', filename: 'here.gif', saveAs: false })`), 1);
+// downloadReadsBlobInContext: a blob this page made is read from the Blob the shim kept for its URL, with no fetch, and its
+// bytes and type cross once, as base64. The shim keeps it, under __nookCompat.blobs, until the URL is revoked.
+dl.run(`globalThis.here = URL.createObjectURL(new Blob([new Uint8Array([71, 73, 70, 56, 57, 97, 0, 255])], { type: 'image/gif' }))`);
+assert.equal(dl.run('__nookCompat.blobs[here] instanceof Blob'), true);
+assert.equal(await dl.run(`chrome.downloads.download({ url: here, filename: 'here.gif', saveAs: false })`), 1);
 let downloadSent = downloadsAsked(downloadNook).at(-1);
-assert.deepEqual([downloadSent.url, downloadSent.filename, downloadSent.saveAs, downloadSent.mime],
-                 ['blob:webkit-extension://abc/made-here', 'here.gif', false, 'image/gif']);
+assert.deepEqual([downloadSent.url, downloadSent.filename, downloadSent.saveAs, downloadSent.mime], [dl.run('here'), 'here.gif', false, 'image/gif']);
 assert.equal(downloadSent.data, Buffer.from([71, 73, 70, 56, 57, 97, 0, 255]).toString('base64'));
-// A data: URL is read here too, and keeps only its header as the URL: the bytes cross once.
+dl.run('URL.revokeObjectURL(here)');
+assert.equal(dl.run('here in __nookCompat.blobs') + ' ' + dl.run('URL.createObjectURL({ source: "media" }) in __nookCompat.blobs'), 'false false');
+// A data: URL goes as it is: Nook decodes it. An http(s) URL is Nook's to fetch with the profile's cookies.
 assert.equal(await dl.run(`chrome.downloads.download({ url: 'data:image/gif;base64,R0lGODlh', filename: 'data.gif' })`), 2);
 downloadSent = downloadsAsked(downloadNook).at(-1);
-assert.deepEqual([downloadSent.url, Buffer.from(downloadSent.data, 'base64').toString(), downloadSent.mime], ['data:image/gif;base64,', 'GIF89a', 'image/gif']);
-// An http(s) URL is Nook's to fetch with the profile's cookies: nothing is read here.
-const readsBefore = dl.run('fetched.length');
+assert.deepEqual([downloadSent.url, downloadSent.data, downloadSent.mime], ['data:image/gif;base64,R0lGODlh', undefined, undefined]);
 assert.equal(await dl.run(`chrome.downloads.download({ url: 'https://example.com/a.gif' })`), 3);
-assert.equal(dl.run('fetched.length'), readsBefore);
 assert.deepEqual([downloadsAsked(downloadNook).at(-1).url, downloadsAsked(downloadNook).at(-1).data], ['https://example.com/a.gif', undefined]);
+assert.equal(dl.run('fetched.length'), 0);
 
-// downloadHandsNookUnreadBlob (ruling R41): a blob: URL another page made, which this context cannot read, goes to Nook as
-// it is, to be read where it was made. One nobody can read, and a URL of a kind Nook does not take, are Chrome's `Invalid URL`.
+// downloadHandsNookUnreadBlob (ruling R41): a blob: URL another page made goes to Nook as it is, to be read in the page that
+// made it. One nobody can read, and a URL of a kind Nook does not take, are Chrome's `Invalid URL`.
 downloadNook.madeElsewhere = true;
 assert.equal(await dl.run(`chrome.downloads.download({ url: 'blob:webkit-extension://abc/offscreen-made', filename: 'r.gif' })`), 4);
 downloadSent = downloadsAsked(downloadNook).at(-1);
@@ -1956,11 +1956,11 @@ assert.equal(downloadsAsked(twoRootsNook).length, 1);
 // largeDownload: a GIF of tens of megabytes is read here and crosses whole.
 const bigNook = downloadsNook();
 const bigDownload = downloading(bigNook);
-bigDownload.run(`BLOBS['blob:webkit-extension://abc/big'] = { type: 'image/gif', bytes: new Uint8Array(30 << 20) };
-  for (let i = 0; i < BLOBS['blob:webkit-extension://abc/big'].bytes.length; i += 4093) BLOBS['blob:webkit-extension://abc/big'].bytes[i] = i & 255;`);
-assert.equal(await bigDownload.run(`chrome.downloads.download({ url: 'blob:webkit-extension://abc/big', filename: 'big.gif' })`), 1);
-assert.ok(downloadsAsked(bigNook)[0].data === Buffer.from(bigDownload.run(`BLOBS['blob:webkit-extension://abc/big'].bytes.buffer`)).toString('base64'),
-          'the large download crossed changed');
+bigDownload.run(`globalThis.bigBytes = new Uint8Array(30 << 20);
+  for (let i = 0; i < bigBytes.length; i += 4093) bigBytes[i] = i & 255;
+  globalThis.big = URL.createObjectURL(new Blob([bigBytes], { type: 'image/gif' }));`);
+assert.equal(await bigDownload.run(`chrome.downloads.download({ url: big, filename: 'big.gif' })`), 1);
+assert.ok(downloadsAsked(bigNook)[0].data === Buffer.from(bigDownload.run('bigBytes.buffer')).toString('base64'), 'the large download crossed changed');
 
 console.log('extension compat shim: all checks passed');
 // The relay's message ports stay open, and would keep the process alive.

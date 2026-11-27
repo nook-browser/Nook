@@ -56,6 +56,7 @@ struct ExtensionCompatBridgeCheck {
         downloadNeedsPermission()
         blobReadWhereItWasMade()
         largeDownload()
+        dataURLDecodedByNook()
         httpDownloadUsesProfileCookies()
         print("ExtensionCompatBridgeCheck passed")
     }
@@ -1427,7 +1428,7 @@ struct ExtensionCompatBridgeCheck {
         /// Each answer and each event, in the order they came.
         var log: [String] = []
         var events: [(event: String, args: [Any], context: String)] = []
-        var saved: [(file: URL, size: Int64)] = []
+        var saved: [(file: URL, size: Int64, source: String?)] = []
 
         init() {
             api = ExtensionCompatDownloads(bridge: ExtensionCompatBridge())
@@ -1439,7 +1440,7 @@ struct ExtensionCompatBridgeCheck {
                 self.events.append((event, args, context.uniqueIdentifier))
                 self.log.append(event)
             }
-            api.saved = { [unowned self] file, _, size in self.saved.append((file, size)) }
+            api.saved = { [unowned self] file, source, size in self.saved.append((file, size, source?.absoluteString)) }
         }
 
         /// The one answer to a call, waited for while Nook reads or fetches.
@@ -1607,10 +1608,11 @@ struct ExtensionCompatBridgeCheck {
         precondition((answer as? [String: Any])?["error"] as? String == "The 'downloads' permission is required to use downloads.download")
     }
 
-    /// blobReadWhereItWasMade (ruling R41): a `blob:` URL the caller could not read comes without bytes, and Nook reads it in
-    /// the extension's pages it hosts, in their order, the first that can. This is the real caller's sequence: `download`
-    /// answers a number once the bytes are in, `search` right after says `complete`, and onChanged follows the answer. A URL
-    /// no page can read, or one revoked since, is Chrome's `Invalid URL`.
+    /// blobReadWhereItWasMade (ruling R41): a `blob:` URL another context made comes without bytes, and Nook reads it in the
+    /// extension's pages it hosts, in their order, from the Blob the shim keeps in the page that made it: no fetch, which a
+    /// CSP like Claude 1.0.109's forbids. This is the real caller's sequence: `download` answers a number once the bytes
+    /// are in, `search` right after says `complete`, and onChanged follows the answer. A URL no page made, or one revoked
+    /// since, is Chrome's `Invalid URL`.
     @MainActor
     static func blobReadWhereItWasMade() {
         let h = DownloadsHarness()
@@ -1623,15 +1625,26 @@ struct ExtensionCompatBridgeCheck {
         }
         func page(_ origin: String, _ script: String) -> WKWebView {
             let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 200, height: 200), configuration: WKWebViewConfiguration())
-            view.loadHTMLString("<script>\(script); window.ready = true</script>", baseURL: URL(string: origin)!)
+            // Claude 1.0.109's connect-src, which names neither blob: nor data:.
+            let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self' 'unsafe-inline'; connect-src 'self'\">"
+            view.loadHTMLString(csp + "<script>\(script); window.ready = true</script>", baseURL: URL(string: origin)!)
             let end = Date() + 10
             while evaluate(view, "window.ready === true") as? Bool != true && Date() < end { RunLoop.main.run(until: Date() + 0.05) }
             return view
         }
         // The offscreen document encodes the GIF and makes the URL. A page of another origin cannot read it, and is asked first.
-        let maker = page("https://maker.test/", "window.made = URL.createObjectURL(new Blob(['GIF89a made'], { type: 'image/gif' }))")
+        // As the shim keeps it: the Blob under its URL, in __nookCompat.blobs.
+        let maker = page("https://maker.test/", "const blob = new Blob(['GIF89a made'], { type: 'image/gif' }); window.made = URL.createObjectURL(blob); " +
+                         "window.__nookCompat = []; __nookCompat.blobs = Object.create(null); __nookCompat.blobs[made] = blob")
         let other = page("https://other.test/", "")
         guard let made = evaluate(maker, "made") as? String, made.hasPrefix("blob:") else { preconditionFailure("no blob URL") }
+        // The CSP holds: the page itself cannot fetch its own blob.
+        var fetched: String?
+        maker.callAsyncJavaScript("try { await fetch(made); return 'read' } catch (e) { return 'refused' }", arguments: [:], in: nil, in: .page) {
+            fetched = (try? $0.get()) as? String ?? "no answer"
+        }
+        spin(10) { fetched != nil }
+        precondition(fetched == "refused", fetched ?? "no answer")
         h.api.pages = { [unowned h] context in context === h.context ? [other, maker] : [] }
 
         let reply = h.call("download", [["url": made, "filename": "recording-1764240000000.gif", "saveAs": false]])
@@ -1639,16 +1652,31 @@ struct ExtensionCompatBridgeCheck {
         precondition(h.log == ["answer", "downloads.onChanged"], "\(h.log)")
         precondition(h.item(id)?["state"] as? String == "complete" && h.item(id)?["mime"] as? String == "image/gif")
         precondition(h.file("recording-1764240000000.gif") == Data("GIF89a made".utf8))
-        // A data: URL without its bytes is read the same way.
-        precondition(h.download(["url": "data:image/gif;base64,R0lGODlh", "filename": "data.gif"]) != nil && h.file("data.gif") == Data("GIF89a".utf8))
 
         h.log = []
         precondition(h.failure(h.call("download", [["url": "blob:https://maker.test/00000000-0000-0000-0000-000000000000", "filename": "gone.gif"]])) == "Invalid URL")
-        _ = evaluate(maker, "URL.revokeObjectURL(made)")
+        _ = evaluate(maker, "delete __nookCompat.blobs[made]; URL.revokeObjectURL(made)")
         precondition(h.failure(h.call("download", [["url": made, "filename": "again.gif"]])) == "Invalid URL")
         h.api.pages = { _ in [] }
-        precondition(h.failure(h.call("download", [["url": "data:,x", "filename": "none.txt"]])) == "Invalid URL")
+        precondition(h.failure(h.call("download", [["url": made, "filename": "none.gif"]])) == "Invalid URL")
         precondition(h.log == ["answer", "answer", "answer"] && h.file("gone.gif") == nil && h.file("again.gif") == nil, "\(h.log)")
+    }
+
+    /// dataURLDecodedByNook: a `data:` URL comes as it is, since no context of an extension whose CSP forbids data: can fetch
+    /// one (measured), and Nook decodes it with no page to ask: base64 or percent-encoded, its type from the header. A
+    /// malformed one is `Invalid URL`. Nook's list keeps only the header, not the bytes again.
+    @MainActor
+    static func dataURLDecodedByNook() {
+        let h = DownloadsHarness()
+        defer { h.remove() }
+        guard let gif = h.download(["url": "data:image/gif;base64,R0lGODlh", "filename": "data.gif"]),
+              let text = h.download(["url": "data:,hello%20world", "filename": "data.txt"]) else { preconditionFailure("no download") }
+        precondition(h.file("data.gif") == Data("GIF89a".utf8) && h.item(gif)?["mime"] as? String == "image/gif")
+        precondition(h.file("data.txt") == Data("hello world".utf8) && h.item(text)?["mime"] as? String == "")
+        precondition(h.item(gif)?["url"] as? String == "data:image/gif;base64,R0lGODlh" && h.item(gif)?["state"] as? String == "complete")
+        precondition(h.saved.map(\.source) == ["data:image/gif;base64,", "data:,"], "\(h.saved.map(\.source))")
+        precondition(h.failure(h.call("download", [["url": "data:;base64,@@@", "filename": "bad.txt"]])) == "Invalid URL")
+        precondition(h.failure(h.call("download", [["url": "data:nonsense", "filename": "bad.txt"]])) == "Invalid URL" && h.file("bad.txt") == nil)
     }
 
     /// largeDownload: a GIF of tens of megabytes crosses as base64 and lands whole.

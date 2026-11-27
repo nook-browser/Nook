@@ -4,10 +4,11 @@
 //  Nook
 //
 //  `chrome.downloads`, the part an export needs: `download` saves a file in the Downloads folder, `search` lists what the
-//  extension saved, and `onChanged` says when each is done. The shim reads a `blob:` or `data:` URL where it is called and
-//  sends the bytes; one it could not read is read in the extension's pages Nook hosts, where it was made (ruling R41), and
-//  an `http(s)` URL is fetched with the cookies of the extension set's profile. Each extension sees only its own downloads,
-//  kept in memory for the run. Foundation and WebKit only, so the bridge's check compiles this file as it is.
+//  extension saved, and `onChanged` says when each is done. The shim sends the bytes of a blob the calling page made; any
+//  other `blob:` URL is read in the extension's page Nook hosts that made it (ruling R41), from the Blob the shim keeps
+//  there, since the extension's CSP may forbid fetching it. Nook decodes a `data:` URL, and fetches an `http(s)` URL with
+//  the cookies of the extension set's profile. Each extension sees only its own downloads, kept in memory for the run.
+//  Foundation and WebKit only, so the bridge's check compiles this file as it is.
 //
 
 import Foundation
@@ -22,7 +23,7 @@ final class ExtensionCompatDownloads: NSObject, ExtensionCompatAPI, WKNavigation
     var emit: (_ event: String, _ arguments: [Any], _ context: WKWebExtensionContext) -> Void
     /// Where files go: the folder Nook's own downloads use.
     var folder: () -> URL? = { FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first }
-    /// The extension's pages Nook hosts, the offscreen document first: one of them made a `blob:` URL the caller could not read.
+    /// The extension's pages Nook hosts, the offscreen document first: one of them made a `blob:` URL another context downloads.
     var pages: (WKWebExtensionContext) -> [WKWebView] = { _ in [] }
     /// A web view in no window with the cookies of the extension set's profile, for an `http(s)` URL.
     var profileView: () -> WKWebView? = { nil }
@@ -153,7 +154,15 @@ final class ExtensionCompatDownloads: NSObject, ExtensionCompatAPI, WKNavigation
             guard let data = Data(base64Encoded: encoded) else { return reply(.failure(ExtensionCompatError("Invalid URL"))) }
             return save(data, mime: options["mime"] as? String ?? "", from: address, as: name, in: folder, for: context, reply: reply)
         }
-        if scheme == "blob" || scheme == "data" {
+        if scheme == "data" {
+            // No context of an extension whose CSP forbids data: can fetch one (measured), so Nook decodes it.
+            guard let data = URL(string: address).flatMap({ try? Data(contentsOf: $0) }) else {
+                return reply(.failure(ExtensionCompatError("Invalid URL")))
+            }
+            let mime = String(address.dropFirst(5).prefix { $0 != ";" && $0 != "," })
+            return save(data, mime: mime, from: address, as: name, in: folder, for: context, reply: reply)
+        }
+        if scheme == "blob" {
             return Self.read(address, in: pages(context)) { [weak self] found in
                 guard let self, let found else { return reply(.failure(ExtensionCompatError("Invalid URL"))) }
                 self.save(found.data, mime: found.mime, from: address, as: name, in: folder, for: context, reply: reply)
@@ -201,7 +210,9 @@ final class ExtensionCompatDownloads: NSObject, ExtensionCompatAPI, WKNavigation
         item.end = Date()
         item.transfer = nil
         item.view = nil
-        if state == "complete" { saved?(URL(fileURLWithPath: item.path), URL(string: item.url), item.received) }
+        // A data: URL is its bytes: the list keeps its header only.
+        let source = item.url.lowercased().hasPrefix("data:") ? String(item.url.prefix { $0 != "," }) + "," : item.url
+        if state == "complete" { saved?(URL(fileURLWithPath: item.path), URL(string: source), item.received) }
     }
 
     /// onChanged, to every context of the extension that listens.
@@ -224,7 +235,7 @@ final class ExtensionCompatDownloads: NSObject, ExtensionCompatAPI, WKNavigation
 
     // MARK: - Reading where the URL was made
 
-    /// Reads a `blob:` or `data:` URL in the first of `views` that can, in order: a blob is readable near the page that made it.
+    /// Reads a `blob:` URL in the first of `views` that made it, in order.
     static func read(_ address: String, in views: [WKWebView], done: @escaping ((data: Data, mime: String)?) -> Void) {
         guard let view = views.first else { return done(nil) }
         view.callAsyncJavaScript(reader, arguments: ["url": address], in: nil, in: .page) { result in
@@ -236,13 +247,14 @@ final class ExtensionCompatDownloads: NSObject, ExtensionCompatAPI, WKNavigation
         }
     }
 
-    /// Runs in the page: the URL's type and its bytes as base64, in slices, since fromCharCode takes only so many arguments.
+    /// Runs in the page: the Blob the shim kept for the URL, its type and its bytes as base64, in slices, since fromCharCode
+    /// takes only so many arguments. No fetch: the page's CSP may forbid blob: (Claude 1.0.109's does, measured).
     private static let reader = """
-        const response = await fetch(url);
-        if (!response.ok) throw new Error('unreadable');
-        const bytes = new Uint8Array(await response.arrayBuffer()), parts = [];
+        const blob = globalThis.__nookCompat && globalThis.__nookCompat.blobs && globalThis.__nookCompat.blobs[url];
+        if (!blob) throw new Error('not made here');
+        const bytes = new Uint8Array(await blob.arrayBuffer()), parts = [];
         for (let i = 0; i < bytes.length; i += 0x8000) parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)));
-        return [response.headers.get('Content-Type') || '', btoa(parts.join(''))];
+        return [blob.type, btoa(parts.join(''))];
         """
 
     // MARK: - WKNavigationDelegate and WKDownloadDelegate

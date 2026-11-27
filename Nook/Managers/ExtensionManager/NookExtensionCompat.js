@@ -616,7 +616,7 @@
     if (root.debugger && root.tabs && T.bridged.debugger && declared.indexOf('debugger') >= 0) Object.assign(root.debugger, debuggerAPI(root));
     // Nook keeps the extension's tab groups, and the shim shows them where Chrome does.
     if (root.tabGroups && root.tabs && T.bridged.tabGroups && declared.indexOf('tabGroups') >= 0) tabGroupsAPI(root);
-    // Nook saves the file; the shim reads a blob: or data: URL where the extension calls.
+    // Nook saves the file; the shim reads a blob the calling page made.
     if (root.downloads && T.bridged.downloads && declared.indexOf('downloads') >= 0) downloadsAPI(root, T.bridged.downloads);
     Object.keys(T.bridgedEvents).forEach(function (path) {
       if (declared.indexOf(T.bridgedEvents[path]) >= 0) add(root, path, function () { return tabEvent(root, path); });
@@ -978,35 +978,46 @@
   }
 
   // chrome.downloads, the part an export needs: download, search and onChanged reach Nook, every other member is the
-  // generic stub. Claude 1.0.109's offscreen document makes its GIF a blob: URL, and its worker or side panel downloads it
-  // (measured). The bytes are read where the extension calls and cross once, as base64; a URL this context cannot read
-  // goes to Nook as it is, and Nook reads it in the pages it hosts, where it was made (ruling R41). Nook fetches http(s).
+  // generic stub. Claude 1.0.109's offscreen document makes its GIF a blob: URL, and its worker downloads it (measured).
+  // No context of that extension can fetch a blob: or data: URL: its CSP's connect-src names neither (measured in Nook,
+  // the offscreen document's own blob included). So a blob the calling page made is read here, from the Blob itself;
+  // any other URL goes as it is, and Nook reads the blob in the page it hosts that made it (ruling R41), decodes a data:
+  // URL and fetches http(s).
   function downloadsAPI(root, def) {
     var downloads = root.downloads;
     def.functions.forEach(function (f) { if (f !== 'download' && f !== 'search') downloads[f] = stubFunction(f); });
     def.events.forEach(function (e) { if (e !== 'onChanged') downloads[e] = inertEvent(); });
     downloads.download = function (options) {
       var asked = Object.assign({}, options);
-      var url = asked.url = asked.url === undefined ? '' : String(asked.url);
-      var read = !/^(blob|data):/i.test(url) ? Promise.resolve() : readURL(url).then(function (found) {
-        asked.data = found.data;
-        asked.mime = found.mime;
-        // The bytes cross once: a data: URL keeps only its header.
-        if (/^data:/i.test(url)) asked.url = url.slice(0, url.indexOf(',') + 1);
+      var url = asked.url = asked.url === undefined ? '' : String(asked.url), blob = blobs[url];
+      var read = !blob ? Promise.resolve() : blob.arrayBuffer().then(function (buffer) {
+        asked.data = base64(new Uint8Array(buffer));
+        asked.mime = blob.type;
       }, function () {});
       return settle(root, arguments, read.then(function () { return native('downloads', 'download', [asked]); }));
     };
   }
-  // A URL's bytes as base64, with their type. In slices: fromCharCode takes only so many arguments.
-  function readURL(url) {
-    return Promise.resolve().then(function () { return g.fetch(url); }).then(function (response) {
-      if (!response.ok) throw new Error(url + ' could not be read');
-      return response.arrayBuffer().then(function (buffer) {
-        var bytes = new Uint8Array(buffer), parts = [];
-        for (var i = 0; i < bytes.length; i += 0x8000) parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)));
-        return { data: g.btoa(parts.join('')), mime: response.headers.get('Content-Type') || '' };
-      });
-    });
+  // In slices: fromCharCode takes only so many arguments.
+  function base64(bytes) {
+    var parts = [];
+    for (var i = 0; i < bytes.length; i += 0x8000) parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)));
+    return g.btoa(parts.join(''));
+  }
+  // The Blobs this page made, by URL, until revoked: Nook's reader finds them here, under __nookCompat.blobs.
+  var blobs = keep.blobs = Object.create(null);
+  function blobURLs() {
+    var U = g.URL, create = U && U.createObjectURL, revoke = U && U.revokeObjectURL;
+    // A worker has no createObjectURL.
+    if (!inExtensionOrigin || typeof create !== 'function' || (g.chrome.runtime.getManifest().permissions || []).indexOf('downloads') < 0) return;
+    U.createObjectURL = function (object) {
+      var url = create.apply(U, arguments);
+      if (typeof g.Blob === 'function' && object instanceof g.Blob) blobs[url] = object;
+      return url;
+    };
+    U.revokeObjectURL = function (url) {
+      delete blobs[url];
+      return revoke.apply(U, arguments);
+    };
   }
 
   // A build told it runs in Chrome or Edge opens its new tabs at the browser's new-tab address (Claude 1.0.109 opens its
@@ -1658,7 +1669,7 @@
   }
 
   // Each part stands alone: a failure in one must never stop the extension's own code from loading.
-  [identity, globals, imports].forEach(function (part) { try { part(); } catch (e) {} });
+  [identity, globals, imports, blobURLs].forEach(function (part) { try { part(); } catch (e) {} });
   var roots = g.browser && g.browser !== g.chrome ? [g.chrome, g.browser] : [g.chrome];
   roots.forEach(function (root) {
     // newTabs after surface: tabGroups keeps WebKit's own tabs.get, from before the per-tab pass newTabs adds. external
