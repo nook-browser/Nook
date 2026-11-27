@@ -333,6 +333,7 @@ extension ExtensionManager {
               let spaceID = window.spaceID
         else {
             if let itemID = openTabOutOfSight(url) {
+                if !configuration.shouldBeActive { loadAtOnce(itemID) }
                 completionHandler(adapter(for: itemID), nil)
             } else {
                 completionHandler(nil, Self.noWindowError())
@@ -346,9 +347,16 @@ extension ExtensionManager {
             completionHandler(nil, NSError(domain: "ExtensionManager", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not open tab"]))
             return
         }
+        if !configuration.shouldBeActive { loadAtOnce(itemID) }
         if configuration.shouldBeMuted { bm.tabs.session(for: itemID)?.setMuted(true) }
         Self.logger.info("Extension opened tab \(url.absoluteString, privacy: .public)")
         completionHandler(adapter(for: itemID), nil)
+    }
+
+    /// A tab opened behind the one in front loads now, as in Chrome: until it does, it reports itself loaded while
+    /// scripts and frames cannot reach it.
+    private func loadAtOnce(_ itemID: UUID) {
+        browserManagerRef?.tabs.ensureSession(for: itemID)?.loadWebViewIfNeeded()
     }
 
     /// Opens one tab for an extension. When the URL is one of its own pages, `PageSession` builds
