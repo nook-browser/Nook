@@ -349,6 +349,21 @@ struct DebuggerProtocolCheck {
         precondition(upTook < 1, "the key-up after a busy key-down answered after \(upTook) s")
         let keys = await evaluated("removeEventListener('keydown', busy, true), busyKeys", web) as? Int
         precondition(keys == 1, "after a busy key-down the page counted \(keys ?? -1) keys")
+
+        // A key with editing commands to a busy page answers within the same bound and carries out none of them: the page
+        // could not say in time whether it cancelled the key. The next command still works.
+        await field("busy", web)
+        await js("busyKeys = 0; addEventListener('keydown', busy, true)", web)
+        let commandSent = Date()
+        _ = await cdp("Input.dispatchKeyEvent", ["type": "keyDown", "key": "a", "code": "KeyA", "text": "a", "modifiers": 4,
+                                                 "commands": ["selectAll"]], web)
+        let commandTook = Date().timeIntervalSince(commandSent)
+        precondition(commandTook < 1, "a key with commands to a busy page answered after \(commandTook) s")
+        _ = await cdp("Input.dispatchKeyEvent", ["type": "keyUp", "key": "a", "code": "KeyA", "modifiers": 4], web)
+        let busyCount = await evaluated("removeEventListener('keydown', busy, true), busyKeys", web) as? Int
+        try? await Task.sleep(for: .milliseconds(300))
+        let state = await fieldState(web)
+        precondition(busyCount == 1 && state == "busy|4-4", "a busy page's key carried out its commands: \(state), \(busyCount ?? -1) keys")
     }
 
     /// The field holding `value`, focused, its caret at `caret` (the end by default), and the page's log empty.

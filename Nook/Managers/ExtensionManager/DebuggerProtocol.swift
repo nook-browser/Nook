@@ -56,7 +56,12 @@ enum DebuggerProtocol {
             case "Page.getFrameTree": return try await frameTree(view)
             case "Runtime.evaluate": return try await evaluate(params, view)
             case "Input.dispatchMouseEvent": try await mouse(params, view); await waitUntilHandled(view)
-            case "Input.dispatchKeyEvent": let commands = try key(params, view); await waitUntilHandled(view); await carryOut(commands, view)
+            case "Input.dispatchKeyEvent":
+                let commands = try key(params, view)
+                // The same round trip and bound say whether the page let the key-down through, for its commands.
+                if await waitUntilHandled(view, reading: commands.isEmpty ? "" : "return !!window.nookKeyDown && !nookKeyDown.defaultPrevented") {
+                    carryOut(commands, view)
+                }
             case "Input.insertText": view.insertText(params["text"] as? String ?? "")
             case "Page.enable", "Runtime.enable", "Network.enable", "Network.disable", "Network.setBypassServiceWorker",
                  "Page.startScreencast", "Page.stopScreencast", "Input.cancelDragging", "Emulation.setFocusEmulationEnabled":
@@ -266,8 +271,8 @@ enum DebuggerProtocol {
         let commands = editingCommands(params["commands"], for: event)
         // Sent before the key, so the page listens by the time the key arrives.
         if !commands.isEmpty {
-            view.evaluateJavaScript("window.nookKeyDown = null; addEventListener('keydown', e => { window.nookKeyDown = e }, {capture: true, once: true}); 0",
-                                    in: nil, in: world)
+            view.callAsyncJavaScript(watchKeyDown, arguments: ["code": params["code"] as? String ?? "", "key": params["key"] as? String ?? "",
+                                                               "bits": params["modifiers"] as? Int ?? 0], in: nil, in: world)
         }
         sentKeys = sentKeys.suffix(15) + [event]
         view.keyDown(with: event)
@@ -287,7 +292,7 @@ enum DebuggerProtocol {
     /// `noop:` alone (the Cmd-letter shortcuts). Measured: every other key the extension sends commands for is bound, and
     /// WebKit already runs its command once.
     private static func editingCommands(_ names: Any?, for event: NSEvent) -> [Selector] {
-        let actions = (names as? [Any] ?? []).compactMap { ($0 as? String).flatMap { editingActions[$0] } }
+        let actions = (names as? [Any] ?? []).prefix(16).compactMap { ($0 as? String).flatMap { editingActions[$0] } }
         guard !actions.isEmpty else { return [] }
         let bindings = Bindings(frame: .zero)
         bindings.interpretKeyEvents([event])
@@ -301,25 +306,40 @@ enum DebuggerProtocol {
         override func insertText(_ insertString: Any) { commands.append("insertText:") }
     }
 
-    /// Carries out the commands through the view's own actions of those names, in order, unless the page cancelled the
-    /// key-down; the page has handled it by now. A key-down that never reached it within the bound carries out none.
-    private static func carryOut(_ commands: [Selector], _ view: WKWebView) async {
-        guard !commands.isEmpty else { return }
-        let handled = try? await view.callAsyncJavaScript("return nookKeyDown ? !nookKeyDown.defaultPrevented : false", contentWorld: world)
-        guard handled as? Bool == true else { return }
+    /// Records the client's key-down as the page dispatches it: the next one with its code, key and modifiers, so a key
+    /// still queued from before is not taken for it. Whether the page cancelled it is read once the page has handled it.
+    /// shortcut: the main frame's key-downs only; with the focus in a frame none is seen, and the commands are skipped.
+    private static let watchKeyDown = #"""
+        if (window.nookKeyDownWatch) removeEventListener('keydown', nookKeyDownWatch, true);
+        window.nookKeyDown = null;
+        window.nookKeyDownWatch = e => {
+          if ((code && e.code !== code) || (key && e.key !== key) || e.altKey !== !!(bits & 1) || e.ctrlKey !== !!(bits & 2)
+              || e.metaKey !== !!(bits & 4) || e.shiftKey !== !!(bits & 8)) return;
+          removeEventListener('keydown', nookKeyDownWatch, true);
+          window.nookKeyDown = e;
+        };
+        addEventListener('keydown', nookKeyDownWatch, true);
+        """#
+
+    /// Carries out the commands through the view's own actions of those names, in order.
+    private static func carryOut(_ commands: [Selector], _ view: WKWebView) {
         for command in commands where view.responds(to: command) { _ = view.perform(command, with: nil) }
     }
 
     /// Returns once the page has handled the key or mouse-button event just handed to the view (see the header), or after
     /// 500 ms, past which the next command follows only the event being handled, not those queued behind it. A wheel is
     /// best effort: measured, its listeners have run but its scroll may land later. WebKit runs public evaluations as a
-    /// user gesture only while the script runs (measured), so this empty one gives the document no activation.
-    private static func waitUntilHandled(_ view: WKWebView) async {
-        let (answered, done) = AsyncStream.makeStream(of: Void.self)
-        view.callAsyncJavaScript("", arguments: [:], in: nil, in: world) { _ in done.finish() }
+    /// user gesture only while the script runs (measured), so this one, empty or a read, gives the document no activation.
+    /// True only when `script` answered true within the bound.
+    @discardableResult
+    private static func waitUntilHandled(_ view: WKWebView, reading script: String = "") async -> Bool {
+        let (answered, done) = AsyncStream.makeStream(of: Bool.self)
+        view.callAsyncJavaScript(script, arguments: [:], in: nil, in: world) { done.yield((try? $0.get()) as? Bool == true); done.finish() }
         let bound = Task { try? await Task.sleep(for: .milliseconds(500)); done.finish() }
-        for await _ in answered {}
+        var value = false
+        for await answer in answered { value = answer }
         bound.cancel()
+        return value
     }
 
     /// The Mac key code and unmodified character of a DOM `code` or `key`.
