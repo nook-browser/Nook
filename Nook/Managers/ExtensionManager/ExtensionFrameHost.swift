@@ -145,7 +145,13 @@ final class ExtensionFrameHost {
       var q = new URLSearchParams(location.search), frame = document.createElement('iframe'), ports = {}, made = 0;
       if (!nook || !q.get('src')) return;
       function send(m) { try { nook.postMessage(m); } catch (e) {} }
-      function json(v) { try { return JSON.stringify(v); } catch (e) { return undefined; } }
+      // A message JSON cannot carry is dropped with one warning that names its type, as the panel's side does.
+      function json(v) {
+        try { var d = JSON.stringify(v); if (d !== undefined) return d; } catch (e) {}
+        console.warn('Nook: a message from the hosted frame cannot cross as JSON and was dropped: ' +
+          (v && typeof v === 'object' && typeof v.type === 'string' ? v.type : typeof v));
+        return undefined;
+      }
       function relay(port, key) {
         ports[key] = port;
         port.onmessage = function (e) { var d = json(e.data); if (d !== undefined) send({ op: 'port', key: key, data: d }); };

@@ -1797,11 +1797,17 @@
     function originOf(url) { try { var o = new URL(url).origin; return o && o !== 'null' ? o : null; } catch (e) { return null; } }
     function normal(url) { try { var u = new URL(url); u.hash = ''; return u.href; } catch (e) { return null; } }
     function px(v) { return parseFloat(v) || 0; }
+    // A message JSON cannot carry is dropped with one warning that names its type; nothing throws into the extension.
+    function dropped(message) {
+      var type = message && typeof message === 'object' && typeof message.type === 'string' ? message.type : typeof message;
+      console.warn('Nook: a message to the hosted frame cannot cross as JSON and was dropped: ' + type);
+    }
     function relay(h, port, key) {
       h.ports[key] = port;
       port.onmessage = function (e) {
         var d = json(e.data);
-        if (d !== undefined && hosted === h) send({ op: 'port', token: h.token, key: key, data: d });
+        if (d === undefined) return dropped(e.data);
+        if (hosted === h) send({ op: 'port', token: h.token, key: key, data: d });
       };
     }
     // The frame's content box in CSS pixels of the viewport; hidden when it takes no room, gone once it left the page.
@@ -1874,10 +1880,7 @@
         target = target === undefined ? '/' : String(target);
         if (hosted !== h || (target !== '*' && originOf(target) !== h.origin)) return;
         var data = json(message);
-        if (data === undefined) {
-          var type = message && typeof message === 'object' && typeof message.type === 'string' ? message.type : typeof message;
-          return console.warn('Nook: a message to the hosted frame cannot cross as JSON and was dropped: ' + type);
-        }
+        if (data === undefined) return dropped(message);
         var keys = [];
         (Array.isArray(transfer) ? transfer : []).forEach(function (port) {
           if (!port || typeof port.postMessage !== 'function') return;

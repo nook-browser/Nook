@@ -2249,6 +2249,10 @@ assert.deepEqual(panelPage.warned, ['Nook: a message to the hosted frame cannot 
                                     'Nook: a message to the hosted frame cannot cross as JSON and was dropped: bigint']);
 panelPage.run(`frameWindow.postMessage({ type: 'AFTER' }, '*')`);
 assert.deepEqual(ops(panelPage, 'post').slice(postsBefore).map(m => m.data), ['{"type":"AFTER"}']);
+// The same on a port.
+panelPage.run(`{ const cycle = { type: 'PORT_CYCLE' }; cycle.self = cycle; pipe.port1.postMessage(cycle); }`);
+await pause(20);
+assert.equal(panelPage.warned.at(-1), 'Nook: a message to the hosted frame cannot cross as JSON and was dropped: PORT_CYCLE');
 
 // Nook could not show the frame after all: the page has its frame back, and a host request binds it again.
 const takenBack = framePage();
