@@ -2677,12 +2677,15 @@ struct ExtensionCompatBridgeCheck {
     }
 
     /// hostedFrameQueryEncodesPlus: the wrapper page reads its query with URLSearchParams, where a bare `+` is a space; each
-    /// value comes back as given, `+`, `&`, `=` and `#` included, and an attribute of another kind or too long is left out.
+    /// value comes back as given, `+`, `&`, `=` and `#` included, and an attribute of another kind or too long is left out,
+    /// but for `sandbox`: one the wrapper cannot pass on gives no query, so the frame is not hosted rather than unsandboxed.
     @MainActor
     static func hostedFrameQueryEncodesPlus() {
+        typealias P = ExtensionCompatSidePanel
         let address = URL(string: "https://claude.ai/cic/new?q=a+b&x=1#top")!
-        guard let query = ExtensionCompatSidePanel.hostedFrameQuery(address, attributes: [
-            "allow": "clipboard-read; microphone", "name": "a+b=c&d", "sandbox": 42, "referrerpolicy": String(repeating: "x", count: 5000),
+        guard let query = P.hostedFrameQuery(address, attributes: [
+            "allow": "clipboard-read; microphone", "name": "a+b=c&d", "sandbox": "allow-scripts allow-same-origin",
+            "referrerpolicy": String(repeating: "x", count: 5000),
         ]) else { preconditionFailure("no query") }
         precondition(!query.contains("+"), query)
         // As URLSearchParams reads it: '+' is a space, then percent-decoding.
@@ -2691,7 +2694,13 @@ struct ExtensionCompatBridgeCheck {
             let parts = pair.split(separator: "=", maxSplits: 1).map { $0.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? "" }
             read[parts[0]] = parts.count > 1 ? parts[1] : ""
         }
-        precondition(read == ["src": address.absoluteString, "allow": "clipboard-read; microphone", "name": "a+b=c&d"], "\(read)")
+        precondition(read == ["src": address.absoluteString, "allow": "clipboard-read; microphone", "name": "a+b=c&d",
+                              "sandbox": "allow-scripts allow-same-origin"], "\(read)")
+        precondition(P.hostedFrameQuery(address, attributes: ["sandbox": 42]) == nil, "a sandbox of another kind was dropped")
+        precondition(P.hostedFrameQuery(address, attributes: ["sandbox": "allow-scripts" + String(repeating: " ", count: 4100)]) == nil,
+                     "a sandbox too long was dropped")
+        precondition(P.hostedFrameQuery(address, attributes: ["sandbox": String(repeating: "x", count: 4096)]) != nil)
+        precondition(P.hostedFrameQuery(address, attributes: ["allow": 42, "name": String(repeating: "x", count: 4097)]) != nil)
     }
 
     /// hostedFrameOriginIsOneOfTheSites: a message from the framed page is passed on only with an origin that page can

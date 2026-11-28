@@ -231,17 +231,19 @@ final class ExtensionFrameHost {
         private var ready = false, loaded = false, shown = false, ended = false
         private var queued: [[String: Any]] = []
 
-        /// Nil for an address that is not one of `hosts` over https, or when the companion has no configuration.
+        /// Nil for an address that is not one of `hosts` over https, for a `sandbox` the wrapper cannot pass on, or when the
+        /// companion has no configuration.
         init?(_ address: URL, hosts: [(host: String, subdomains: Bool)], attributes: [String: Any], token: String,
               context: WKWebExtensionContext, companion: WKWebExtensionContext, over panelView: WKWebView,
               sawTab: @escaping (UUID, WKWebExtensionContext) -> Void) {
             // The wrapper frames what is in its address: only an address of the extension's own sites goes there.
             guard address.scheme == "https", let host = address.host, ExtensionCompatSiteCookies.covers(host, hosts),
+                  let query = ExtensionCompatSidePanel.hostedFrameQuery(address, attributes: attributes),
                   let configuration = companion.webViewConfiguration,
                   var components = URLComponents(url: companion.baseURL.appendingPathComponent(ExtensionFrameHost.wrapperFile),
                                                  resolvingAgainstBaseURL: false)
             else { return nil }
-            components.percentEncodedQuery = ExtensionCompatSidePanel.hostedFrameQuery(address, attributes: attributes)
+            components.percentEncodedQuery = query
             guard let wrapper = components.url else { return nil }
             // Handlers are keyed by name, so the view gets a controller of its own, as the panel's does.
             configuration.userContentController = WKUserContentController()

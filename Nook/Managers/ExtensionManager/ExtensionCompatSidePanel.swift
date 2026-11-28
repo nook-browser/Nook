@@ -96,13 +96,14 @@ final class ExtensionCompatSidePanel: ExtensionCompatAPI {
     nonisolated static let largest: CGFloat = 32_768
 
     /// The query of the frame host's wrapper page: the address and the frame's attributes, each a parameter. A `+` is
-    /// encoded, since the page reads its query with `URLSearchParams`, which takes a bare `+` for a space.
+    /// encoded, since the page reads its query with `URLSearchParams`, which takes a bare `+` for a space. An attribute
+    /// that is no string within the limit is left out, but a `sandbox` gives no query: left out, the frame would have none.
     nonisolated static func hostedFrameQuery(_ address: URL, attributes: [String: Any]) -> String? {
+        func usable(_ key: String) -> String? { (attributes[key] as? String).flatMap { $0.utf16.count <= 4096 ? $0 : nil } }
+        if attributes["sandbox"] != nil, usable("sandbox") == nil { return nil }
         var components = URLComponents()
         components.queryItems = [URLQueryItem(name: "src", value: address.absoluteString)]
-            + ["allow", "sandbox", "referrerpolicy", "name"].compactMap { key in
-                (attributes[key] as? String).flatMap { $0.utf16.count <= 4096 ? URLQueryItem(name: key, value: $0) : nil }
-            }
+            + ["allow", "sandbox", "referrerpolicy", "name"].compactMap { key in usable(key).map { URLQueryItem(name: key, value: $0) } }
         return components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
     }
 
