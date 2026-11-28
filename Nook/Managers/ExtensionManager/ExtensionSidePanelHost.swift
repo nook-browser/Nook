@@ -46,6 +46,8 @@ final class ExtensionSidePanelHost {
         fileprivate var reloadedAt: Date?
         /// A crash reported and not yet handled: both views of the process report it in one turn.
         fileprivate var crashPending = false
+        /// The page is loading again after a crash: if that load fails, nothing is left to show.
+        fileprivate var recovering = false
         /// Counts the documents the page has committed: a host request answers for the document that made it.
         fileprivate var documents = 0
         /// Where the panel's keys go: the hosted frame when the person is typing there.
@@ -115,6 +117,12 @@ final class ExtensionSidePanelHost {
             self?.endHosted(panel)
         }
         panel.delegate.processGone = { [weak self, weak panel] in if let panel { self?.processGone(panel) } }
+        panel.delegate.finished = { [weak panel] in panel?.recovering = false }
+        // A reload after a crash that fails leaves a blank page: the panel closes instead.
+        panel.delegate.failed = { [weak self, weak panel] in
+            guard let self, let panel, panel.recovering else { return }
+            self.close(panel)
+        }
         // A store build's own site in a frame is shown by the frame host (Task 19, E23, E24). Its handler is there from the
         // page's start: the shim takes part only where it finds it.
         let frameHosts = manager.frameHost.hosts(for: context)
@@ -200,6 +208,7 @@ final class ExtensionSidePanelHost {
             if let at = panel.reloadedAt, now.timeIntervalSince(at) < 30 { return self.close(panel) }
             guard let home = panel.delegate.home else { return self.close(panel) }
             panel.reloadedAt = now
+            panel.recovering = true
             panel.view.load(URLRequest(url: home))
         }
     }
@@ -371,6 +380,9 @@ private final class PanelDelegate: PopupUIDelegate, WKNavigationDelegate {
     var hostFrame: ((URL, @escaping (WKNavigationActionPolicy) -> Void) -> Void)?
     /// The main frame committed another document.
     var committed: (() -> Void)?
+    /// The main frame's load finished, or failed.
+    var finished: (() -> Void)?
+    var failed: (() -> Void)?
     var processGone: (() -> Void)?
     /// The page the panel opened, whose origin its main frame keeps.
     var home: URL?
@@ -378,6 +390,12 @@ private final class PanelDelegate: PopupUIDelegate, WKNavigationDelegate {
     func webViewDidClose(_ webView: WKWebView) { closed?() }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { committed?() }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finished?() }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed?() }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed?() }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { processGone?() }
 
