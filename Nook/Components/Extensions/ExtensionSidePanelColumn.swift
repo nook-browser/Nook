@@ -38,7 +38,9 @@ struct ExtensionSidePanelColumn: View {
         let onRight = nookSettings.sidebarPosition == .left
 
         VStack(spacing: 0) {
+            // One header per panel: another panel in this column starts without the last one's page colour.
             PanelHeader(panel: panel, cornerRadius: radius, inset: inset)
+                .id(panel.documentId)
             PanelPage(panel: panel, cornerRadius: radius)
         }
         .nookWebPageShadow(in: NookDesign.Radius.shape(radius), enabled: bordered)
@@ -87,6 +89,8 @@ private struct PanelHeader: View {
                     .resizable()
                     .interpolation(.high)
                     .frame(width: favicon.width, height: favicon.height)
+                    // The name beside it says the same.
+                    .accessibilityHidden(true)
             }
             Text(panel.context?.webExtension.displayName ?? "")
                 .font(NookDesign.Font.body)
