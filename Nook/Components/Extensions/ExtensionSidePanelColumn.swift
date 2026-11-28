@@ -34,31 +34,89 @@ struct ExtensionSidePanelColumn: View {
     var body: some View {
         let bordered = !nookSettings.hideWebContentBorder
         let radius = bordered ? NookDesign.Radius.page : 0
+        let inset = bordered ? NookDesign.Chrome.pageInset : 0
         let onRight = nookSettings.sidebarPosition == .left
 
-        PanelPage(panel: panel, cornerRadius: radius)
-            .nookWebPageShadow(in: NookDesign.Radius.shape(radius), enabled: bordered)
-            // In a narrow window the page gives way first, down to its least width, then the panel.
-            .frame(minWidth: 0, maxWidth: width)
-            // Top and bottom where the page card's are, and the page's gap on either side.
-            .padding(bordered ? NookDesign.Chrome.pageInset : 0)
-            .overlay(alignment: onRight ? .leading : .trailing) {
-                PanelResizeHandle(width: width, growsLeftward: onRight) { width, done in
-                    windowState.sidePanelWidths[panel.extensionID] = width
-                    guard done else { return }
-                    var remembered = UserDefaults.standard.dictionary(forKey: Self.rememberedKey) ?? [:]
-                    remembered[panel.extensionID] = Double(width)
-                    UserDefaults.standard.set(remembered, forKey: Self.rememberedKey)
-                }
-                .frame(width: NookDesign.Chrome.pageInset)
+        VStack(spacing: 0) {
+            PanelHeader(panel: panel, cornerRadius: radius, inset: inset)
+            PanelPage(panel: panel, cornerRadius: radius)
+        }
+        .nookWebPageShadow(in: NookDesign.Radius.shape(radius), enabled: bordered)
+        // In a narrow window the page gives way first, down to its least width, then the panel.
+        .frame(minWidth: 0, maxWidth: width)
+        // Top and bottom where the page card's are, and the page's gap on either side.
+        .padding(inset)
+        .overlay(alignment: onRight ? .leading : .trailing) {
+            PanelResizeHandle(width: width, growsLeftward: onRight) { width, done in
+                windowState.sidePanelWidths[panel.extensionID] = width
+                guard done else { return }
+                var remembered = UserDefaults.standard.dictionary(forKey: Self.rememberedKey) ?? [:]
+                remembered[panel.extensionID] = Double(width)
+                UserDefaults.standard.set(remembered, forKey: Self.rememberedKey)
             }
-            .layoutPriority(1)
-            .transition(.move(edge: onRight ? .trailing : .leading).combined(with: .opacity))
+            .frame(width: NookDesign.Chrome.pageInset)
+        }
+        .layoutPriority(1)
+        .transition(.move(edge: onRight ? .trailing : .leading).combined(with: .opacity))
+    }
+}
+
+/// The top of the card, as Chrome's side panel has: the extension's icon and name, and Close. Its colour is the page's,
+/// as the top bar's is, so the card reads as one piece.
+private struct PanelHeader: View {
+    let panel: ExtensionSidePanelHost.Panel
+    let cornerRadius: CGFloat
+    /// How far the card sits from the window's top and sides.
+    let inset: CGFloat
+    @Environment(BrowserWindowState.self) private var windowState
+    @Environment(\.nookSettings) private var nookSettings
+    @EnvironmentObject private var hoverManager: HoverSidebarManager
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var pageColor: NSColor?
+
+    var body: some View {
+        let topBar = nookSettings.topBarAddressView
+        // With the sidebar on the right the panel is at the window's leading edge, where the window buttons show while
+        // the sidebar does.
+        let underWindowButtons = nookSettings.sidebarPosition == .right
+            && (windowState.isSidebarVisible || hoverManager.isOverlayVisible)
+        let favicon = CGSize(width: NookDesign.Size.favicon, height: NookDesign.Size.favicon)
+        HStack(spacing: NookDesign.Spacing.md) {
+            if let icon = panel.context?.webExtension.icon(for: favicon) {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: favicon.width, height: favicon.height)
+            }
+            Text(panel.context?.webExtension.displayName ?? "")
+                .font(NookDesign.Font.body)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            Button("Close", systemImage: "xmark") { ExtensionSidePanelHost.shared.close(panel) }
+                .nookIconButtons()
+                .help("Close")
+        }
+        // The icon and the button's glyph sit as far from the card's sides as from its top. Past the window buttons the
+        // icon starts as far into the title row as the sidebar's first symbol does.
+        .padding(.leading, (underWindowButtons ? NookDesign.SidebarChrome.trafficLightsInset - inset : 0) + NookDesign.Spacing.md)
+        .padding(.trailing, NookDesign.Spacing.xxs)
+        // As tall as the page's top bar beside it; else centred on the window's title band, where the traffic lights and
+        // the sidebar's buttons are, even with the card flush with the window's top.
+        .frame(height: topBar ? TopBarMetrics.height : NookDesign.Spacing.sidebarTop - 2 * NookDesign.Chrome.pageInset)
+        .padding(.top, topBar ? 0 : NookDesign.Chrome.pageInset - inset)
+        .background(pageColor.map { Color(nsColor: $0) } ?? NookDesign.Surface.windowBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(NookDesign.Surface.hairline).frame(height: NookDesign.Size.hairlineWidth)
+        }
+        .environment(\.colorScheme, pageColor.map { $0.isPerceivedDark ? .dark : .light } ?? colorScheme)
+        .clipShape(UnevenRoundedRectangle(topLeadingRadius: cornerRadius, topTrailingRadius: cornerRadius, style: .continuous))
+        // A system colour, before the page paints, would resolve in the wrong appearance here: only the page's own counts.
+        .onReceive(panel.view.publisher(for: \.underPageBackgroundColor)) { pageColor = $0?.type == .componentBased ? $0 : nil }
     }
 }
 
 /// The panel's page in a container whose own layer has the corners, as the page's does: a SwiftUI mask or
-/// compositing group over a `WKWebView` makes its video flash black.
+/// compositing group over a `WKWebView` makes its video flash black. The header has the top ones.
 private struct PanelPage: NSViewRepresentable {
     let panel: ExtensionSidePanelHost.Panel
     let cornerRadius: CGFloat
@@ -83,6 +141,8 @@ private final class PanelContainer: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerCurve = .continuous
+        // The bottom ones: the view is not flipped.
+        layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
         layer?.masksToBounds = true
     }
 

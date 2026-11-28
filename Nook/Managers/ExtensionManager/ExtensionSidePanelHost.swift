@@ -30,7 +30,7 @@ final class ExtensionSidePanelHost {
         /// The tab it belongs to; nil for the whole window.
         let itemID: UUID?
         fileprivate let tab: ExtensionCompatOffscreen.HiddenTab
-        fileprivate weak var context: WKWebExtensionContext?
+        fileprivate(set) weak var context: WKWebExtensionContext?
         fileprivate let closed: () -> Void
         fileprivate let delegate: PanelDelegate
         /// Takes first responder the first time it shows, as a panel the person just opened does.
