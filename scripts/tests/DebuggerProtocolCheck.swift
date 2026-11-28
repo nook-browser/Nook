@@ -666,8 +666,8 @@ struct DebuggerProtocolCheck {
         precondition(joined == "string" && r["value"] as? String == "<,!,-,-5", "a statement was split after a spread: x is \(joined ?? "nil"), answered \(r)")
         // Ruling R64: the tokens propose, the engine's parses decide. The review's inputs (fix round 3) and one input per
         // guard that fails without it: what each must do, and its answer, undefined or the value named ("=": kept).
-        // A `/` after a prefix `++` or `--`, or after `1.5.in`, opens a regular expression the tokens read as division, so
-        // they run out of step there.
+        // A `/` after a prefix `++` or `--` opens a regular expression the tokens read as division, and the `/` after
+        // `1.5.in` divides where they read a regular expression: either way they run out of step there.
         for (code, did, expected, value) in [
             // Template text the tokens take for code (N1, N2, P1): the parses refuse a candidate inside it.
             ("await 1; calls.length = 0; window.x = ++/`/.lastIndex; window.s = `a;g(1) // `", "calls + '|' + s", "|a;g(1) // ", "a;g(1) // "),
