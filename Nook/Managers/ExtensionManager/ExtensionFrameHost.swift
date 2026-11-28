@@ -13,14 +13,10 @@
 //  WebKit stops applying its MV3 policy to framed web documents.
 //
 //  `registerCustomURLScheme("chrome-extension")`, which `baseURL` requires (it throws otherwise), makes that
-//  scheme one WebKit's match patterns take, for the whole process, and WebKit then runs a content script whose
-//  pattern names it in the wrapper page whenever a granted pattern of its extension covers it, whatever is
-//  denied (measured, Task 19, fix rounds 2 and 3). So no context is ever granted such a pattern, no package
-//  keeps one (`ExtensionCompatPatcher.stripExtensionPagePatterns`, at install and at launch), and a store
-//  build's shim refuses to register one at run time. What stays: an extension without the shim that holds a
-//  broad host grant (`<all_urls>`, `*://*/*`) and registers such a script at run time; it already runs in the
-//  framed site's page, as in any frame of that site. `<all_urls>` and `*://*/*` scripts never run in the
-//  wrapper page, and the wrapper is a tab to nobody, so `scripting.executeScript` cannot reach it.
+//  scheme one WebKit's match patterns take, for the whole process: the wrapper page is then an extension page
+//  as any other, and `WKWebExtension.MatchPattern.mayBeGranted` says what keeps other extensions' scripts out
+//  of those, and the one case that stays. `<all_urls>` and `*://*/*` scripts never run in the wrapper page, and
+//  its tab is announced to the store build alone, so no other extension's `scripting.executeScript` can name it.
 //
 
 import AppKit
@@ -392,9 +388,9 @@ final class ExtensionFrameHost {
                       let ports = portKeys(body["ports"], from: view) else { return }
                 // Only an origin a framed page of the extension's own sites can have: a script that reached the wrapper
                 // must not show the panel another, such as the panel's own.
-                guard let url = URL(string: origin), ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
-                      let host = url.host, ExtensionCompatSiteCookies.covers(host, hosts), url.path.isEmpty, url.query == nil
-                else { return warn("its origin is not one of the extension's sites", in: view) }
+                guard ExtensionCompatSiteCookies.isSiteOrigin(origin, hosts) else {
+                    return warn("its origin is not one of the extension's sites", in: view)
+                }
                 toPanel(["op": "message", "data": data, "origin": origin, "ports": ports])
             case "port":
                 guard let key = text(body["key"], "port key", limit: 64, from: view),

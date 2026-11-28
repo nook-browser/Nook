@@ -63,6 +63,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesNeverFromPrivate()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
+        hostedFrameOriginIsOneOfTheSites()
         print("ExtensionCompatBridgeCheck passed")
     }
 
@@ -2013,5 +2014,18 @@ struct ExtensionCompatBridgeCheck {
             read[parts[0]] = parts.count > 1 ? parts[1] : ""
         }
         precondition(read == ["src": address.absoluteString, "allow": "clipboard-read; microphone", "name": "a+b=c&d"], "\(read)")
+    }
+
+    /// hostedFrameOriginIsOneOfTheSites: a message from the framed page is passed on only with an origin that page can
+    /// have, an https origin of one of the extension's sites (their hosts come from https patterns only).
+    static func hostedFrameOriginIsOneOfTheSites() {
+        let hosts: [(host: String, subdomains: Bool)] = [("claude.ai", false), ("example.com", true)]
+        for origin in ["https://claude.ai", "HTTPS://claude.ai", "https://a.example.com", "https://claude.ai:443"] {
+            precondition(ExtensionCompatSiteCookies.isSiteOrigin(origin, hosts), origin)
+        }
+        for origin in ["http://claude.ai", "http://a.example.com", "https://evil.ai", "https://claude.ai.evil.com", "https://claude.ai/x",
+                       "https://claude.ai?q", "webkit-extension://claude.ai", "chrome-extension://abc", "null", ""] {
+            precondition(!ExtensionCompatSiteCookies.isSiteOrigin(origin, hosts), origin)
+        }
     }
 }
