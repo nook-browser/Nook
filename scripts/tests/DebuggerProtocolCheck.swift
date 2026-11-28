@@ -145,6 +145,10 @@ struct DebuggerProtocolCheck {
         await clickThenEvaluateSeesIt(web)
         await wheelThenEvaluateSeesIt(web)
         await inputAnswersWhenPageIsBusy(web)
+        await editingCommandsRun(web)
+        await boundKeyRunsOnce(web)
+        await unknownCommandIsIgnored(web)
+        await cancelledKeydownSkipsCommands(web)
         await screenshotNotBlank(web)
         await evaluateReturnsByValue(web)
         await replModeThroughBlocks(web)
@@ -345,6 +349,80 @@ struct DebuggerProtocolCheck {
         precondition(upTook < 1, "the key-up after a busy key-down answered after \(upTook) s")
         let keys = await evaluated("removeEventListener('keydown', busy, true), busyKeys", web) as? Int
         precondition(keys == 1, "after a busy key-down the page counted \(keys ?? -1) keys")
+    }
+
+    /// The field holding `value`, focused, its caret at `caret` (the end by default), and the page's log empty.
+    @MainActor static func field(_ value: String, select range: (Int, Int)? = nil, _ web: WKWebView) async {
+        let (start, end) = range ?? (value.count, value.count)
+        await js("document.activeElement.blur(); field.value = '\(value)'; field.focus(); field.setSelectionRange(\(start), \(end)); log.length = 0", web)
+    }
+
+    /// The field's value and selection, as `value|start-end`.
+    @MainActor static func fieldState(_ web: WKWebView) async -> String {
+        await js("return field.value + '|' + field.selectionStart + '-' + field.selectionEnd", web) as? String ?? "nil"
+    }
+
+    /// Ruling R51: a client's `commands` are carried out when its key has no binding of its own (AppKit reads it as
+    /// `noop:`, as for the Cmd-letter shortcuts), once the page has handled the key-down. copy, cut and paste stay out of
+    /// these checks: they would touch the person's clipboard.
+    @MainActor static func editingCommandsRun(_ web: WKWebView) async {
+        await field("hello world", web)
+        await press("a", code: "KeyA", text: "a", modifiers: 4, web)
+        var state = await fieldState(web)
+        precondition(state == "hello world|11-11", "Cmd+A without commands changed the field: \(state)")
+        await press("a", code: "KeyA", text: "a", modifiers: 4, commands: ["selectAll"], web)
+        state = await fieldState(web)
+        precondition(state == "hello world|0-11", "Cmd+A with selectAll selected \(state)")
+        await press("Backspace", code: "Backspace", web)
+        state = await fieldState(web)
+        precondition(state == "|0-0", "selectAll, then Backspace, left \(state)")
+        await field("hello world", select: (0, 6), web)
+        await press("d", code: "KeyD", text: "d", modifiers: 4, commands: ["delete"], web)
+        state = await fieldState(web)
+        precondition(state == "world|0-0", "delete with a selection left \(state)")
+    }
+
+    /// A key bound to a command of its own runs it once: WebKit does, and Nook adds nothing to it.
+    @MainActor static func boundKeyRunsOnce(_ web: WKWebView) async {
+        await field("one two three", web)
+        await press("Backspace", code: "Backspace", modifiers: 1, commands: ["deleteWordBackward"], web)
+        var state = await fieldState(web)
+        precondition(state == "one two |8-8", "alt+Backspace with deleteWordBackward left \(state)")
+        await field("one two three", web)
+        await press("ArrowLeft", code: "ArrowLeft", modifiers: 8, commands: ["moveLeftAndModifySelection"], web)
+        state = await fieldState(web)
+        precondition(state == "one two three|12-13", "shift+ArrowLeft with moveLeftAndModifySelection selected \(state)")
+        // A name on the table, sent with a bound key, adds nothing to the key's own command (Ctrl+A: to the line's start).
+        await field("hello world", web)
+        await press("a", code: "KeyA", text: "a", modifiers: 2, commands: ["selectAll"], web)
+        state = await fieldState(web)
+        precondition(state == "hello world|0-0", "Ctrl+A with selectAll selected \(state)")
+    }
+
+    /// A name off the table is never an action, whatever it is: nothing happens, nothing hangs, and the key still arrives.
+    @MainActor static func unknownCommandIsIgnored(_ web: WKWebView) async {
+        await field("xy", web)
+        await press("q", code: "KeyQ", text: "q", web)
+        let names = ["undo", "redo", "terminate", "print", "performClose", "removeFromSuperview", "showContextMenuForSelection",
+                     "insertText", "doCommandBySelector", "selectAll:"]
+        let sent = Date()
+        await press("a", code: "KeyA", text: "a", modifiers: 4, commands: names, web)
+        let took = Date().timeIntervalSince(sent)
+        let state = await fieldState(web)
+        precondition(state == "xyq|3-3" && took < 1, "commands off the table did something: \(state) after \(took) s")
+        await expect("log.some(e => e[0] == 'keydown' && e[5] == 'a')", web, "the key with unknown commands did not arrive")
+        precondition(web.superview != nil && web.window?.isVisible == true, "the driven view or its panel went")
+    }
+
+    /// A key-down the page cancelled carries out none of its commands.
+    @MainActor static func cancelledKeydownSkipsCommands(_ web: WKWebView) async {
+        await field("hello world", web)
+        await js("window.cancel = e => { if (e.metaKey) e.preventDefault() }; addEventListener('keydown', cancel)", web)
+        await press("a", code: "KeyA", text: "a", modifiers: 4, commands: ["selectAll"], web)
+        await expect("log.some(e => e[0] == 'keydown' && e[5] == 'a')", web, "the cancelled key did not arrive")
+        let state = await fieldState(web)
+        await js("removeEventListener('keydown', cancel)", web)
+        precondition(state == "hello world|11-11", "a cancelled key-down carried out its commands: \(state)")
     }
 
     @MainActor static func screenshotNotBlank(_ web: WKWebView) async {
@@ -606,9 +684,10 @@ struct DebuggerProtocolCheck {
     }
 
     /// As the extension sends a key: keyDown with text, rawKeyDown without.
-    @MainActor static func press(_ key: String, code: String, text: String = "", modifiers: Int = 0, _ view: WKWebView) async {
+    @MainActor static func press(_ key: String, code: String, text: String = "", modifiers: Int = 0, commands: [String] = [],
+                                 _ view: WKWebView) async {
         _ = await cdp("Input.dispatchKeyEvent", ["type": text.isEmpty ? "rawKeyDown" : "keyDown", "key": key, "code": code,
-                                                 "text": text, "modifiers": modifiers], view)
+                                                 "text": text, "modifiers": modifiers, "commands": commands], view)
         _ = await cdp("Input.dispatchKeyEvent", ["type": "keyUp", "key": key, "code": code, "modifiers": modifiers], view)
     }
 

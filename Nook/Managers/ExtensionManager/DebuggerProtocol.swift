@@ -56,7 +56,7 @@ enum DebuggerProtocol {
             case "Page.getFrameTree": return try await frameTree(view)
             case "Runtime.evaluate": return try await evaluate(params, view)
             case "Input.dispatchMouseEvent": try await mouse(params, view); await waitUntilHandled(view)
-            case "Input.dispatchKeyEvent": try key(params, view); await waitUntilHandled(view)
+            case "Input.dispatchKeyEvent": let commands = try key(params, view); await waitUntilHandled(view); await carryOut(commands, view)
             case "Input.insertText": view.insertText(params["text"] as? String ?? "")
             case "Page.enable", "Runtime.enable", "Network.enable", "Network.disable", "Network.setBypassServiceWorker",
                  "Page.startScreencast", "Page.stopScreencast", "Input.cancelDragging", "Emulation.setFocusEmulationEnabled":
@@ -248,10 +248,11 @@ enum DebuggerProtocol {
         view.scrollWheel(with: event)
     }
 
-    private static func key(_ params: [String: Any], _ view: WKWebView) throws {
+    /// Hands the key event to the view. Answers the editing commands to carry out once the page has handled it.
+    private static func key(_ params: [String: Any], _ view: WKWebView) throws -> [Selector] {
         let type = params["type"] as? String
         let text = params["text"] as? String ?? ""
-        if type == "char" { return view.insertText(text) }
+        if type == "char" { view.insertText(text); return [] }
         guard type == "keyDown" || type == "rawKeyDown" || type == "keyUp" else { throw invalidParameters }
         let mac = macKey(params["code"] as? String ?? "") ?? macKey(params["key"] as? String ?? "")
         // With text WebKit types it; without, the key's own character drives its key binding (Backspace, arrows).
@@ -261,9 +262,52 @@ enum DebuggerProtocol {
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: view.window?.windowNumber ?? 0, context: nil,
             characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: mac?.keyCode ?? 0xFFFF)
         else { throw invalidParameters }
-        if event.type == .keyUp { return view.keyUp(with: event) }
+        if event.type == .keyUp { view.keyUp(with: event); return [] }
+        let commands = editingCommands(params["commands"], for: event)
+        // Sent before the key, so the page listens by the time the key arrives.
+        if !commands.isEmpty {
+            view.evaluateJavaScript("window.nookKeyDown = null; addEventListener('keydown', e => { window.nookKeyDown = e }, {capture: true, once: true}); 0",
+                                    in: nil, in: world)
+        }
         sentKeys = sentKeys.suffix(15) + [event]
         view.keyDown(with: event)
+        return commands
+    }
+
+    /// Ruling R51: the only names a client's `commands` may carry out, without their colon. No other string ever becomes
+    /// a selector. shortcut: undo and redo are left out: a web view's undo manager is its window's, which a driven page in
+    /// the person's window shares with the person's own fields, so an agent's undo could take back the person's typing.
+    private static let editingActions: [String: Selector] = [
+        "selectAll": #selector(NSResponder.selectAll(_:)), "copy": #selector(NSText.copy(_:)), "cut": #selector(NSText.cut(_:)),
+        "paste": #selector(NSText.paste(_:)), "pasteAsPlainText": #selector(NSTextView.pasteAsPlainText(_:)),
+        "delete": #selector(NSText.delete(_:)),
+    ]
+
+    /// The actions of a key-down's `commands` that WebKit would not carry out itself: none unless AppKit reads the key as
+    /// `noop:` alone (the Cmd-letter shortcuts). Measured: every other key the extension sends commands for is bound, and
+    /// WebKit already runs its command once.
+    private static func editingCommands(_ names: Any?, for event: NSEvent) -> [Selector] {
+        let actions = (names as? [Any] ?? []).compactMap { ($0 as? String).flatMap { editingActions[$0] } }
+        guard !actions.isEmpty else { return [] }
+        let bindings = Bindings(frame: .zero)
+        bindings.interpretKeyEvents([event])
+        return bindings.commands == ["noop:"] ? actions : []
+    }
+
+    /// Records what AppKit makes of a key event. It sits in no window and inserts nothing, so no responder sees the key.
+    private final class Bindings: NSView {
+        var commands: [String] = []
+        override func doCommand(by selector: Selector) { commands.append(NSStringFromSelector(selector)) }
+        override func insertText(_ insertString: Any) { commands.append("insertText:") }
+    }
+
+    /// Carries out the commands through the view's own actions of those names, in order, unless the page cancelled the
+    /// key-down; the page has handled it by now. A key-down that never reached it within the bound carries out none.
+    private static func carryOut(_ commands: [Selector], _ view: WKWebView) async {
+        guard !commands.isEmpty else { return }
+        let handled = try? await view.callAsyncJavaScript("return nookKeyDown ? !nookKeyDown.defaultPrevented : false", contentWorld: world)
+        guard handled as? Bool == true else { return }
+        for command in commands where view.responds(to: command) { _ = view.perform(command, with: nil) }
     }
 
     /// Returns once the page has handled the key or mouse-button event just handed to the view (see the header), or after
