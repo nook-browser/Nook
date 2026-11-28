@@ -51,10 +51,11 @@ enum DevCaptureScript {
       const post = (batch) => handler().postMessage(batch);
       const now = performance.now.bind(performance);
       const LIMIT = 65536, QUEUE_MAX = 1000, BATCH = 200;
-      let queue = [], timer = null, seq = 0, lost = 0;
+      let queue = [], timer = null, seq = 0, lost = 0, posted = -Infinity;
 
       function flush() {
         timer = null;
+        posted = now();
         const batch = queue.splice(0, BATCH);
         if (lost) { batch.unshift({ k: 'd', n: lost }); lost = 0; }
         if (batch.length) { try { post(batch); } catch (_) {} }
@@ -63,7 +64,9 @@ enum DevCaptureScript {
       function push(e) {
         if (queue.length >= QUEUE_MAX) { lost++; return; }
         queue.push(e);
-        if (timer === null) timer = setTimeout(flush, 250);
+        // The first event after a quiet spell goes on the next task, so a debugger client hears it at once (measured: 250
+        // to 400 ms late before); the ones that follow within 250 ms of a post wait for the batch.
+        if (timer === null) timer = setTimeout(flush, now() - posted < 250 ? 250 : 0);
       }
 
       function fmt(v) {

@@ -27,6 +27,8 @@ struct DevCaptureCheck {
         onEntryFires()
         await forcedCaptureWithoutDeveloperMode()
         await captureSurvivesHandlerReAdded()
+        await firstEventIsPrompt()
+        await burstIsStillBatched()
         print("DevCaptureCheck passed")
         exit(0)
     }
@@ -153,6 +155,65 @@ struct DevCaptureCheck {
         DevCaptureScript.setForced(true, in: view)
         let again = await logged("again")
         precondition(again, "a client attaching again hears the same document")
+    }
+
+    /// A page capturing into `capture` through `feed`, as PageSession hosts it.
+    @MainActor static func capturing() async -> (WKWebView, DevCapture, Feed) {
+        let capture = DevCapture()
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let feed = Feed(capture)
+        view.configuration.userContentController.add(feed, name: DevCaptureScript.handlerName)
+        DevCaptureScript.setInstalled(true, in: view.configuration.userContentController)
+        let loaded = Loaded()
+        view.navigationDelegate = loaded
+        await loaded.load("<p>captured</p>", in: view)
+        return (view, capture, feed)
+    }
+
+    /// The first line after a quiet spell is posted at once, not on the batch timer: measured, a debugger client's
+    /// `read_console_messages` right after a `console.log` found nothing. From the log to `onEntry`, median of 20.
+    @MainActor static func firstEventIsPrompt() async {
+        let (view, capture, _) = await capturing()
+        var heard: [String: Date] = [:]
+        capture.onEntry = { if case .console(let line) = $0, heard[line.message] == nil { heard[line.message] = Date() } }
+        var took: [Double] = []
+        for i in 0..<20 {
+            try? await Task.sleep(for: .seconds(1))
+            let line = "prompt \(i)", sent = Date()
+            _ = try? await view.evaluateJavaScript("console.log('\(line)'); 1")
+            while heard[line] == nil, Date() < sent + 2 { try? await Task.sleep(for: .milliseconds(1)) }
+            took.append((heard[line] ?? sent + 2).timeIntervalSince(sent) * 1000)
+        }
+        let sorted = took.sorted(), median = (sorted[9] + sorted[10]) / 2
+        print("console.log after a quiet second to onEntry, ms: \(took.map { Int($0.rounded()) }), median \(Int(median.rounded()))")
+        precondition(median <= 50, "the first line after a quiet second took \(median) ms (median of 20)")
+    }
+
+    /// Lines that follow within the batch window still go together: a loop of 200 in one or two posts, a line every 5 ms
+    /// in a handful, and none lost.
+    @MainActor static func burstIsStillBatched() async {
+        let (view, _, feed) = await capturing()
+        func arrived(_ count: Int) async -> Bool {
+            let deadline = Date() + 3
+            while feed.lines < count, Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
+            try? await Task.sleep(for: .milliseconds(300))
+            return feed.lines == count
+        }
+        try? await Task.sleep(for: .seconds(1))
+        feed.posts = 0
+        _ = try? await view.evaluateJavaScript("for (let i = 0; i < 200; i++) console.log('burst ' + i); 1")
+        let burst = await arrived(200)
+        precondition(burst && feed.lost == 0 && feed.posts <= 2, "200 lines: \(feed.lines) in \(feed.posts) posts, \(feed.lost) lost")
+        try? await Task.sleep(for: .seconds(1))
+        feed.posts = 0
+        feed.lines = 0
+        // From here: a hidden page's own interval timers are throttled to a few a second (measured).
+        for i in 0..<120 {
+            _ = try? await view.evaluateJavaScript("console.log('tick \(i)'); 1")
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let ticks = await arrived(120)
+        precondition(ticks && feed.lost == 0 && feed.posts <= 6, "a line every 5 ms: \(feed.lines) lines in \(feed.posts) posts")
     }
 
     @MainActor static func buffersAndParsing() {
@@ -312,8 +373,14 @@ struct DevCaptureCheck {
 @MainActor
 final class Feed: NSObject, WKScriptMessageHandler {
     let capture: DevCapture
+    /// Batches posted, the console lines in them, and the count of lines the script's queue refused.
+    var posts = 0, lines = 0, lost = 0
     init(_ capture: DevCapture) { self.capture = capture }
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        let batch = message.body as? [[String: Any]] ?? []
+        posts += 1
+        lines += batch.filter { $0["k"] as? String == "c" }.count
+        lost += batch.compactMap { $0["k"] as? String == "d" ? $0["n"] as? Int : nil }.reduce(0, +)
         capture.ingest(message.body, frameURL: nil)
     }
 }
