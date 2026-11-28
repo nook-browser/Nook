@@ -177,7 +177,9 @@ final class ExtensionSidePanelHost {
         guard let index = panels.firstIndex(where: { $0 === panel }) else { return }
         // Keys that went to the panel go to the page again, not nowhere until a click, and so does a restore waiting for it.
         if let nsWindow = panel.view.window, let page = page(of: panel) {
-            if (nsWindow.firstResponder as? NSView)?.isDescendant(of: panel.view) == true { give(page, in: nsWindow) }
+            if (nsWindow.firstResponder as? NSView)?.isDescendant(of: panel.view) == true {
+                moveKeyboard(to: page, in: nsWindow)
+            }
             keyboard.redirectRestore(from: panel.view, to: page, in: nsWindow)
         }
         // The view leaves the window with the column, so the panel slides out with its page.
@@ -204,7 +206,7 @@ final class ExtensionSidePanelHost {
             if (window.firstResponder as? NSView)?.isDescendant(of: view) == true {
                 panel.typesInFrame = false
                 if let state = panel.window, typingInPanel[state.id] == panel.documentId { typingInPanel[state.id] = nil }
-                give(page, in: window)
+                moveKeyboard(to: page, in: window)
             }
             keyboard.redirectRestore(from: view, to: page, in: window)
         }
@@ -280,14 +282,14 @@ final class ExtensionSidePanelHost {
                 hosted.showed = { [weak self, weak panel] in
                     guard let self, let panel, let window = panel.view.window, window.firstResponder === panel.view else { return }
                     panel.typesInFrame = true
-                    self.give(panel.keyView, in: window)
+                    self.moveKeyboard(to: panel.keyView, in: window)
                 }
                 // The panel stays while its frame hides: the keys go to the panel's page, and so does a restore waiting for it.
                 hosted.hiding = { [weak self, weak panel, weak hosted] in
                     guard let self, let panel, let hosted, let window = panel.view.window else { return }
                     if (window.firstResponder as? NSView)?.isDescendant(of: hosted.view) == true {
                         panel.typesInFrame = false
-                        self.give(panel.view, in: window)
+                        self.moveKeyboard(to: panel.view, in: window)
                     }
                     self.keyboard.redirectRestore(from: hosted.view, to: panel.view, in: window)
                 }
@@ -342,14 +344,14 @@ final class ExtensionSidePanelHost {
             guard let self, let panel, panel.isNew, self.panels.contains(where: { $0 === panel }),
                   let window = panel.view.window else { return }
             panel.isNew = false
-            self.give(panel.keyView, in: window)
+            self.moveKeyboard(to: panel.keyView, in: window)
         }
     }
 
     /// Brings the panel's page keyboard focus while it shows. It selects no tab.
     func focus(_ panel: Panel) {
         guard let window = panel.view.window else { return }
-        give(panel.keyView, in: window)
+        moveKeyboard(to: panel.keyView, in: window)
     }
 
     /// Whether `responder` is in a panel of `set`: the agent's keys may take first responder from it.
@@ -402,12 +404,12 @@ final class ExtensionSidePanelHost {
         guard let id = state(of: window).flatMap({ typingInPanel[$0.id] }),
               let panel = panels.first(where: { $0.documentId == id }), panel.view.window === window,
               let responder = window.firstResponder, isDrivenPage(responder) else { return }
-        give(panel.keyView, in: window)
+        moveKeyboard(to: panel.keyView, in: window)
     }
 
     /// Moves the keyboard for the person or for Nook: never refused (`ExtensionCompatKeyboard`).
-    func give(_ view: NSView, in window: NSWindow) {
-        keyboard.give(view, in: window)
+    func moveKeyboard(to view: NSView, in window: NSWindow) {
+        keyboard.moveKeyboard(to: view, in: window)
     }
 
     /// Whether `responder` is the page of a tab a debugger client is attached to.

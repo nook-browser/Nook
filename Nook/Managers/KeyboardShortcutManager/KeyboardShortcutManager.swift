@@ -314,7 +314,7 @@ class KeyboardShortcutManager {
         
         // Make the WebView the first responder if it isn't already
         if let window = webView.window, window.firstResponder != webView {
-            ExtensionSidePanelHost.shared.give(webView, in: window)
+            ExtensionSidePanelHost.shared.moveKeyboard(to: webView, in: window)
         }
         
         // Try JavaScript dispatch first - this is more reliable for web apps

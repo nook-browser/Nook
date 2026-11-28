@@ -153,7 +153,7 @@ struct ExtensionCompatBridgeCheck {
     }
 
     /// Who may move the keyboard into or out of a side panel, on real views in a window that is never shown. A request no
-    /// event and no `give` stands behind is a page's `focus()`.
+    /// event and no `moveKeyboard` stands behind is a page's `focus()`.
     @MainActor
     static func keyboardGate() {
         _ = NSApplication.shared
@@ -171,7 +171,7 @@ struct ExtensionCompatBridgeCheck {
 
         // One request into the panel, then two and three in one turn, from one page and from two: one restore, the page keeps it.
         for requests in [[panelPage], [panelPage, panelPage], [panelPage, hosted], [panelPage, hosted, panelPage]] {
-            gate.give(page, in: window)
+            gate.moveKeyboard(to: page, in: window)
             let before = page.became
             requests.forEach { window.makeFirstResponder($0) }
             precondition(window.firstResponder === window, "\(requests.count) requests: refused at once")
@@ -179,14 +179,14 @@ struct ExtensionCompatBridgeCheck {
             precondition(window.firstResponder === page && page.became == before + 1, "\(requests.count) requests: one restore")
         }
         // Out of the panel into a page: refused. Inside one panel a page moves it.
-        gate.give(hosted, in: window)
+        gate.moveKeyboard(to: hosted, in: window)
         window.makeFirstResponder(page)
         turn()
         precondition(window.firstResponder === hosted)
         window.makeFirstResponder(panelPage)
         precondition(window.firstResponder === panelPage)
         // The person's event: let through while AppKit dispatches it, and no longer once the run loop runs again.
-        gate.give(page, in: window)
+        gate.moveKeyboard(to: page, in: window)
         gate.personActs(in: window)
         window.makeFirstResponder(hosted)
         precondition(window.firstResponder === hosted)
@@ -203,19 +203,19 @@ struct ExtensionCompatBridgeCheck {
         // A restore waiting for a panel or a frame that closes, goes or hides in the same turn goes where the hand-over away
         // from it sends the keyboard: the tab's page for a closing panel or a frame that goes, the panel's page for a frame
         // that hides. Never the window, a view on its way out or a hidden one.
-        gate.give(panelPage, in: window)
+        gate.moveKeyboard(to: panelPage, in: window)
         window.makeFirstResponder(page)
         gate.redirectRestore(from: panelPage, to: page, in: window)
         turn()
         precondition(window.firstResponder === page, "a closing panel's restore: \(String(describing: window.firstResponder))")
-        gate.give(hosted, in: window)
+        gate.moveKeyboard(to: hosted, in: window)
         window.makeFirstResponder(page)
         hosted.removeFromSuperview()
         gate.redirectRestore(from: hosted, to: page, in: window)
         turn()
         precondition(window.firstResponder === page, "a frame's restore after it went: \(String(describing: window.firstResponder))")
         panelPage.addSubview(hosted)
-        gate.give(hosted, in: window)
+        gate.moveKeyboard(to: hosted, in: window)
         window.makeFirstResponder(page)
         hosted.isHidden = true
         gate.redirectRestore(from: hosted, to: panelPage, in: window)
@@ -224,7 +224,7 @@ struct ExtensionCompatBridgeCheck {
         hosted.isHidden = false
         // A native text field: refused, it gets the keyboard back with its text and caret (AppKit ends its editing through
         // the window first, so the field, not the window, held it); let through when the app says so for it.
-        gate.give(field, in: window)
+        gate.moveKeyboard(to: field, in: window)
         let editor = window.firstResponder as! NSTextView
         editor.insertText("https://exa", replacementRange: editor.selectedRange())
         editor.setSelectedRange(NSRange(location: 5, length: 0))

@@ -174,7 +174,7 @@ extension ExtensionManager {
               ExtensionCompatDebugger.pageMayTakeFirstResponder(webView, from: window.firstResponder, of: window,
                                                                 isKey: window.isKeyWindow, mayTake: debuggerMayTakeFocus)
         else { return }
-        ExtensionSidePanelHost.shared.give(webView, in: window)
+        ExtensionSidePanelHost.shared.moveKeyboard(to: webView, in: window)
     }
 
     /// A client attached to the tab (on), or its session ended (off): the page is kept where input reaches it, and

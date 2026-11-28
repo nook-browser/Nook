@@ -48,7 +48,7 @@ final class ExtensionCompatKeyboard {
     /// dispatches an event, and a page's request arrives from a run loop source, so the mark ends when the run loop runs.
     private weak var dispatching: NSWindow?
     private var observer: CFRunLoopObserver?
-    /// The view Nook is handing the keyboard to now (`give`).
+    /// The view Nook is handing the keyboard to now (`moveKeyboard`).
     private weak var handing: NSView?
 
     /// Follows a window's first responder from now on.
@@ -98,7 +98,7 @@ final class ExtensionCompatKeyboard {
     }
 
     /// Moves the keyboard for the person or for Nook: never refused.
-    func give(_ view: NSView, in window: NSWindow) {
+    func moveKeyboard(to view: NSView, in window: NSWindow) {
         handing = view
         defer { handing = nil }
         window.makeFirstResponder(view)
@@ -122,9 +122,9 @@ final class ExtensionCompatKeyboard {
     }
 
     /// From a judged view's `becomeFirstResponder`. Into a panel, from anywhere outside that panel, and out of a panel into
-    /// a page, only the person (a mouse-down or key-down being dispatched) or Nook (`give`) moves the keyboard; a page's
-    /// request is refused and the holder gets the keyboard back on the next turn. Inside one panel (its page and its own
-    /// hosted frame) a page may move it, as in Chrome, where the frame is part of the panel's page. VoiceOver and Switch
+    /// a page, only the person (a mouse-down or key-down being dispatched) or Nook (`moveKeyboard`) moves the keyboard; a
+    /// page's request is refused and the holder gets the keyboard back on the next turn. Inside one panel (its page and its
+    /// own hosted frame) a page may move it, as in Chrome, where the frame is part of the panel's page. VoiceOver and Switch
     /// Control move focus the way a page does, so with either on nothing is refused.
     /// ponytail: a Tab key that WebKit passes out of a page later, as it does, is refused across a panel's boundary, since
     /// panels are not in the key view loop; put them in it if Tab must cross.
@@ -158,7 +158,7 @@ final class ExtensionCompatKeyboard {
             // The person or Nook gave the keyboard to something else meanwhile.
             guard window.firstResponder === window else { return }
             guard let target = holder?.window === window ? holder : self.fallback(window) else { return }
-            self.give(target, in: window)
+            self.moveKeyboard(to: target, in: window)
             if target === holder, !selection.isEmpty, let editor = window.firstResponder as? NSTextView, editor.isFieldEditor {
                 editor.selectedRanges = selection
             }
