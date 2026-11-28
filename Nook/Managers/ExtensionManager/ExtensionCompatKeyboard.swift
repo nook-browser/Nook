@@ -126,7 +126,7 @@ final class ExtensionCompatKeyboard {
     /// page's request is refused and the holder gets the keyboard back on the next turn. Inside one panel (its page and its
     /// own hosted frame) a page may move it, as in Chrome, where the frame is part of the panel's page. VoiceOver and Switch
     /// Control move focus the way a page does, so with either on nothing is refused.
-    /// ponytail: a Tab key that WebKit passes out of a page later, as it does, is refused across a panel's boundary, since
+    /// ponytail: a Tab key that WebKit passes out of a page asynchronously is refused across a panel's boundary, since
     /// panels are not in the key view loop; put them in it if Tab must cross.
     /// ponytail: a focus another assistive app (not VoiceOver or Switch Control) sets arrives like a page's `focus()` and
     /// is refused (measured with a probe setting `AXFocused` from another process); to tell it apart, watch for
