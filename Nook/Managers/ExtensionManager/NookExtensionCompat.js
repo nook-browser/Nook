@@ -1138,7 +1138,7 @@
     function hear(delta) {
       var entry = { delta: delta, given: listeners.slice() };
       held.push(entry);
-      entry.timer = setTimeout(function () { held.splice(held.indexOf(entry), 1); follow(); }, HOLD_MS);
+      setTimeout(function () { held.splice(held.indexOf(entry), 1); follow(); }, HOLD_MS);
       var id = delta && delta.id, ended = delta && delta.state && delta.state.current !== 'in_progress';
       if (ended && awaited[id]) { delete awaited[id]; settled(); } else if (ended && waiting) early[id] = true;
       entry.given.forEach(function (f) { call(f, delta); });
@@ -1156,8 +1156,14 @@
           listeners.push(f);
           follow();
           var owed = held.filter(function (entry) { return entry.given.indexOf(f) < 0; });
-          owed.forEach(function (entry) { entry.given.push(f); });
-          if (owed.length) Promise.resolve().then(function () { owed.forEach(function (entry) { call(f, entry.delta); }); });
+          // Marked when handed over: a listener removed before then gets the change if it is added again within the hold.
+          if (owed.length) Promise.resolve().then(function () {
+            owed.forEach(function (entry) {
+              if (listeners.indexOf(f) < 0 || entry.given.indexOf(f) >= 0) return;
+              entry.given.push(f);
+              call(f, entry.delta);
+            });
+          });
         },
         removeListener: function (f) {
           listeners = listeners.filter(function (x) { return x !== f; });

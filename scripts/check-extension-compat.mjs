@@ -2376,6 +2376,16 @@ heldSelf.shim.run(`chrome.downloads.onChanged.addListener(d => got.third.push(d.
 await pause(20);
 assert.equal(heldSelf.shim.run('JSON.stringify(got)'), '{"first":[1],"second":[1,2],"third":[1,2]}');
 assert.equal(heldSelf.live.size, 2);
+// heldChangeRemovedBeforeHandover: a listener removed before its held change was handed to it, and added again within
+// the hold, hears that change, once.
+const heldBack = heldDownloads();
+assert.equal(await heldBack.shim.run(`chrome.downloads.download({ url: 'data:,r', filename: 'r.txt' })`), 1);
+heldBack.shim.run(`globalThis.back = []; globalThis.f = d => back.push(d.id);
+  chrome.downloads.onChanged.addListener(f); chrome.downloads.onChanged.removeListener(f);`);
+await pause(20);
+heldBack.shim.run(`chrome.downloads.onChanged.addListener(f); chrome.downloads.onChanged.removeListener(f); chrome.downloads.onChanged.addListener(f);`);
+await pause(20);
+assert.equal(heldBack.shim.run('back.join()'), '1');
 // heldChangeOwnTimer: each change is held 2 s of its own, counted from when it came.
 const heldStagger = heldDownloads();
 assert.equal(await heldStagger.shim.run(`chrome.downloads.download({ url: 'data:,s', filename: 's.txt' })`), 1);
@@ -2394,7 +2404,7 @@ assert.equal(heldStagger.shim.run('late.join()'), '9 interrupted');
 await pause(1500);
 // Nothing is held any more, and no timer is left. A context with a listener of the extension's own stays subscribed; one
 // whose end was handed over or dropped, and whose listeners went, no longer is, so Nook wakes no worker for it.
-for (const [name, held] of Object.entries({ heldBefore, heldThen, heldOnce, heldPair, heldRace, heldSelf, heldStagger, heldLate })) {
+for (const [name, held] of Object.entries({ heldBefore, heldThen, heldOnce, heldPair, heldRace, heldSelf, heldBack, heldStagger, heldLate })) {
     assert.equal(held.live.size, 0, name + ' left a timer armed');
 }
 assert.deepEqual([heldBefore, heldThen, heldPair, heldRace, heldSelf, heldStagger].map(announced), Array(6).fill('subscribe downloads.onChanged'));
