@@ -230,6 +230,11 @@ private struct PanelResizeHandle: View {
                 )
         }
         .animation(NookDesign.Motion.quick, value: isHovering || startWidth != nil)
+        // A handle that goes mid-drag (the panel closed, or a tab without it was selected) never hears `onEnded`.
+        .onDisappear {
+            startWidth = nil
+            DragLockManager.shared.endDrag(ownerID: dragOwner)
+        }
     }
 
     /// The width a drag under way gives, within the panel's range; nil when this handle is not the one dragging.
