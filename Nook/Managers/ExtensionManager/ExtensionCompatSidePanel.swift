@@ -67,6 +67,30 @@ final class ExtensionCompatSidePanel: ExtensionCompatAPI {
         return url
     }
 
+    // MARK: - A frame the app hosts for a panel (`ExtensionFrameHost`)
+
+    /// A hosted frame's box as the panel's page reports it (CSS pixels of its viewport), in points of the panel's view:
+    /// nil unless the state is one of the three and every number is finite with no negative size; the rectangle is kept
+    /// inside `bounds`. The page is the extension's own, but a frame that is no rectangle must never reach AppKit: a NaN
+    /// frame traps (review of Task 19).
+    nonisolated static func hostedFrameBox(_ box: [String: Any], in bounds: CGRect, scale: CGFloat, flipped: Bool)
+        -> (state: String, frame: CGRect)? {
+        func number(_ key: String) -> CGFloat? {
+            guard let value = box[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(), value.doubleValue.isFinite
+            else { return nil }
+            return CGFloat(value.doubleValue)
+        }
+        guard let state = box["state"] as? String, ["shown", "hidden", "gone"].contains(state) else { return nil }
+        if state == "gone" { return (state, .zero) }
+        guard let x = number("x"), let y = number("y"), let width = number("width"), let height = number("height"),
+              width >= 0, height >= 0, scale.isFinite, scale > 0, !bounds.isNull, !bounds.isInfinite else { return nil }
+        var frame = CGRect(x: x * scale, y: y * scale, width: width * scale, height: height * scale)
+        guard frame.minX.isFinite, frame.minY.isFinite, frame.width.isFinite, frame.height.isFinite else { return nil }
+        if !flipped { frame.origin.y = bounds.height - frame.maxY }
+        let inside = frame.intersection(bounds)
+        return (state, inside.isNull ? CGRect(origin: bounds.origin, size: .zero) : inside)
+    }
+
     // MARK: - ExtensionCompatAPI
 
     func call(_ method: String, _ arguments: [Any], from context: WKWebExtensionContext,

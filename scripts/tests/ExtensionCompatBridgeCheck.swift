@@ -61,6 +61,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookieHostsFromManifest()
         siteCookiesMirror()
         siteCookiesNeverFromPrivate()
+        hostedFrameBoxRefusesWhatIsNoRectangle()
         print("ExtensionCompatBridgeCheck passed")
     }
 
@@ -1941,5 +1942,47 @@ struct ExtensionCompatBridgeCheck {
         setSiteCookie(siteCookie("later", "private"), in: privateStore)
         spin(1) { false }
         precondition(siteCookies(in: target).isEmpty && passes >= 2, "a private store was followed")
+    }
+
+    // MARK: - A frame the app hosts for a panel (Task 19, fix round 1)
+
+    /// hostedFrameBoxRefusesWhatIsNoRectangle: a box from the panel's page reaches AppKit only as a finite rectangle inside
+    /// the panel's view. A NaN frame traps AppKit (measured by the review), so a wrong type, a missing field, a non-finite
+    /// or negative number, or an unknown state is refused, and a huge box is kept inside the view.
+    @MainActor
+    static func hostedFrameBoxRefusesWhatIsNoRectangle() {
+        typealias P = ExtensionCompatSidePanel
+        let bounds = CGRect(x: 0, y: 0, width: 400, height: 700)
+        func box(_ fields: [String: Any], flipped: Bool = true, scale: CGFloat = 1) -> (state: String, frame: CGRect)? {
+            P.hostedFrameBox(fields, in: bounds, scale: scale, flipped: flipped)
+        }
+        let good: [String: Any] = ["state": "shown", "x": 0, "y": 40, "width": 400, "height": 660]
+        precondition(box(good)?.frame == CGRect(x: 0, y: 40, width: 400, height: 660) && box(good)?.state == "shown")
+        // Not flipped: from the bottom. Scaled by the page zoom.
+        precondition(box(good, flipped: false)?.frame == CGRect(x: 0, y: 0, width: 400, height: 660))
+        precondition(box(["state": "hidden", "x": 10, "y": 20, "width": 100, "height": 50], scale: 2)?.frame == CGRect(x: 20, y: 40, width: 200, height: 100))
+        let nonFinite: [(String, Double)] = [("x", .nan), ("y", .infinity), ("width", -.infinity), ("height", .nan), ("width", -1), ("height", -0.5)]
+        for (key, bad) in nonFinite {
+            var fields = good
+            fields[key] = bad
+            precondition(box(fields) == nil, "\(key) = \(bad) was taken")
+        }
+        for (key, bad) in [("x", "10"), ("y", true), ("width", [1]), ("state", "visible"), ("state", 1)] as [(String, Any)] {
+            var fields = good
+            fields[key] = bad
+            precondition(box(fields) == nil, "\(key) of the wrong kind was taken")
+        }
+        for key in ["state", "x", "y", "width", "height"] {
+            var fields = good
+            fields[key] = nil
+            precondition(box(fields) == nil, "missing \(key) was taken")
+        }
+        // Finite but huge: kept inside the view; a product that overflows is refused; a box outside the view is empty.
+        precondition(box(["state": "shown", "x": -1e300, "y": -1e300, "width": 2e300, "height": 2e300])?.frame == bounds)
+        precondition(box(["state": "shown", "x": 0, "y": 0, "width": 1e308, "height": 10], scale: 10) == nil)
+        precondition(box(["state": "shown", "x": 5000, "y": 5000, "width": 10, "height": 10])?.frame.size == .zero)
+        precondition(P.hostedFrameBox(good, in: bounds, scale: .nan, flipped: true) == nil)
+        // Gone needs no box.
+        precondition(box(["state": "gone"])?.state == "gone")
     }
 }

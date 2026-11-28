@@ -260,32 +260,49 @@ final class ExtensionFrameHost {
             view.removeFromSuperview()
         }
 
+        // Both pages are untrusted input here: every field is checked for its kind and its size before it is used.
+        /// The most a message carries, in UTF-16 units: a tool result with a screenshot is a few megabytes.
+        private static let dataLimit = 32 << 20
+        private static func text(_ value: Any?, limit: Int = 2048) -> String? {
+            (value as? String).flatMap { $0.utf16.count <= limit ? $0 : nil }
+        }
+        /// A message's port keys: none when the field is missing, nil when it is anything but a short list of short strings.
+        private static func portKeys(_ value: Any?) -> [String]? {
+            guard let value else { return [] }
+            guard let list = value as? [Any], list.count <= 16 else { return nil }
+            let keys = list.compactMap { text($0, limit: 64) }
+            return keys.count == list.count ? keys : nil
+        }
+
         /// From the panel's page: the frame's box and whether it shows, a message for the framed page, or one on a port.
         fileprivate func fromPanel(_ body: [String: Any]) {
             switch body["op"] as? String {
             case "box":
-                if body["state"] as? String == "gone" { gone?(); return }
                 layout(body)
             case "post":
-                guard let data = body["data"] as? String, let target = body["targetOrigin"] as? String else { return }
-                toWrapper(["op": "post", "data": data, "targetOrigin": target, "ports": (body["ports"] as? [String]) ?? []])
+                guard let data = Self.text(body["data"], limit: Self.dataLimit), let target = Self.text(body["targetOrigin"]),
+                      let ports = Self.portKeys(body["ports"]) else { return }
+                toWrapper(["op": "post", "data": data, "targetOrigin": target, "ports": ports])
             case "port":
-                guard let key = body["key"] as? String, let data = body["data"] as? String else { return }
+                guard let key = Self.text(body["key"], limit: 64), let data = Self.text(body["data"], limit: Self.dataLimit) else { return }
                 toWrapper(["op": "port", "key": key, "data": data])
             default:
                 break
             }
         }
 
-        /// CSS pixels of the panel's viewport, to points of its view.
+        /// The frame's box from the panel's page, refused unless it is a finite rectangle (`hostedFrameBox`).
         private func layout(_ box: [String: Any]) {
-            guard let panelView, !ended else { return }
-            func number(_ key: String) -> CGFloat { CGFloat((box[key] as? NSNumber)?.doubleValue ?? 0) }
-            let scale = panelView.pageZoom * panelView.magnification
-            var frame = CGRect(x: number("x") * scale, y: number("y") * scale, width: number("width") * scale, height: number("height") * scale)
-            if !panelView.isFlipped { frame.origin.y = panelView.bounds.height - frame.maxY }
+            guard let panelView, !ended,
+                  let (state, frame) = ExtensionCompatSidePanel.hostedFrameBox(
+                      box, in: panelView.bounds, scale: panelView.pageZoom * panelView.magnification, flipped: panelView.isFlipped)
+            else { return }
+            if state == "gone" {
+                gone?()
+                return
+            }
             view.frame = frame
-            shown = box["state"] as? String == "shown"
+            shown = state == "shown" && !frame.isEmpty
             updateVisibility()
         }
 
@@ -325,10 +342,11 @@ final class ExtensionFrameHost {
                 loaded = true
                 updateVisibility()
             case "message":
-                guard let data = body["data"] as? String, let origin = body["origin"] as? String else { return }
-                toPanel(["op": "message", "data": data, "origin": origin, "ports": (body["ports"] as? [String]) ?? []])
+                guard let data = Self.text(body["data"], limit: Self.dataLimit), let origin = Self.text(body["origin"]),
+                      let ports = Self.portKeys(body["ports"]) else { return }
+                toPanel(["op": "message", "data": data, "origin": origin, "ports": ports])
             case "port":
-                guard let key = body["key"] as? String, let data = body["data"] as? String else { return }
+                guard let key = Self.text(body["key"], limit: 64), let data = Self.text(body["data"], limit: Self.dataLimit) else { return }
                 toPanel(["op": "port", "key": key, "data": data])
             default:
                 break
