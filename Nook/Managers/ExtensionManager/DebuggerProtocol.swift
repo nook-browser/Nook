@@ -590,9 +590,13 @@ enum DebuggerProtocol {
         // The labelled text puts a label before each bare block of the tail and a `break` to it at the end: it parses only
         // where each of those braces opens a block statement that holds the end.
         const probe = (at, text) => parses(code.slice(0, at) + text + code.slice(at));
-        // Its labels are names the code does not hold, so each `break` can reach only the label written here.
-        let mark = '$', labelled = '', at = 0;
-        while (code.includes(mark)) mark += '$';
+        // Its labels start with one `$` more than the longest run of `$` in the code, each escaped `$` (`\u{24}` with any
+        // leading zeros, or the four-digit form) read as one: no name the code holds can be one of them, so each `break`
+        // can reach only the label written here. One pass over the code finds that run.
+        const plain = code.replace(/\\u(?:\{0*24\}|0024)/g, () => '$');
+        let run = 0, labelled = '', at = 0;
+        for (const m of plain.matchAll(/\$+/g)) run = Math.max(run, m[0].length);
+        const mark = '$'.repeat(run + 1);
         blocks.forEach((b, n) => { labelled += `${code.slice(at, b)} ${mark}${n}:`; at = b; });
         labelled += code.slice(at, end) + blocks.map((_, n) => `;break ${mark}${n}`).join('') + code.slice(end);
         if (probe(end, '\x01') || (blocks.length && !parses(labelled))) return code;
