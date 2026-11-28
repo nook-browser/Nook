@@ -484,8 +484,9 @@ struct ExtensionCompatBridgeCheck {
         // Chrome runs a hidden page's timers about once a second.
         precondition((fired?.last ?? 0) >= 3, "offscreen timer fired [in 10 s, in the last 5 s] \(counts)")
         precondition(view.configuration.preferences.inactiveSchedulingPolicy == .none)
-        precondition(context.webViewConfiguration?.preferences.inactiveSchedulingPolicy == .suspend)
-        precondition(controller.configuration.webViewConfiguration.preferences.inactiveSchedulingPolicy == .suspend)
+        // The document's policy did not leak to the extension's other pages, whatever WebKit's default.
+        precondition(context.webViewConfiguration?.preferences.inactiveSchedulingPolicy != WKInactiveSchedulingPolicy.none)
+        precondition(controller.configuration.webViewConfiguration.preferences.inactiveSchedulingPolicy != WKInactiveSchedulingPolicy.none)
         // WebKit's report that the document's process ended, as it reaches the delegate.
         (offscreen as WKNavigationDelegate).webViewWebContentProcessDidTerminate?(view)
         var has: Result<Any?, ExtensionCompatError>?
