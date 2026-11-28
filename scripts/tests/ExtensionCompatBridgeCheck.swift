@@ -71,6 +71,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesFollowedOnlyWhileHeld()
         siteCookiesCurrentBeforeAPanelLoads()
         siteCookiesTellWhetherHeldOnAStore()
+        siteCookiesHoldCutsAWaitingPass()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameOriginIsOneOfTheSites()
@@ -2467,6 +2468,24 @@ struct ExtensionCompatBridgeCheck {
         precondition(!mirror.isHeldOnStore, "released")
         mirror.hold(store, isPrivate: true)
         precondition(!mirror.isHeldOnStore, "held for a private window")
+        mirror.release()
+        mirror.follow(nil, isPrivate: false)
+        spin(1) { false }
+    }
+
+    /// siteCookiesHoldCutsAWaitingPass: a hold reads its store at once even while a pass already waits its second: the
+    /// hold's pass is asked for now, and the waiting one stops waiting.
+    @MainActor
+    static func siteCookiesHoldCutsAWaitingPass() {
+        let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "s1"), in: source)
+        let mirror = siteMirror(into: target, defaults: UserDefaults(suiteName: "nook-site-cookies-cut-\(UUID().uuidString)")!)
+        mirror.sync()
+        let opened = Date()
+        mirror.hold(source, isPrivate: false)
+        let values = siteCookieValues(in: target, becoming: ["session": "s1"])
+        let took = Date().timeIntervalSince(opened)
+        precondition(values == ["session": "s1"] && took < 0.9, "held while a pass waited: \(values) after \(took) s")
         mirror.release()
         mirror.follow(nil, isPrivate: false)
         spin(1) { false }
