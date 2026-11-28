@@ -61,11 +61,25 @@ const webkit = `
       return port;
     };
   }
-  // An event whose listeners the check can fire, as WebKit would.
+  // An event whose listeners the check can fire, as WebKit would; fireEach gives each listener arguments of its own.
   function liveEvent() {
     const listeners = [];
     return { addListener: f => { listeners.push(f); }, removeListener: f => { listeners.splice(listeners.indexOf(f), 1); },
-             hasListener: f => listeners.includes(f), hasListeners: () => listeners.length > 0, fire: (...args) => listeners.map(f => f(...args)), count: () => listeners.length };
+             hasListener: f => listeners.includes(f), hasListeners: () => listeners.length > 0, fire: (...args) => listeners.map(f => f(...args)),
+             fireEach: make => listeners.slice().map(f => f(...make())), count: () => listeners.length };
+  }
+  // A port as WebKit hands one to an onConnect listener, each listener its own (measured, Task 20). Its events have
+  // addListener, removeListener and hasListener only, and keep a function once, as Chrome's do. Its sender is a fresh copy
+  // on each read, of a configurable property. disconnect() fires its own onDisconnect, once, and postMessage then throws.
+  function webkitPort(name, url, tab) {
+    const event = () => { const e = liveEvent(), add = e.addListener; delete e.hasListeners; e.addListener = f => { if (!e.hasListener(f)) add(f); }; return e; };
+    const port = { name, closed: 0, posted: [], onMessage: event(), onDisconnect: event(),
+      disconnect() { if (this !== port) throw new TypeError('Illegal invocation'); if (this.closed++ === 0) port.onDisconnect.fire(port); },
+      postMessage(m) { if (this !== port) throw new TypeError('Illegal invocation'); if (this.closed) throw invalid('port.postMessage', 'The port is disconnected.'); this.posted.push(m); } };
+    Object.defineProperty(port, 'sender', { get() { return { url, origin: 'webkit-extension://abc', tab: Object.assign({}, tab) }; }, configurable: true });
+    globalThis.lastPort = port;
+    (globalThis.webkitPorts = globalThis.webkitPorts || []).push(port);
+    return [port];
   }
   chrome.runtime.onMessage = liveEvent();
   chrome.runtime.onConnect = liveEvent();
@@ -333,25 +347,18 @@ const r62Realm = (permissions, before = '') => {
 const r62Tab = pinned => `{ id: ${pinned ? 5 : 6}, windowId: -1, pinned: ${pinned} }`;
 const r62Send = (realm, kind) => {
     const [url, tab] = kind === 'panel' ? [R62_SIDE, r62Tab(false)] : [R62_OFF, r62Tab(true)];
-    // As WebKit's port: its sender is a fresh copy on each read, and nothing assigned, deleted or defined replaces it.
-    // Its events keep a function once, however often it is added, as Chrome's do.
-    realm.run(`{ const once = () => { const e = liveEvent(), add = e.addListener; e.addListener = f => { if (!e.hasListener(f)) add(f); }; return e; };
-                const port = { name: '${kind}', closed: 0, onMessage: once(), onDisconnect: once(),
-                                disconnect() { if (this !== port) throw new TypeError('Illegal invocation'); this.closed++; } };
-        Object.defineProperty(port, 'sender', { get() { return { url: '${url}', origin: 'webkit-extension://abc', tab: ${tab} }; }, enumerable: true });
-        globalThis.lastPort = port;
-        chrome.runtime.onConnect.fire(port); }
+    realm.run(`chrome.runtime.onConnect.fireEach(() => webkitPort('${kind}', '${url}', ${tab}));
       chrome.runtime.onMessage.fire('m', { url: '${url}', origin: 'webkit-extension://abc', tab: ${tab} }, () => {});`);
     return realm.run('urls.splice(0)').join('\n');
 };
 const r62Panel = 'port chrome-extension://abc/sidepanel.html?tabId=3 tab:undefined\nchrome-extension://abc/sidepanel.html?tabId=3 chrome-extension://abc tab:undefined';
-// The listener's port is the same object for every listener, and its methods act on WebKit's port.
+// WebKit gives each listener a port of its own, so each gets a proxy of its own, whose methods act on its own port.
 const r62Ports = r62Realm(['offscreen', 'sidePanel']);
 r62Ports.run(`globalThis.heardPorts = []; chrome.runtime.onConnect.addListener(p => heardPorts.push(p)); chrome.runtime.onConnect.addListener(p => heardPorts.push(p));`);
 r62Send(r62Ports, 'panel');
-assert.equal(r62Ports.run(`heardPorts[0] === heardPorts[1] && heardPorts[0].name === 'panel' && heardPorts[0].sender === heardPorts[0].sender`), true);
+assert.equal(r62Ports.run(`heardPorts[0] !== heardPorts[1] && heardPorts.every(p => p.name === 'panel' && p.sender === p.sender && p.sender.tab === undefined)`), true);
 r62Ports.run('heardPorts[0].disconnect()');
-assert.equal(r62Ports.run('lastPort.closed'), 1);
+assert.equal(r62Ports.run('webkitPorts.slice(-2).map(p => p.closed).join()'), '1,0');
 // sidePanelPortIsOneObject (ruling R65): through the port onConnect gave, onMessage and onDisconnect listeners get that
 // same port, whose sender is renamed and has no tab; removeListener and hasListener find the functions the extension
 // passed; a listener added twice reaches WebKit's event as the same function twice; a set keyed by the port empties when
@@ -382,7 +389,12 @@ assert.equal(r65.run(`r65.got.splice(0).join('|') + ' ' + r65.ports.size`), 'gon
 // Anything but a function reaches WebKit's event as given, for WebKit to refuse; members read through.
 r65.run(`r65.port.onMessage.addListener('not a function')`);
 assert.equal(r65.run(`lastPort.onMessage.count() + ' ' + lastPort.onMessage.hasListener('not a function')`), '2 true');
-assert.equal(r65.run(`r65.port.name + ' ' + r65.port.onMessage.hasListeners()`), 'panel true');
+// The port's events have WebKit's members and no other, and reflection reads what the port answers.
+assert.equal(r65.run(`r65.port.name + ' ' + Object.keys(r65.port.onMessage).sort() + ' ' + ('hasListeners' in r65.port.onDisconnect)`),
+             'panel addListener,hasListener,removeListener false');
+assert.equal(r65.run(`['sender', 'onMessage', 'onDisconnect'].map(k => Object.getOwnPropertyDescriptor(r65.port, k).value === r65.port[k]).join()`), 'true,true,true');
+assert.equal(r65.run(`Object.getOwnPropertyDescriptor(r65.port, 'sender').value.url + ' ' + Object.getOwnPropertyDescriptor(r65.port, 'name').value`),
+             'chrome-extension://abc/sidepanel.html?tabId=3 panel');
 const r62Off = `port ${R62_OFF} tab:undefined\n${R62_OFF} webkit-extension://abc tab:undefined`;
 const r62Worker = `globalThis.registration = {}; globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };`;
 // A worker that starts on its panel's port and message: renamed at once, and no question to Nook.

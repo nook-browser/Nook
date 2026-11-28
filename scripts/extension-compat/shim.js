@@ -1329,30 +1329,38 @@
       return getCurrent.apply(tabs, args.concat(function (tab) { return cb.call(this, current(tab)); }));
     };
   }
-  // One proxy per port, so that every listener gets the same object; its methods run on the port itself. The extension
-  // sees one port object (ruling R65): a listener added through the proxy's onMessage or onDisconnect gets the proxy
-  // where WebKit passes the port, its second argument and its first.
+  // One proxy per port object WebKit hands out, which is one per onConnect listener (measured): the same proxy in that
+  // port's onMessage and onDisconnect (ruling R65). Its methods run on the port itself, and reflection reads what `get`
+  // answers.
   var proxies = typeof WeakMap === 'function' ? new WeakMap() : null;
   function senderProxy(port, sender) {
     var made = proxies && proxies.get(port);
     if (made) return made;
     var bound = {}, events = {};
+    function member(target, key) {
+      if (key === 'sender') return sender;
+      if (key === 'onMessage' || key === 'onDisconnect') {
+        return events[key] || (events[key] = portEvent(target[key], key === 'onMessage' ? 1 : 0, function () { return made; }));
+      }
+      var value = target[key];
+      if (typeof value !== 'function') return value;
+      return bound[key] || (bound[key] = value.bind(target));
+    }
     made = new Proxy(port, {
-      get: function (target, key) {
-        if (key === 'sender') return sender;
-        if (key === 'onMessage' || key === 'onDisconnect') {
-          return events[key] || (events[key] = portEvent(target[key], key === 'onMessage' ? 1 : 0, function () { return made; }));
-        }
-        var value = target[key];
-        if (typeof value !== 'function') return value;
-        return bound[key] || (bound[key] = value.bind(target));
+      get: member,
+      // WebKit's are configurable (measured), so another value may be reported.
+      getOwnPropertyDescriptor: function (target, key) {
+        var d = Reflect.getOwnPropertyDescriptor(target, key);
+        if (!d || !d.configurable || ['sender', 'onMessage', 'onDisconnect'].indexOf(key) < 0) return d;
+        return { value: member(target, key), writable: false, enumerable: d.enumerable, configurable: true };
       }
     });
     if (proxies) proxies.set(port, made);
     return made;
   }
-  // WebKit's event, whose listeners get `proxy()` at argument `position`. Each function the extension passes keeps one
-  // stand-in, so adding it twice reaches WebKit as adding it twice, and removeListener and hasListener find it.
+  // WebKit's port event, whose listeners get `proxy()` at argument `position`. Each function the extension passes keeps
+  // one stand-in, so adding it twice reaches WebKit as adding it twice, and removeListener and hasListener find it. Its
+  // members are WebKit's: no hasListeners (measured).
   function portEvent(event, position, proxy) {
     var pairs = [];
     function standIn(f) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === f) return pairs[i][1]; return null; }
@@ -1377,8 +1385,7 @@
         if (!event.hasListener(through)) pairs = pairs.filter(function (p) { return p[1] !== through; });
         return out;
       },
-      hasListener: function (f) { var through = standIn(f); return through ? event.hasListener(through) : event.hasListener.apply(event, arguments); },
-      hasListeners: function () { return event.hasListeners(); }
+      hasListener: function (f) { var through = standIn(f); return through ? event.hasListener(through) : event.hasListener.apply(event, arguments); }
     };
   }
   function windowlessTabs(root) {
