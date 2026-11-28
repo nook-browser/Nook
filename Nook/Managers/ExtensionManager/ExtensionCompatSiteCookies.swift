@@ -141,6 +141,9 @@ enum ExtensionCompatSiteCookies {
         /// A private store is never read. Nothing changes while the mirror is held. The store is read when the mirror
         /// moves to it, and its later changes wait for a hold: each pass reads the whole profile's cookies, and a busy page
         /// changes them several times a second (measured), while only a panel needs the copy current.
+        /// ponytail: with no panel open, a sign-in or sign-out in a tab reaches the copy only when a panel opens, the front
+        /// profile changes or host access changes; follow while the background runs too if an extension's worker ever
+        /// reads its site's session by cookie.
         func follow(_ store: WKWebsiteDataStore?, isPrivate: Bool) {
             guard !isHeld else { return }
             move(to: store, isPrivate: isPrivate, following: false)
