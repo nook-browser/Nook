@@ -280,6 +280,13 @@ final class ExtensionSidePanelHost {
                     panel.typesInFrame = true
                     self.give(panel.keyView, in: window)
                 }
+                // The panel stays while its frame hides: the keys go to the panel's page.
+                hosted.hiding = { [weak self, weak panel, weak hosted] in
+                    guard let self, let panel, let hosted, let window = panel.view.window,
+                          let responder = window.firstResponder as? NSView, responder.isDescendant(of: hosted.view) else { return }
+                    panel.typesInFrame = false
+                    self.give(panel.view, in: window)
+                }
             }
         }
     }

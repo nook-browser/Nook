@@ -215,6 +215,8 @@ final class ExtensionFrameHost {
         var gone: (() -> Void)?
         /// The page in front became visible: the panel may hand it the keyboard.
         var showed: (() -> Void)?
+        /// It is about to hide: keys it has must go somewhere first, or AppKit leaves them with the window.
+        var hiding: (() -> Void)?
         /// Its web process went.
         var crashed: (() -> Void)?
         private let wrapper: URL
@@ -351,6 +353,7 @@ final class ExtensionFrameHost {
         private func updateVisibility() {
             let visible = shown && loaded && !ended
             guard view.isHidden == visible else { return }
+            if !visible { hiding?() }
             view.isHidden = !visible
             if visible { showed?() }
         }
