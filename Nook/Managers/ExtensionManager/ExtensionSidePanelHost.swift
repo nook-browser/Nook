@@ -324,7 +324,8 @@ final class ExtensionSidePanelHost {
         panels.filter { $0.itemID == itemID }.forEach(close)
     }
 
-    /// A tab that moved to a space another window shows takes its panel along; one that left the set closes it.
+    /// A tab that moved to a space another window shows takes its panel along; one that left the set closes it, whether a
+    /// window shows its new space or not.
     func tabMoved(_ itemID: UUID) {
         let registry = ExtensionSetRegistry.shared
         guard let windows = registry.browserManager?.windowRegistry,
@@ -332,9 +333,9 @@ final class ExtensionSidePanelHost {
         let moving = panels.filter { $0.itemID == itemID && $0.window?.spaceID != space }
         guard !moving.isEmpty else { return }
         for panel in moving {
+            guard registry.setID(forSpace: space) == panel.set else { close(panel); continue }
             guard let window = ((windows.activeWindow.map { [$0] } ?? []) + windows.allWindows)
                 .first(where: { $0.spaceID == space && $0.window != nil }) else { continue }
-            guard registry.setID(for: window) == panel.set else { close(panel); continue }
             panel.window = window
             // Any column of the new window may take the page.
             panel.holder = 0
