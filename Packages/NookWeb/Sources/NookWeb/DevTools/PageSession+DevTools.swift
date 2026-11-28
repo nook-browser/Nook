@@ -21,7 +21,8 @@ extension PageSession {
     }
 
     /// Developer Mode changed: script and handler on or off for every view, capture made or dropped. A capture a
-    /// debugger client forced stays, with bodies only while Developer Mode shows them.
+    /// debugger client forced stays, with bodies only while Developer Mode shows them: the capture drops the ones the
+    /// document shown still posts.
     /// ponytail: turned on while a client is attached, the document shown keeps its capture without bodies until it
     /// loads again, and the dev MCP's `network` detail finds no bodies on a page whose capture only a client forced.
     func setDeveloperMode(_ on: Bool) {
@@ -32,6 +33,7 @@ extension PageSession {
             on ? attachDevCaptureHandler(to: view) : detachDevCaptureHandler(from: view)
         }
         if on, devCapture == nil, primaryWebView != nil { devCapture = DevCapture() }
+        devCapture?.keepsBodies = bodies
         if !on { devCapture = nil }
     }
 
@@ -54,6 +56,7 @@ extension PageSession {
         controller.removeScriptMessageHandler(forName: DevPickerScript.handlerName, contentWorld: DevPickerScript.world)
         controller.add(self, contentWorld: DevPickerScript.world, name: DevPickerScript.handlerName)
         if devCapture == nil { devCapture = DevCapture() }
+        devCapture?.keepsBodies = developerModeOn
     }
 
     func detachDevCaptureHandler(from webView: WKWebView) {

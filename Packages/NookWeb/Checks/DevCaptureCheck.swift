@@ -25,6 +25,7 @@ struct DevCaptureCheck {
     @MainActor static func main() async {
         buffersAndParsing()
         onEntryFires()
+        noBodiesWithoutDeveloperMode()
         await forcedCaptureWithoutDeveloperMode()
         await forcedCaptureReadsNoBodies()
         await captureSurvivesHandlerReAdded()
@@ -72,6 +73,27 @@ struct DevCaptureCheck {
         heard = []
         capture.ingest((0..<250).map { ["k": "c", "level": "log", "msg": "x\($0)"] as [String: Any] }, frameURL: nil)
         precondition(heard.count == DevCapture.perFrameLimit - 10, "only admitted messages are heard: \(heard.count)")
+    }
+
+    /// Bodies are kept only while Developer Mode is on: once it is off, the bodies a page's script still posts (a document
+    /// loaded with them while a debugger client keeps the capture) are dropped, and the rest of each request is kept.
+    @MainActor static func noBodiesWithoutDeveloperMode() {
+        let capture = DevCapture(now: { 0 })
+        func post(_ id: String) {
+            capture.ingest([
+                ["k": "n", "id": id, "phase": "start", "kind": "fetch", "method": "POST", "url": "https://a.test/\(id)", "reqB": "sent"],
+                ["k": "n", "id": id, "phase": "end", "status": 200, "resB": "answer"],
+                ["k": "n", "id": id, "phase": "body", "resB": "streamed"],
+            ], frameURL: nil)
+        }
+        post("on")
+        capture.keepsBodies = false
+        post("off")
+        let on = capture.network.items.first { $0.key == "on" }, off = capture.network.items.first { $0.key == "off" }
+        precondition(on?.requestBody == "sent" && on?.responseBody == "streamed", "with Developer Mode on: \(String(describing: on))")
+        precondition(off?.state == .done && off?.status == 200 && off?.method == "POST", "the request itself: \(String(describing: off))")
+        precondition(off?.requestBody == nil && off?.responseBody == nil,
+                     "kept with Developer Mode off: \(String(describing: off?.requestBody)) \(String(describing: off?.responseBody))")
     }
 
     /// Developer Mode puts the capture script in the shared configuration. A debugger client forces it on one view

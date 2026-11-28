@@ -35,6 +35,9 @@ public final class DevCapture {
     }
     /// Hears each entry as it is logged: chrome.debugger turns them into the CDP events of its client.
     @ObservationIgnored public var onEntry: ((Entry) -> Void)?
+    /// Whether request and response bodies are kept: only while Developer Mode is on. A page's script may post them
+    /// anyway, as a document loaded with Developer Mode on does once it is off while a debugger client keeps the capture.
+    @ObservationIgnored public var keepsBodies = true
 
     /// The handler is in the page world, so any frame can post; one frame gets this many a second.
     static let perFrameLimit = 200
@@ -149,7 +152,7 @@ public final class DevCapture {
             var entry = DevNetworkEntry(key: id, kind: m["kind"] as? String ?? "other",
                                         method: m["method"] as? String ?? "GET", url: url)
             entry.requestHeaders = m["reqH"] as? [String: String] ?? [:]
-            entry.requestBody = m["reqB"] as? String
+            entry.requestBody = keepsBodies ? m["reqB"] as? String : nil
             entry.frameURL = frameURL
             if phase == "res" {
                 entry.state = .done
@@ -166,12 +169,12 @@ public final class DevCapture {
                 e.duration = duration
                 e.size = (m["size"] as? NSNumber)?.intValue ?? e.size
                 e.responseHeaders = m["resH"] as? [String: String] ?? [:]
-                e.responseBody = m["resB"] as? String
+                e.responseBody = keepsBodies ? m["resB"] as? String : nil
             }
             reportChange(id)
         // A body arrives on its own, so a stream that never ends cannot hold back the status.
         case "body":
-            network.update(key: id) { $0.responseBody = m["resB"] as? String }
+            if keepsBodies { network.update(key: id) { $0.responseBody = m["resB"] as? String } }
         case "fail":
             network.update(key: id) { e in
                 e.state = .failed
