@@ -19,6 +19,8 @@ import WebKit
 struct ExtensionCompatBridgeCheck {
     @MainActor
     static func main() {
+        // First: after the extension checks below, blocks sent to the main queue no longer run while this program spins.
+        keyboardGate()
         wake()
         loadKind()
         webNavigation()
@@ -145,6 +147,69 @@ struct ExtensionCompatBridgeCheck {
         precondition(update?["kind"] as? String == "update" && update?["previousVersion"] as? String == "0.9")
         bridge.contextUnloaded(context)
         precondition(ask() is NSNull)
+    }
+
+    /// Who may move the keyboard into or out of a side panel, on real views in a window that is never shown. A request no
+    /// event and no `give` stands behind is a page's `focus()`.
+    @MainActor
+    static func keyboardGate() {
+        _ = NSApplication.shared
+        let gate = ExtensionCompatKeyboard()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: true)
+        func view() -> GateView { let v = GateView(frame: NSRect(x: 0, y: 0, width: 40, height: 40)); v.gate = gate; return v }
+        let page = view(), panelPage = view(), hosted = view(), other = view(), field = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 22))
+        for v in [page, panelPage, other, field] as [NSView] { window.contentView!.addSubview(v) }
+        panelPage.addSubview(hosted)
+        gate.panel = { $0.isDescendant(of: panelPage) ? panelPage : nil }
+        gate.fallback = { _ in other }
+        gate.watch(window)
+        func turn() { spin(0.1) { false } }
+        func holder() -> NSResponder? { (window.firstResponder as? NSTextView)?.delegate as? NSResponder ?? window.firstResponder }
+
+        // One request into the panel, then two and three in one turn, from one page and from two: one restore, the page keeps it.
+        for requests in [[panelPage], [panelPage, panelPage], [panelPage, hosted], [panelPage, hosted, panelPage]] {
+            gate.give(page, in: window)
+            let before = page.became
+            requests.forEach { window.makeFirstResponder($0) }
+            precondition(window.firstResponder === window, "\(requests.count) requests: refused at once")
+            turn()
+            precondition(window.firstResponder === page && page.became == before + 1, "\(requests.count) requests: one restore")
+        }
+        // Out of the panel into a page: refused. Inside one panel a page moves it.
+        gate.give(hosted, in: window)
+        window.makeFirstResponder(page)
+        turn()
+        precondition(window.firstResponder === hosted)
+        window.makeFirstResponder(panelPage)
+        precondition(window.firstResponder === panelPage)
+        // The person's event: let through while AppKit dispatches it, and no longer once the run loop runs again.
+        gate.give(page, in: window)
+        gate.personActs(in: window)
+        window.makeFirstResponder(hosted)
+        precondition(window.firstResponder === hosted)
+        turn()
+        window.makeFirstResponder(page)
+        turn()
+        precondition(window.firstResponder === hosted, "the mark ended with the dispatch")
+        // The holder gone before its restore: the tab's page.
+        window.makeFirstResponder(other)
+        hosted.removeFromSuperview()
+        turn()
+        precondition(window.firstResponder === other)
+        panelPage.addSubview(hosted)
+        // A native text field: refused, it gets the keyboard back with its text and caret (AppKit ends its editing through
+        // the window first, so the field, not the window, held it); let through when the app says so for it.
+        gate.give(field, in: window)
+        let editor = window.firstResponder as! NSTextView
+        editor.insertText("https://exa", replacementRange: editor.selectedRange())
+        editor.setSelectedRange(NSRange(location: 5, length: 0))
+        window.makeFirstResponder(panelPage)
+        turn()
+        precondition(holder() === field && field.stringValue == "https://exa", "\(String(describing: holder())) \(field.stringValue)")
+        precondition((window.firstResponder as? NSTextView)?.selectedRange() == NSRange(location: 5, length: 0))
+        gate.refusesForNative = { $0 !== field }
+        window.makeFirstResponder(panelPage)
+        precondition(window.firstResponder === panelPage)
     }
 
     /// `idle`: the state an extension is told, and when Nook next has to look.
@@ -2058,5 +2123,18 @@ struct ExtensionCompatBridgeCheck {
                        "chrome-extension://abc", "null", ""] {
             precondition(!ExtensionCompatSiteCookies.isSiteOrigin(origin, hosts), origin)
         }
+    }
+}
+
+/// A view whose first responder changes the keyboard gate judges, counting how often it took the keyboard.
+@MainActor
+private final class GateView: NSView, KeyboardHolder {
+    weak var gate: ExtensionCompatKeyboard?
+    var became = 0
+    override var acceptsFirstResponder: Bool { true }
+    override func becomeFirstResponder() -> Bool {
+        guard gate?.mayBecomeFirstResponder(self) ?? true else { return false }
+        became += 1
+        return true
     }
 }

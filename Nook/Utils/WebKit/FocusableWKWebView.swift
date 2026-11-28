@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 
 // Simple subclass to ensure clicking a webview focuses its tab in the app state
 @MainActor
-final class FocusableWKWebView: WKWebView, SessionWebView {
+final class FocusableWKWebView: WKWebView, SessionWebView, KeyboardHolder {
     weak var owningSession: PageSession?
     var contextMenuBridge: WebContextMenuBridge?
     nonisolated private static let imageContentTypes: [UTType] = [
@@ -114,7 +114,7 @@ final class FocusableWKWebView: WKWebView, SessionWebView {
 
     /// A page's own `focus()` takes no keyboard from a side panel.
     override func becomeFirstResponder() -> Bool {
-        ExtensionSidePanelHost.shared.mayBecomeFirstResponder(self) && super.becomeFirstResponder()
+        ExtensionSidePanelHost.shared.keyboard.mayBecomeFirstResponder(self) && super.becomeFirstResponder()
     }
 
     // A page under the error page takes no keys: Space would start a video nobody can see.

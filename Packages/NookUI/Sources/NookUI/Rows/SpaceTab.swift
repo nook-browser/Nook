@@ -226,6 +226,7 @@ public struct SpaceTab: View {
             }
         }
         .onChange(of: isTextFieldFocused) { _, focused in
+            renameState.fieldFocused = focused
             if isRenaming && !focused { commitRename() }
         }
         .onChange(of: isRenaming) { _, renaming in
