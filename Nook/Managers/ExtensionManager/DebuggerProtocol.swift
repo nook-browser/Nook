@@ -474,21 +474,25 @@ enum DebuggerProtocol {
         if (!parses(code)) return null;
         // The tokens, enough to pair braces: comments, and what strings, templates and regular expressions hold, are
         // skipped. A block is bare when its `{` starts a statement (first, or after `;`, `{` or `}`) or follows a label.
-        // Ruling R55: the rewrite fails closed. A token read wrong may cost the answer, never change what the code does,
-        // so wherever the tokens cannot know what JavaScript reads, the code stays unrewritten: a lone `\r`, U+2028 or
-        // U+2029 (they end a `//` comment); a `-->` after a comment on its line; a `/` after `}` (block or object), or after
-        // `of`, `yield` or `await` (each a name somewhere: `await` in a nested function that is not async); a string or
-        // regular expression that meets a line break. A `/` after `)` opens a regular expression only after the head of
-        // `if`, `while`, `for` or `with`; after `.` it divides, after the spread `...` it opens one.
+        // Ruling R64: the tokens only propose where the last statement starts and ends; the engine's parses decide, so a
+        // token read wrong costs the answer and leaves what the code does alone. Each parse below says what it vouches
+        // for. One decision is left to the tokens: whether the statement is a declaration (see `declares`).
+        // Ruling R55: where the tokens cannot know what JavaScript reads, the code stays unrewritten: a lone `\r`, U+2028
+        // or U+2029 (they end a `//` comment, and the join test below drops what the tokens skip as one); a `-->` after a
+        // comment on its line; a `/` after `}` (block or object), or after `of`, `yield` or `await` (each a name
+        // somewhere: `await` in a nested function that is not async); a string or regular expression that meets a line
+        // break, and unpaired parentheses (the tokens are out of step). A `/` after `)` opens a regular expression only
+        // after the head of `if`, `while`, `for` or `with`; after `.` it divides, after the spread `...` it opens one.
         if (/\r(?!\n)|[\u2028\u2029]/.test(code)) return code;
         const tokens = [], open = [], parens = [], word = /(?!\s)[\w$\u0080-\uffff]/;
+        // A `word` holds no white space, Unicode's included (U+00A0 parts `function` from its name).
         const regexAfter = /^(return|typeof|instanceof|in|new|delete|void|throw|case|do|else|extends)$/;
         const starts = t => !t || t.text === ';' || t.text === '{' || t.text === '}';
         let i = 0, from = 0;
         const push = (text, kind, bare, extra) => tokens.push({ text, kind, bare, start: from, end: i, ...extra });
         const lineEnd = () => { const n = code.indexOf('\n', i); i = n < 0 ? code.length : n; };
-        // Where the line of a `-->` at i starts, looked for no further back than the token before it, so that all of them cost
-        // one pass over the code.
+        // Where the line of a `-->` at i starts, looked for no further back than the token before it: each look crosses
+        // only the gap since that token, so all of them together stay linear in the length of the code.
         const lineStart = t => { let b = i; while (b > (t ? t.end : 0) && code[b - 1] !== '\n') b--; return b; };
         // A template's text up to its end or its next `${`.
         const template = () => {
@@ -535,6 +539,8 @@ enum DebuggerProtocol {
             while (i < code.length && word.test(code[i])) i++;
             // A property name is never a keyword: a private `#name`, and a word after `.` or `?.`, unless that `.` ends a
             // number (`1. in x`).
+            // shortcut: after a fraction the `.` is taken for a number's end (`1.5.in / 2` reads `in` as the operator); the
+            // parses refuse what that proposes, so such code answers undefined; read numbers whole if it turns up.
             push(code.slice(start, i), 'word', undefined, { name: c === '#' || (!!t && t.text === '.' && !(before && /^[\d_]+$/.test(before.text))) });
           } else if (c === '(') {
             // A head's `(`: of `if`, `while`, `for`, `for await` or `with`. A method of that name is read as a head too.
@@ -575,31 +581,42 @@ enum DebuggerProtocol {
         }
         const end = k ? tokens[k - 1].end : 0;
         if (!end) return code;
-        // PROBES
+        // U+0001 parses inside a string, template, regular expression or comment (outside an escape) and never between
+        // tokens: where it parses at the end, the end lies in such text, and the code stays unrewritten.
+        // The labelled text puts a label before each bare block of the tail and a `break` to it at the end: it parses only
+        // where each of those braces opens a block statement that holds the end.
         const probe = (at, text) => parses(code.slice(0, at) + text + code.slice(at));
         let labelled = '', at = 0;
         blocks.forEach((b, n) => { labelled += `${code.slice(at, b)} $${n}:`; at = b; });
         labelled += code.slice(at, end) + blocks.map((_, n) => `;break $${n}`).join('') + code.slice(end);
         if (probe(end, '\x01') || (blocks.length && !parses(labelled))) return code;
-        // shortcut: 300 parses at most; past that, long code returns undefined instead of its last value.
+        // shortcut: about 300 parses at most (298 counted here, the last candidate may run 3 over, 3 more above); past
+        // that, long code returns undefined instead of its last value.
         let tries = 298, best = null, j = tokens.length - 1;
         for (let s = end; s >= 0 && tries > 0; s--) {
           if (s > 0 && !';{}\n'.includes(code[s - 1])) continue;
           while (j >= 0 && tokens[j].end > s) j--;
           const next = tokens[j + 1], after = tokens[j + 2];
-          // Inside a token, as a template's text, or behind a `;`, `{` or `}` that is no token but a comment's text: no
-          // statement starts there.
+          // Inside a token (a template's text, a string's line continuation), or behind a `;`, `{` or `}` the tokens take
+          // for a comment's text: not tried (where that is right, the `break;` probe below refuses it too).
           if ((next && next.start < s) || (s > 0 && code[s - 1] !== '\n' && (j < 0 || tokens[j].end !== s))) continue;
-          // R54
+          // After a line break, joined with a space the code must no longer parse: the statement above ends at the break
+          // (Ruling R54). With `;` in the break it must parse: the gap the tokens skipped held no code (R55's control).
+          // A refusal ends the search if it has kept a candidate, so a break the code runs across is never crossed.
           if (code[s - 1] === '\n' && j >= 0) {
             tries -= 2;
             const above = code.slice(0, tokens[j].end), below = code.slice(next ? next.start : s);
             if (parses(above + ' ' + below) || !parses(above + ';' + below)) { if (best) break; continue; }
           }
           tries--;
+          // A declaration in `return (` still parses but loses its hoisting or its binding, so no parse vouches for this
+          // test: it reads the first tokens at the candidate, so no comment between them can hide a declaration.
           const declares = next && (/^(\{|@|function|class)$/.test(next.text)
                                     || (after && ((next.text === 'async' && after.text === 'function') || (next.text === 'let' && after.text === '['))));
+          // The space keeps `return` from joining a name that ends just before the candidate (`a\u{62}` + `return`).
           const body = `${code.slice(0, s)} return (${code.slice(s, end)}\n)${code.slice(end)}`;
+          // `break;` parses at the candidate only inside a loop or a `switch`, or inside text or a comment: where it parses,
+          // the candidate is refused, so it never lies in text and its `return` never cuts a loop short.
           if (!declares && parses(body) && (tries--, !probe(s, 'break;'))) best = body; else if (best) break;
         }
         return best ?? code;
