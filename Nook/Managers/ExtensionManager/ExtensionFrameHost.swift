@@ -242,7 +242,7 @@ final class ExtensionFrameHost {
             configuration.userContentController = WKUserContentController()
             // As the panel's: an agent run may live in it while another tab is selected (E15).
             configuration.preferences.inactiveSchedulingPolicy = .none
-            let view = WKWebView(frame: .zero, configuration: configuration)
+            let view = PanelWebView(frame: .zero, configuration: configuration)
             view.isInspectable = true
             view.customUserAgent = PlatformUserAgent.custom
             self.token = token

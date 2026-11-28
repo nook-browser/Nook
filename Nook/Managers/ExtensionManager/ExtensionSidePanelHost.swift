@@ -75,6 +75,20 @@ final class ExtensionSidePanelHost {
     /// By window id: the panel where the person last clicked in that window, or that they just opened.
     @ObservationIgnored private var typingInPanel: [UUID: String] = [:]
     @ObservationIgnored private var monitor: Any?
+    /// An input event the monitor saw, once AppKit has dispatched it: from then on it is no longer the person acting.
+    @ObservationIgnored private var dispatched: NSEvent?
+    /// The view Nook is handing the keyboard to now (`give`).
+    @ObservationIgnored private var handing: NSView?
+    /// By window: its first responder before the change under way. AppKit reports a change before the new first
+    /// responder's `becomeFirstResponder` runs (measured, Task 21), which is where `mayBecomeFirstResponder` reads it.
+    @ObservationIgnored private var responders: [ObjectIdentifier: Responders] = [:]
+    @MainActor
+    private final class Responders {
+        var observation: NSKeyValueObservation?
+        weak var previous: NSResponder?
+        /// The view that gets the keyboard back after a page's request was refused, until the next turn gives it.
+        weak var restoring: NSView?
+    }
 
     private init() {
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] note in
@@ -82,6 +96,7 @@ final class ExtensionSidePanelHost {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.panels.filter { $0.window == nil || $0.window?.window === closing }.forEach(self.close)
+                if let closing { self.responders[ObjectIdentifier(closing)] = nil }
             }
         }
     }
@@ -101,7 +116,7 @@ final class ExtensionSidePanelHost {
         // While another tab is selected the page is in no window, where WebKit would suspend it, and an agent run
         // lives in it (E15). This copy's preferences are its own.
         configuration.preferences.inactiveSchedulingPolicy = .none
-        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 720), configuration: configuration)
+        let view = PanelWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 720), configuration: configuration)
         view.isInspectable = true
         let panel = Panel(view: view, context: context, set: manager.setID, window: window, itemID: perTab ? window.selectedItemID : nil,
                           sawTab: { [weak manager] id, context in manager?.compatDebugger.sawTab(id, in: context) }, closed: closed)
@@ -166,9 +181,8 @@ final class ExtensionSidePanelHost {
         guard let index = panels.firstIndex(where: { $0 === panel }) else { return }
         // Keys that went to the panel go to the page again, not nowhere until a click.
         if let nsWindow = panel.view.window, let responder = nsWindow.firstResponder as? NSView, responder.isDescendant(of: panel.view),
-           let window = panel.window, let item = window.selectedItemID,
-           let page = ExtensionSetRegistry.shared.browserManager?.getWebView(for: item, in: window.id) {
-            nsWindow.makeFirstResponder(page)
+           let page = page(of: panel) {
+            give(page, in: nsWindow)
         }
         // The view leaves the window with the column, so the panel slides out with its page.
         withAnimation(NookDesign.Motion.standard) { _ = panels.remove(at: index) }
@@ -188,9 +202,22 @@ final class ExtensionSidePanelHost {
         panel.closed()
     }
 
+    /// The frame goes; keys it had go to the tab's page, as a closing panel's do.
     private func endHosted(_ panel: Panel) {
+        if let view = panel.hosted?.view, let window = view.window, let responder = window.firstResponder as? NSView,
+           responder.isDescendant(of: view), let page = page(of: panel) {
+            panel.typesInFrame = false
+            if let state = panel.window, typingInPanel[state.id] == panel.documentId { typingInPanel[state.id] = nil }
+            give(page, in: window)
+        }
         panel.hosted?.end()
         panel.hosted = nil
+    }
+
+    /// The page of the tab selected in the panel's window.
+    private func page(of panel: Panel) -> NSView? {
+        guard let window = panel.window, let item = window.selectedItemID else { return nil }
+        return ExtensionSetRegistry.shared.browserManager?.getWebView(for: item, in: window.id)
     }
 
     /// The panel's page, or the frame it hosts, lost its web process; the two share one (measured). The frame goes and
@@ -252,10 +279,10 @@ final class ExtensionSidePanelHost {
                 }
                 hosted.crashed = { [weak self, weak panel] in if let panel { self?.processGone(panel) } }
                 // Keys the panel had go to the framed page once it shows, as focus goes into a frame that takes it.
-                hosted.showed = { [weak panel] in
-                    guard let panel, let window = panel.view.window, window.firstResponder === panel.view else { return }
+                hosted.showed = { [weak self, weak panel] in
+                    guard let self, let panel, let window = panel.view.window, window.firstResponder === panel.view else { return }
                     panel.typesInFrame = true
-                    window.makeFirstResponder(panel.keyView)
+                    self.give(panel.keyView, in: window)
                 }
             }
         }
@@ -302,18 +329,20 @@ final class ExtensionSidePanelHost {
 
     /// The column put the panel's page in its window. First responder changes on the next turn, out of SwiftUI's update.
     func didShow(_ panel: Panel) {
+        if let window = panel.view.window { watchResponder(of: window) }
         guard panel.isNew else { return }
         DispatchQueue.main.async { [weak self, weak panel] in
             guard let self, let panel, panel.isNew, self.panels.contains(where: { $0 === panel }),
                   let window = panel.view.window else { return }
             panel.isNew = false
-            window.makeFirstResponder(panel.keyView)
+            self.give(panel.keyView, in: window)
         }
     }
 
     /// Brings the panel's page keyboard focus while it shows. It selects no tab.
     func focus(_ panel: Panel) {
-        panel.view.window?.makeFirstResponder(panel.keyView)
+        guard let window = panel.view.window else { return }
+        give(panel.keyView, in: window)
     }
 
     /// Whether `responder` is in a panel of `set`: the agent's keys may take first responder from it (ruling R32).
@@ -334,6 +363,8 @@ final class ExtensionSidePanelHost {
             if let self, let window = event.window {
                 if event.type != .keyDown { self.mouseDown(event, in: window) }
                 else if !DebuggerProtocol.sent(event) { self.keyDown(in: window) }
+                // The main queue runs this once AppKit has dispatched the event.
+                DispatchQueue.main.async { [weak self] in self?.dispatched = event }
             }
             return event
         }
@@ -347,6 +378,20 @@ final class ExtensionSidePanelHost {
     private func mouseDown(_ event: NSEvent, in window: NSWindow) {
         guard let state = state(of: window) else { return }
         let hit = window.contentView?.hitTest(event.locationInWindow)
+        // A click while WebKit's autocorrection bubble shows is spent by AppKit on accepting the correction: the web view
+        // under the pointer gets neither the keyboard nor the click (measured, Task 21: no first responder change, no
+        // mouseDown). Accepted here first, the click goes through. The bubble is the holder's, or the clicked page's when
+        // that page moved its own focus. Remove when AppKit delivers that click.
+        let entry = responders[ObjectIdentifier(window)]
+        if let web = hit.flatMap({ sequence(first: $0, next: \.superview).first { $0 is WKWebView } }) {
+            // The view a refused request is about to give the keyboard back to holds it as far as the person knows.
+            let holder = (window.firstResponder as? WKWebView) ?? (entry?.restoring as? WKWebView)
+            if holder !== web {
+                for view in [holder, web].compactMap({ $0 }) { NSSpellChecker.shared.dismissCorrectionIndicator(for: view) }
+            }
+            // The click decides where the keyboard goes.
+            entry?.restoring = nil
+        }
         let clicked = panels.first { $0.view.window === window && hit?.isDescendant(of: $0.view) == true }
         typingInPanel[state.id] = clicked?.documentId
         if let clicked { clicked.typesInFrame = clicked.hosted.map { hit?.isDescendant(of: $0.view) == true } ?? false }
@@ -357,7 +402,58 @@ final class ExtensionSidePanelHost {
         guard let id = state(of: window).flatMap({ typingInPanel[$0.id] }),
               let panel = panels.first(where: { $0.documentId == id }), panel.view.window === window,
               let responder = window.firstResponder, isDrivenPage(responder) else { return }
-        window.makeFirstResponder(panel.keyView)
+        give(panel.keyView, in: window)
+    }
+
+    /// Moves the keyboard for the person or for Nook: `mayBecomeFirstResponder` lets it into or out of a panel.
+    func give(_ view: NSView, in window: NSWindow) {
+        handing = view
+        defer { handing = nil }
+        window.makeFirstResponder(view)
+    }
+
+    /// WebKit makes a web view first responder when its page calls `focus()`, even from a view that does not hold the
+    /// keyboard (measured, Task 21: an offscreen tab's page took it from the hosted chat). Into or out of a panel only the
+    /// person moves the keyboard, with an input event being dispatched, or Nook (`give`); a page's request is refused, and
+    /// the view that held the keyboard gets it back. VoiceOver and Switch Control move it the way a page does, so with
+    /// either on nothing is refused.
+    /// shortcut: a Tab that WebKit passes to the next key view crosses into or out of a panel only by a click, upgrade
+    /// when a panel joins the window's key view loop.
+    func mayBecomeFirstResponder(_ view: NSView) -> Bool {
+        guard let window = view.window, let previous = responders[ObjectIdentifier(window)]?.previous as? NSView,
+              previous !== view, previous.window === window, previous is WKWebView,
+              isInPanel(view) || isInPanel(previous), handing !== view, !isPersonsInput(in: window),
+              !NSWorkspace.shared.isVoiceOverEnabled, !NSWorkspace.shared.isSwitchControlEnabled else { return true }
+        // AppKit makes the window first responder when the new one refuses, once the old one has resigned.
+        let entry = responders[ObjectIdentifier(window)]
+        entry?.restoring = previous
+        DispatchQueue.main.async { [weak self, weak window, weak previous, weak entry] in
+            guard let self, let window, let previous, let entry, entry.restoring === previous else { return }
+            entry.restoring = nil
+            guard previous.window === window, window.firstResponder === window else { return }
+            self.give(previous, in: window)
+        }
+        return false
+    }
+
+    private func isInPanel(_ view: NSView) -> Bool {
+        panels.contains { view.isDescendant(of: $0.view) }
+    }
+
+    /// A click or key in `window` that AppKit is dispatching now.
+    private func isPersonsInput(in window: NSWindow) -> Bool {
+        guard let event = NSApp.currentEvent, event.window === window, event !== dispatched else { return false }
+        return [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown].contains(event.type)
+    }
+
+    private func watchResponder(of window: NSWindow) {
+        let id = ObjectIdentifier(window)
+        guard responders[id] == nil else { return }
+        let entry = Responders()
+        entry.observation = window.observe(\.firstResponder, options: [.old]) { [weak entry] _, change in
+            MainActor.assumeIsolated { entry?.previous = change.oldValue ?? nil }
+        }
+        responders[id] = entry
     }
 
     /// Whether `responder` is the page of a tab a debugger client is attached to.
@@ -367,6 +463,13 @@ final class ExtensionSidePanelHost {
               let page = sequence(first: view, next: \.superview).first(where: { $0 is WKWebView }) as? WKWebView,
               let session = registry.browserManager?.tabs.session(for: page) else { return false }
         return registry.loadedManagers.contains { $0.compatDebugger.isAttached(session.itemID) }
+    }
+}
+
+/// A panel's page, and the site its frame hosts: a page's own `focus()` moves no keyboard into or out of a panel.
+final class PanelWebView: WKWebView {
+    override func becomeFirstResponder() -> Bool {
+        ExtensionSidePanelHost.shared.mayBecomeFirstResponder(self) && super.becomeFirstResponder()
     }
 }
 

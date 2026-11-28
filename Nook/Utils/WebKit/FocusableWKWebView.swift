@@ -112,6 +112,11 @@ final class FocusableWKWebView: WKWebView, SessionWebView {
     /// Never while hidden under the person's page as the agent's: it would take their typing.
     override var acceptsFirstResponder: Bool { !(superview is AgentPageHostView || superview is LookupReaderHostView) }
 
+    /// A page's own `focus()` takes no keyboard from a side panel.
+    override func becomeFirstResponder() -> Bool {
+        ExtensionSidePanelHost.shared.mayBecomeFirstResponder(self) && super.becomeFirstResponder()
+    }
+
     // A page under the error page takes no keys: Space would start a video nobody can see.
     override func keyDown(with event: NSEvent) {
         if owningSession?.loadError == nil { super.keyDown(with: event) }

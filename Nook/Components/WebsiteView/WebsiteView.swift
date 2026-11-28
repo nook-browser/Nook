@@ -718,13 +718,13 @@ struct TabCompositorWrapper: NSViewRepresentable {
                     for subview in nsView.subviews.reversed() {
                         if subview is SplitDropCaptureView { continue }
                         if let webView = subview as? WKWebView, !webView.isHidden {
-                            window.makeFirstResponder(webView)
+                            ExtensionSidePanelHost.shared.give(webView, in: window)
                             return
                         }
                         // Split view: the selected pane's page
                         if let pane = subview as? SplitPaneView, pane.itemID == currentId,
                            let webView = pane.content.subviews.first(where: { $0 is WKWebView }) {
-                            window.makeFirstResponder(webView)
+                            ExtensionSidePanelHost.shared.give(webView, in: window)
                             return
                         }
                     }
