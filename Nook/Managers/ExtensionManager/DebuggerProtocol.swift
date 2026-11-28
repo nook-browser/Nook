@@ -600,10 +600,14 @@ enum DebuggerProtocol {
         blocks.forEach((b, n) => { labelled += `${code.slice(at, b)} ${mark}${n}:`; at = b; });
         labelled += code.slice(at, end) + blocks.map((_, n) => `;break ${mark}${n}`).join('') + code.slice(end);
         if (probe(end, '\x01') || (blocks.length && !parses(labelled))) return code;
-        // shortcut: the search stops once 300 parses are made, those above included (its last candidate may add 4), so a
-        // last statement over some 290 lines answers undefined (some 70 when each line is a statement of a callback's body).
+        // shortcut: the search stops once `budget` parses are made, those above included (its last candidate may add 4):
+        // 300 for code up to 50 KB, and for larger code as many as keep one call to some 15 MB of parsed text, never
+        // fewer than 30, because this runs on the page's thread; so a long last statement in very large code answers
+        // undefined. A line costs a parse, a line holding braces or a statement more: with 300, a last statement keeps
+        // its answer up to some 290 lines, rows of objects up to some 98, a callback's body up to some 73.
+        const budget = Math.max(30, Math.min(300, Math.floor(15e6 / code.length)));
         let best = null, j = tokens.length - 1;
-        for (let s = end; s >= 0 && made < 300; s--) {
+        for (let s = end; s >= 0 && made < budget; s--) {
           if (s > 0 && !';{}\n'.includes(code[s - 1])) continue;
           while (j >= 0 && tokens[j].end > s) j--;
           const next = tokens[j + 1], after = tokens[j + 2];
