@@ -69,6 +69,13 @@ final class ExtensionCompatSidePanel: ExtensionCompatAPI {
 
     // MARK: - A frame the app hosts for a panel (`ExtensionFrameHost`)
 
+    /// Which of one window's panels, oldest first, it shows: the selected tab's own, the one opened last, before one for
+    /// the whole window; of those, the one opened or focused last (the larger `raised`).
+    nonisolated static func shownPanel(_ panels: [(tab: UUID?, raised: Int)], selected: UUID?) -> Int? {
+        panels.lastIndex { $0.tab != nil && $0.tab == selected }
+            ?? panels.indices.filter { panels[$0].tab == nil }.max { panels[$0].raised < panels[$1].raised }
+    }
+
     /// A hosted frame's box as the panel's page reports it (CSS pixels of its viewport), in points of the panel's view:
     /// nil unless the state is one of the three, every number is finite, no size is negative, nothing lies beyond
     /// `largest` points once scaled, and the box is at most four times as wide and as tall as the panel's view. The page is the extension's own, but a frame that is no rectangle must never reach

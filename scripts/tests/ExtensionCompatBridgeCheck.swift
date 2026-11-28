@@ -38,6 +38,7 @@ struct ExtensionCompatBridgeCheck {
         sidePanelDisabledTabCloses()
         sidePanelClosedByPageForgetsIt()
         sidePanelLayoutSide()
+        sidePanelShownInAWindow()
         consent()
         debuggerSessions()
         debuggerAccess()
@@ -637,6 +638,22 @@ struct ExtensionCompatBridgeCheck {
         _ = call("open", [["tabId": 9]], nil)
         precondition(shown().count == 4 && shown()[3].focused == 2)
         precondition(panelDocuments(call("contexts", [], nil)) == ["doc2", "doc3", "doc4"])
+    }
+
+    /// sidePanelShownInAWindow: a window shows its selected tab's own panel, the one opened last, before one for the whole
+    /// window; of those, the one opened or focused last, wherever it is in the list, as an extension's panel another
+    /// extension's hid comes back when it is opened again.
+    static func sidePanelShownInAWindow() {
+        typealias P = ExtensionCompatSidePanel
+        let a = UUID(), b = UUID()
+        precondition(P.shownPanel([(nil, 1), (nil, 2)], selected: a) == 1, "the one opened last")
+        precondition(P.shownPanel([(nil, 3), (nil, 2)], selected: a) == 0, "the one focused since")
+        // A tab's own panel on its tab, whatever was raised since; the window's one on another tab.
+        precondition(P.shownPanel([(nil, 3), (a, 1), (nil, 2)], selected: a) == 1)
+        precondition(P.shownPanel([(nil, 3), (a, 1), (nil, 2)], selected: b) == 0)
+        // Two panels of one tab: the one opened last.
+        precondition(P.shownPanel([(a, 2), (a, 1)], selected: a) == 1)
+        precondition(P.shownPanel([(a, 1)], selected: b) == nil && P.shownPanel([], selected: a) == nil)
     }
 
     /// `getLayout` names the side the app docks panels on.

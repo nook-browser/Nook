@@ -36,6 +36,8 @@ final class ExtensionSidePanelHost {
         fileprivate let delegate: PanelDelegate
         /// Takes first responder the first time it shows, as a panel the person just opened does.
         fileprivate var isNew = true
+        /// When it was last opened or focused: of a window's panels for the whole window, the last raised shows.
+        fileprivate(set) var raised = 0
         /// Set by the column that last took the page; one that is leaving never takes it back.
         var holder = 0
         /// The frame of one of the extension's own sites that the frame host shows over the page, and its relay.
@@ -73,6 +75,8 @@ final class ExtensionSidePanelHost {
 
     /// Oldest first.
     private(set) var panels: [Panel] = []
+    /// The last `Panel.raised` given.
+    @ObservationIgnored private var raises = 0
     /// By window id: the panel where the person last clicked in that window, or that they just opened.
     @ObservationIgnored private var typingInPanel: [UUID: String] = [:]
     @ObservationIgnored private var monitor: Any?
@@ -119,6 +123,8 @@ final class ExtensionSidePanelHost {
         view.isInspectable = true
         let panel = Panel(view: view, context: context, set: manager.setID, window: window, itemID: perTab ? window.selectedItemID : nil,
                           sawTab: { [weak manager] id, context in manager?.compatDebugger.sawTab(id, in: context) }, closed: closed)
+        raises += 1
+        panel.raised = raises
         panel.delegate.extensionName = context.webExtension.displayName
         panel.delegate.home = url
         panel.delegate.closed = { [weak self, weak panel] in if let panel { self?.close(panel) } }
@@ -339,10 +345,10 @@ final class ExtensionSidePanelHost {
 
     // MARK: - Showing
 
-    /// The panel `window` shows: its selected tab's before the window's own, the one opened last first.
+    /// The panel `window` shows: its selected tab's before the window's own, as `shownPanel` picks.
     func panel(in window: BrowserWindowState) -> Panel? {
         let mine = panels.filter { $0.window === window }
-        return mine.last { $0.itemID != nil && $0.itemID == window.selectedItemID } ?? mine.last { $0.itemID == nil }
+        return ExtensionCompatSidePanel.shownPanel(mine.map { ($0.itemID, $0.raised) }, selected: window.selectedItemID).map { mine[$0] }
     }
 
     /// The column put the panel's page in its window. First responder changes on the next turn, out of SwiftUI's update.
@@ -357,8 +363,18 @@ final class ExtensionSidePanelHost {
         }
     }
 
-    /// Brings the panel's page keyboard focus while it shows. It selects no tab.
+    /// Brings the panel's page keyboard focus while it shows. It selects no tab. A panel for the whole window that another
+    /// one hid comes in front of it, its page as it was, and takes the keyboard once its column shows it.
     func focus(_ panel: Panel) {
+        raises += 1
+        panel.raised = raises
+        if panel.view.window == nil, let state = panel.window, self.panel(in: state) === panel {
+            panel.isNew = true
+            typingInPanel[state.id] = panel.documentId
+            // Which panel a window shows is not observed: the list changing is what views watch.
+            panels = panels
+            return
+        }
         guard let window = panel.view.window else { return }
         moveKeyboard(to: panel.keyView, in: window)
     }
