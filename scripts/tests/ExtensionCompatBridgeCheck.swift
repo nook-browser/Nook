@@ -53,6 +53,7 @@ struct ExtensionCompatBridgeCheck {
         socketRefusesRedirect()
         socketLargeMessage()
         socketTooLargeAndSessionGone()
+        socketLateCallbackOfAnEndedSession()
         socketLimit()
         downloadWritesUniqueFile()
         filenameCannotEscapeFolder()
@@ -1791,6 +1792,33 @@ struct ExtensionCompatBridgeCheck {
         precondition(again.opened != nil && sockets.session != nil)
         sockets.contextUnloaded(context)
         precondition(sockets.session == nil)
+    }
+
+    /// A callback of a task of the session the last socket ended, coming after the next socket's new session made a task
+    /// of the same id (an id is unique only within its session), reaches no socket: the new one opens as it would.
+    @MainActor
+    static func socketLateCallbackOfAnEndedSession() {
+        let (server, sockets, context) = socketHarness()
+        let url = "ws://127.0.0.1:\(server.port)/"
+        let first = openSocket(sockets, url, context: context)
+        spin(5) { first.opened != nil }
+        let ended = sockets.session!, delegate = ended.delegate as! URLSessionWebSocketDelegate
+        var tasks: [URLSessionTask] = []
+        Task { tasks = await ended.allTasks }
+        spin(5) { !tasks.isEmpty }
+        let late = tasks[0] as! URLSessionWebSocketTask
+        first.socket.receive(["close": ["code": 1000]])
+        spin(5) { first.ended }
+        precondition(sockets.session == nil, "the first session was not ended")
+        let second = openSocket(sockets, url, context: context)
+        delegate.urlSession?(ended, webSocketTask: late, didOpenWithProtocol: "late")
+        spin(5) { second.opened != nil }
+        let next = sockets.session!
+        Task { tasks = await next.allTasks }
+        spin(5) { tasks.first !== late }
+        precondition(tasks.first?.taskIdentifier == late.taskIdentifier, "ids \(late.taskIdentifier) and \(tasks.first?.taskIdentifier ?? -1)")
+        precondition(second.opened == "" && second.posted.count == 1, "the new socket heard the old task: \(second.posted)")
+        sockets.contextUnloaded(context)
     }
 
     /// 64 open sockets per extension: the next one fails as a dropped connection does, and one that closes makes room.
