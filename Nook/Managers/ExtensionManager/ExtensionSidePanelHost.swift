@@ -175,10 +175,10 @@ final class ExtensionSidePanelHost {
     /// Ends a panel: the compat class asked, the page called `window.close()`, or its tab, window or extension went.
     func close(_ panel: Panel) {
         guard let index = panels.firstIndex(where: { $0 === panel }) else { return }
-        // Keys that went to the panel go to the page again, not nowhere until a click.
-        if let nsWindow = panel.view.window, let responder = nsWindow.firstResponder as? NSView, responder.isDescendant(of: panel.view),
-           let page = page(of: panel) {
-            give(page, in: nsWindow)
+        // Keys that went to the panel go to the page again, not nowhere until a click, and so does a restore waiting for it.
+        if let nsWindow = panel.view.window, let page = page(of: panel) {
+            if (nsWindow.firstResponder as? NSView)?.isDescendant(of: panel.view) == true { give(page, in: nsWindow) }
+            keyboard.redirectRestore(from: panel.view, to: page, in: nsWindow)
         }
         // The view leaves the window with the column, so the panel slides out with its page.
         withAnimation(NookDesign.Motion.standard) { _ = panels.remove(at: index) }
@@ -198,13 +198,15 @@ final class ExtensionSidePanelHost {
         panel.closed()
     }
 
-    /// The frame goes; keys it had go to the tab's page, as a closing panel's do.
+    /// The frame goes; keys it had go to the tab's page, as a closing panel's do, and so does a restore waiting for it.
     private func endHosted(_ panel: Panel) {
-        if let view = panel.hosted?.view, let window = view.window, let responder = window.firstResponder as? NSView,
-           responder.isDescendant(of: view), let page = page(of: panel) {
-            panel.typesInFrame = false
-            if let state = panel.window, typingInPanel[state.id] == panel.documentId { typingInPanel[state.id] = nil }
-            give(page, in: window)
+        if let view = panel.hosted?.view, let window = view.window, let page = page(of: panel) {
+            if (window.firstResponder as? NSView)?.isDescendant(of: view) == true {
+                panel.typesInFrame = false
+                if let state = panel.window, typingInPanel[state.id] == panel.documentId { typingInPanel[state.id] = nil }
+                give(page, in: window)
+            }
+            keyboard.redirectRestore(from: view, to: page, in: window)
         }
         panel.hosted?.end()
         panel.hosted = nil
@@ -280,12 +282,14 @@ final class ExtensionSidePanelHost {
                     panel.typesInFrame = true
                     self.give(panel.keyView, in: window)
                 }
-                // The panel stays while its frame hides: the keys go to the panel's page.
+                // The panel stays while its frame hides: the keys go to the panel's page, and so does a restore waiting for it.
                 hosted.hiding = { [weak self, weak panel, weak hosted] in
-                    guard let self, let panel, let hosted, let window = panel.view.window,
-                          let responder = window.firstResponder as? NSView, responder.isDescendant(of: hosted.view) else { return }
-                    panel.typesInFrame = false
-                    self.give(panel.view, in: window)
+                    guard let self, let panel, let hosted, let window = panel.view.window else { return }
+                    if (window.firstResponder as? NSView)?.isDescendant(of: hosted.view) == true {
+                        panel.typesInFrame = false
+                        self.give(panel.view, in: window)
+                    }
+                    self.keyboard.redirectRestore(from: hosted.view, to: panel.view, in: window)
                 }
             }
         }
@@ -364,11 +368,15 @@ final class ExtensionSidePanelHost {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) { [weak self] event in
             if let self, let window = event.window {
+                // WebKit hands a key its page did not handle back to `NSApp.sendEvent` from inside a run loop callout,
+                // where a page's request may follow in the same callout. Measured: the main run loop is in a mode there
+                // and in none while NSApp dispatches an event from its queue, which alone is the person's act.
+                let dispatched = RunLoop.main.currentMode == nil
                 if event.type != .keyDown {
-                    self.keyboard.personActs(in: window)
+                    if dispatched { self.keyboard.personActs(in: window) }
                     self.mouseDown(event, in: window)
                 } else if !DebuggerProtocol.sent(event) {
-                    self.keyboard.personActs(in: window)
+                    if dispatched { self.keyboard.personActs(in: window) }
                     self.keyDown(in: window)
                 }
             }

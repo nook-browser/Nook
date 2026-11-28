@@ -109,6 +109,14 @@ final class ExtensionCompatKeyboard {
         watched[ObjectIdentifier(window)]?.restoring
     }
 
+    /// `leaving` closes, hides or goes in this turn: a restore pending for it or for a view inside it gives the keyboard to
+    /// `instead`, as the hand-over away from it does, so the keyboard never ends on the window or on a view that is gone.
+    func redirectRestore(from leaving: NSView, to instead: NSView, in window: NSWindow) {
+        guard let entry = watched[ObjectIdentifier(window)], entry.restoring?.isDescendant(of: leaving) == true else { return }
+        entry.restoring = instead
+        entry.selection = []
+    }
+
     private func isTheirs(_ window: NSWindow) -> Bool {
         dispatching === window || handing != nil || NSWorkspace.shared.isVoiceOverEnabled || NSWorkspace.shared.isSwitchControlEnabled
     }
@@ -118,6 +126,11 @@ final class ExtensionCompatKeyboard {
     /// request is refused and the holder gets the keyboard back on the next turn. Inside one panel (its page and its own
     /// hosted frame) a page may move it, as in Chrome, where the frame is part of the panel's page. VoiceOver and Switch
     /// Control move focus the way a page does, so with either on nothing is refused.
+    /// ponytail: a Tab key that WebKit passes out of a page later, as it does, is refused across a panel's boundary, since
+    /// panels are not in the key view loop; put them in it if Tab must cross.
+    /// ponytail: a focus another assistive app (not VoiceOver or Switch Control) sets arrives like a page's `focus()` and
+    /// is refused (measured with a probe setting `AXFocused` from another process); to tell it apart, watch for
+    /// `AXEnhancedUserInterface` or `AXManualAccessibility` set on the application.
     func mayBecomeFirstResponder(_ view: NSView) -> Bool {
         guard let window = view.window, let entry = watched[ObjectIdentifier(window)] else { return true }
         // While a refused request's restore is pending the window holds the keyboard, for the holder that gets it back.
@@ -136,9 +149,10 @@ final class ExtensionCompatKeyboard {
         guard entry.restoring == nil else { return }
         entry.restoring = holder
         entry.selection = holder === entry.editing ? entry.editingSelection : []
-        DispatchQueue.main.async { [weak self, weak window, weak entry, weak holder] in
+        DispatchQueue.main.async { [weak self, weak window, weak entry] in
             guard let self, let window, let entry else { return }
-            let selection = entry.selection
+            // Read now: the holder's panel or frame may have gone meanwhile and sent the restore elsewhere.
+            let holder = entry.restoring, selection = entry.selection
             entry.restoring = nil
             entry.selection = []
             // The person or Nook gave the keyboard to something else meanwhile.

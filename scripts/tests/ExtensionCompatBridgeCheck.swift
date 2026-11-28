@@ -199,6 +199,28 @@ struct ExtensionCompatBridgeCheck {
         turn()
         precondition(window.firstResponder === other)
         panelPage.addSubview(hosted)
+        // A restore waiting for a panel or a frame that closes, goes or hides in the same turn goes where the hand-over away
+        // from it sends the keyboard: the tab's page for a closing panel or a frame that goes, the panel's page for a frame
+        // that hides. Never the window, a view on its way out or a hidden one.
+        gate.give(panelPage, in: window)
+        window.makeFirstResponder(page)
+        gate.redirectRestore(from: panelPage, to: page, in: window)
+        turn()
+        precondition(window.firstResponder === page, "a closing panel's restore: \(String(describing: window.firstResponder))")
+        gate.give(hosted, in: window)
+        window.makeFirstResponder(page)
+        hosted.removeFromSuperview()
+        gate.redirectRestore(from: hosted, to: page, in: window)
+        turn()
+        precondition(window.firstResponder === page, "a frame's restore after it went: \(String(describing: window.firstResponder))")
+        panelPage.addSubview(hosted)
+        gate.give(hosted, in: window)
+        window.makeFirstResponder(page)
+        hosted.isHidden = true
+        gate.redirectRestore(from: hosted, to: panelPage, in: window)
+        turn()
+        precondition(window.firstResponder === panelPage, "a hidden frame's restore: \(String(describing: window.firstResponder))")
+        hosted.isHidden = false
         // A native text field: refused, it gets the keyboard back with its text and caret (AppKit ends its editing through
         // the window first, so the field, not the window, held it); let through when the app says so for it.
         gate.give(field, in: window)
