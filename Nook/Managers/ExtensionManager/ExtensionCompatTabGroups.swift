@@ -25,6 +25,42 @@ final class ExtensionCompatTabGroups: ExtensionCompatAPI {
         emit = { [weak bridge] event, arguments, context in bridge?.emit(event, arguments, to: context) }
     }
 
+    /// Whether a group's title matches a query's pattern, as Chrome matches it: `*` any run of characters, none
+    /// included, `?` exactly one, a backslash makes the next character plain (a lone one at the end is a plain
+    /// backslash), anything else itself, case-sensitive, by Characters. On a mismatch it goes back to the last `*` only,
+    /// so its time is at most the title's length times the pattern's.
+    nonisolated static func title(_ title: String, matches pattern: String) -> Bool {
+        enum Token: Equatable { case any, one, plain(Character) }
+        var tokens: [Token] = [], escaped = false
+        for character in pattern {
+            if escaped {
+                tokens.append(.plain(character))
+                escaped = false
+            } else if character == "\\" {
+                escaped = true
+            } else {
+                tokens.append(character == "*" ? .any : character == "?" ? .one : .plain(character))
+            }
+        }
+        if escaped { tokens.append(.plain("\\")) }
+        let text = Array(title)
+        var t = 0, p = 0, star: Int?, resume = 0
+        while t < text.count {
+            if p < tokens.count, tokens[p] == .any {
+                (star, resume, p) = (p, t, p + 1)
+            } else if p < tokens.count, tokens[p] == .one || tokens[p] == .plain(text[t]) {
+                (t, p) = (t + 1, p + 1)
+            } else if let star {
+                // The last `*` takes one character more.
+                resume += 1
+                (t, p) = (resume, star + 1)
+            } else {
+                return false
+            }
+        }
+        return tokens[p...].allSatisfy { $0 == .any }
+    }
+
     private struct Group: Equatable {
         let id: Int
         var title = ""
@@ -95,8 +131,7 @@ final class ExtensionCompatTabGroups: ExtensionCompatAPI {
                 wanted.allSatisfy { key, value in
                     guard key == "title" else { return (info[key] as? NSObject)?.isEqual(value) == true }
                     guard let pattern = value as? String, let title = info[key] as? String else { return false }
-                    // LIKE never matches an empty pattern, not even an empty title (measured).
-                    return pattern.isEmpty ? title.isEmpty : NSPredicate(format: "SELF LIKE %@", pattern).evaluate(with: title)
+                    return Self.title(title, matches: pattern)
                 }
             }
         case "update":

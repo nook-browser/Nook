@@ -1457,6 +1457,19 @@ struct ExtensionCompatBridgeCheck {
         precondition(ids(value("query", [["title": "Cl?ude"]])) == [3] && ids(value("query", [["title": "*"]])) == [3, 4])
         precondition(ids(value("query", [["title": "cl*"]])) == [] && ids(value("query", [["title": "Cl\\*"]])) == [])
         precondition(ids(value("query", [["title": ""]])) == [4] && ids(value("query", [["title": 3]])) == [])
+        // A lone backslash at the end is a plain one: no group here ends with one.
+        precondition(ids(value("query", [["title": "C:\\"]])) == [])
+        func matches(_ title: String, _ pattern: String) -> Bool { ExtensionCompatTabGroups.title(title, matches: pattern) }
+        precondition(matches("Claude", "Cl*") && matches("Claude", "C?aude") && !matches("Claude", "C?ude"))
+        precondition(matches("Claude", "*") && matches("", "*") && matches("", "") && !matches("Claude", ""))
+        precondition(matches("5*", "5\\*") && !matches("55", "5\\*") && matches("a?b", "a\\?b") && !matches("axb", "a\\?b"))
+        precondition(matches("C:\\", "C:\\") && !matches("C:", "C:\\") && !matches("C:x", "C:\\") && matches("a\\b", "a\\\\b"))
+        precondition(matches("[a](b).c", "[a](b).c") && !matches("xa", "[a]") && !matches("abc", "a.c") && !matches("ab", "(ab)"))
+        precondition(matches("Team \u{1F680}", "Team ?") && !matches("claude", "Cl*") && matches("abcbc", "*bc") && !matches("ab", "a*c"))
+        // Many stars against a long title that does not match: the last-star backtracking keeps it prompt.
+        let long = String(repeating: "a", count: 2_000), started = Date()
+        precondition(!matches(long, "*a*a*a*a*b") && matches(long + "b", "*a*a*a*a*b"))
+        precondition(Date().timeIntervalSince(started) < 0.1, "\(Date().timeIntervalSince(started)) s for two long titles")
         precondition(ids(value("query", [["collapsed": true]])) == [4])
         precondition(ids(value("query", [["color": "orange", "windowId": 2]])) == [])
         precondition(ids(value("query", [["color": "grey", "collapsed": true, "windowId": 2]])) == [4])
