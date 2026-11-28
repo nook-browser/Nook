@@ -165,6 +165,7 @@ struct DebuggerProtocolCheck {
         await routing(panel: web, hidden: hidden, person: person, text: text)
         await clickLandsAtCSSPoint(web)
         await withKeyboard("contextMenuPressesReachPage") { await contextMenuPressesReachPage(web) }
+        await preventedRightPressAnswers(web)
         await withKeyboard("personsMenuStaysOpen") { await personsMenuStaysOpen(web, text: text) }
         await typesIntoFocusedInput(web)
         await insertTextFillsValue(web)
@@ -264,15 +265,20 @@ struct DebuggerProtocolCheck {
         await expect("log.some(e => e[0] == 'contextmenu' && e[1] == 'target' && e[2])", web, "no contextmenu on Control-click")
     }
 
-    /// The menu guard is off as soon as the page has handled a right press itself: the press
-    /// returns at once, and a menu the app opens 100 ms later stays open.
-    @MainActor static func personsMenuStaysOpen(_ web: WKWebView, text: NSTextView) async {
+    /// The menu guard is off as soon as the page has handled a right press itself: the press returns at once, with a
+    /// trusted contextmenu on the element. The page prevents its menu, so none opens.
+    @MainActor static func preventedRightPressAnswers(_ web: WKWebView) async {
         await js("log.length = 0", web)
         let pressed = Date()
         await click(350, 220, button: "right", web)
         let took = Date().timeIntervalSince(pressed)
         precondition(took < 0.4, "a right press the page prevented held the guard \(took) s")
         await expect("log.some(e => e[0] == 'contextmenu' && e[1] == 'quiet' && e[2])", web, "no contextmenu on #quiet")
+    }
+
+    /// After such a press, a menu the app opens 100 ms later stays open.
+    @MainActor static func personsMenuStaysOpen(_ web: WKWebView, text: NSTextView) async {
+        await preventedRightPressAnswers(web)
         await pause(0.1)
         let menu = NSMenu()
         menu.addItem(withTitle: "Person's menu", action: nil, keyEquivalent: "")
