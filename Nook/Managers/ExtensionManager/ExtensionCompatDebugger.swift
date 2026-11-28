@@ -43,6 +43,8 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
 
     /// The protocol versions Chrome attaches with.
     static let versions: Set = ["1.0", "1.1", "1.2", "1.3"]
+    /// Commands that run one after another in a session, in the order they arrived.
+    static let inputMethods: Set = ["Input.dispatchKeyEvent", "Input.dispatchMouseEvent", "Input.insertText"]
     static let probeLifetime: TimeInterval = 2
 
     @MainActor private final class Session {
@@ -54,6 +56,8 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
         var pending: [Int: (reply: (Result<Any?, ExtensionCompatError>) -> Void, timer: Task<Void, Never>?)] = [:]
         /// The page's JavaScript dialog, waiting for the client's `Page.handleJavaScriptDialog`.
         var pendingDialog: ((Bool, String?) -> Void)?
+        /// The last input command to arrive: the next command starts once it has answered.
+        var lastInput: Task<Void, Never>?
         init(_ context: WKWebExtensionContext) {
             contextID = context.uniqueIdentifier
             self.context = context
@@ -258,37 +262,54 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
             event("Page.javascriptDialogClosed", ["result": accept, "userInput": text ?? ""], in: session, of: itemID)
             return reply(.success([String: Any]()))
         }
+        commands += 1
+        let number = commands
+        session.pending[number] = (reply, nil)
+        // The extension's `type` sends every key without awaiting the one before, and Chrome keeps them in order: input
+        // runs one after another, and any other command waits for the input that arrived before it, and for nothing else.
+        let before = session.lastInput
+        let task = Task {
+            await before?.value
+            // Answered meanwhile: the session ended, and nothing of it runs any more.
+            guard session.pending[number] != nil else { return }
+            await run(method, params, number, in: session, of: itemID, from: context)
+        }
+        if Self.inputMethods.contains(method) { session.lastInput = task }
+    }
+
+    /// Runs one command of the session once its turn has come, and answers it.
+    private func run(_ method: String, _ params: [String: Any], _ number: Int, in session: Session, of itemID: UUID,
+                     from context: WKWebExtensionContext) async {
+        func fail(_ code: Int, _ message: String) {
+            session.answer(number, .failure(Self.failure(DebuggerProtocolError(code: code, message: message))))
+        }
         // Asked for each command: the app may have reloaded the tab into a new view, or no longer let this extension in.
         guard let page = page(itemID, context) else { return fail(-32000, "Target closed") }
         if method == "Page.bringToFront" {
             page.bringToFront()
-            return reply(.success([String: Any]()))
+            return session.answer(number, .success([String: Any]()))
         }
+        // The page cannot take input while its dialog waits for the client: the command answers at once, and goes nowhere.
+        if Self.inputMethods.contains(method), session.pendingDialog != nil { return session.answer(number, .success([String: Any]())) }
         if method.hasPrefix("Input.") { page.prepareInput() }
-        commands += 1
-        let number = commands
-        var timer: Task<Void, Never>?
         // WebKit cannot stop a script, so the timeout answers in its place, as Chrome does on terminating it.
         if method == "Runtime.evaluate", let timeout = (params["timeout"] as? NSNumber)?.doubleValue, timeout.isFinite {
-            timer = Task {
+            session.pending[number]?.timer = Task {
                 // Clamped: a Duration that large would trap.
                 do { try await Task.sleep(for: .milliseconds(min(max(timeout, 0), 1e9))) } catch { return }
                 session.answer(number, .success(Self.terminated))
             }
         }
-        session.pending[number] = (reply, timer)
         let domain = String(method.prefix { $0 != "." })
-        Task {
-            do {
-                let result = try await DebuggerProtocol.run(method, params, in: page.webView)
-                if method == domain + ".enable" { session.domains.insert(domain) }
-                if method == domain + ".disable" { session.domains.remove(domain) }
-                session.answer(number, .success(result))
-            } catch {
-                // `run` throws nothing else; the fallback keeps this task from throwing, so every command is answered.
-                let error = error as? DebuggerProtocolError ?? DebuggerProtocolError(code: -32000, message: error.localizedDescription)
-                session.answer(number, .failure(Self.failure(error)))
-            }
+        do {
+            let result = try await DebuggerProtocol.run(method, params, in: page.webView)
+            if method == domain + ".enable" { session.domains.insert(domain) }
+            if method == domain + ".disable" { session.domains.remove(domain) }
+            session.answer(number, .success(result))
+        } catch {
+            // `run` throws nothing else; the fallback keeps this task from throwing, so every command is answered.
+            let error = error as? DebuggerProtocolError ?? DebuggerProtocolError(code: -32000, message: error.localizedDescription)
+            session.answer(number, .failure(Self.failure(error)))
         }
     }
 

@@ -43,6 +43,7 @@ struct ExtensionCompatBridgeCheck {
         debuggerAccess()
         debuggerFocus()
         debuggerCaptureEvents()
+        debuggerCommandOrder()
         tabGroups()
         socketEchoesTextAndBinary()
         socketCarriesCloseCodes()
@@ -1039,6 +1040,176 @@ struct ExtensionCompatBridgeCheck {
         // A window that is not key gives it, without asking.
         asked = []
         precondition(takes(from: text, key: false) && takes(from: other, key: false) && asked.isEmpty)
+    }
+
+    /// Answers the page's alerts through the debugger, as the app's UI delegate does.
+    @MainActor
+    final class Alerts: NSObject, WKUIDelegate {
+        var intercept: (String, @escaping () -> Void) -> Bool = { _, _ in false }
+        var open = false
+        func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
+                     completionHandler: @escaping () -> Void) {
+            open = true
+            let done = { [weak self] in self?.open = false; completionHandler() }
+            if !intercept(message, done) { done() }
+        }
+    }
+
+    /// A client's commands keep their order when it does not await them, as the extension's `type` sends its keys: input
+    /// commands run one after another, anything else waits for the input before it only. A dialog, a session that ends
+    /// and another tab's queue hold nothing back.
+    @MainActor
+    static func debuggerCommandOrder() {
+        typealias Reply = Result<Any?, ExtensionCompatError>
+        _ = NSApplication.shared
+        let package = testExtension(["manifest_version": 3, "name": "Debugger", "version": "1.0",
+                                     "background": ["service_worker": "sw.js"], "permissions": ["debugger"]])
+        let a = WKWebExtensionContext(for: package)
+        let debugger = ExtensionCompatDebugger(bridge: ExtensionCompatBridge())
+        debugger.emit = { _, _, _ in }
+        // Each page first responder of its own off-screen panel, as the app hosts a driven tab, so its keys type.
+        var panels: [NSPanel] = []
+        func page() -> WKWebView {
+            let panel = NSPanel(contentRect: CGRect(x: -6000, y: -6000, width: 400, height: 300),
+                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.isReleasedWhenClosed = false
+            let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+            panel.contentView = web
+            panel.orderBack(nil)
+            web.loadHTMLString("""
+                <input id=field><script>
+                  window.log = [];
+                  addEventListener('keydown', e => { log.push(e.key); const t = performance.now(); while (performance.now() - t < (window.busy || 0)); }, true);
+                </script>
+                """, baseURL: URL(string: "https://a.test/"))
+            spin(10) { !web.isLoading }
+            panel.makeFirstResponder(web)
+            panels.append(panel)
+            return web
+        }
+        let view = page(), second = page()
+        let tab = UUID(), other = UUID()
+        var views = [tab: view, other: second]
+        debugger.page = { id, _ in views[id].map { DebuggerPage(webView: $0, bringToFront: {}, prepareInput: {}) } }
+        let alerts = Alerts()
+        view.uiDelegate = alerts
+        alerts.intercept = { message, done in
+            debugger.interceptDialog(tab, type: "alert", message: message, defaultPrompt: nil, url: "https://a.test/") { _, _ in done() }
+        }
+
+        /// Starts a command without awaiting it; what it answered so far.
+        func send(_ itemID: UUID, _ method: String, _ params: [String: Any] = [:]) -> () -> [Reply] {
+            var answers: [Reply] = []
+            debugger.call("sendCommand", [itemID.uuidString, method, params], from: a) { answers.append($0) }
+            return { answers }
+        }
+        func call(_ method: String, _ args: [Any]) -> Reply {
+            var answers: [Reply] = []
+            debugger.call(method, args, from: a) { answers.append($0) }
+            spin(10) { !answers.isEmpty }
+            return answers[0]
+        }
+        func value(_ answers: () -> [Reply]) -> Any? {
+            spin(10) { !answers().isEmpty }
+            return (((try? answers().first?.get()) as? [String: Any])?["result"] as? [String: Any])?["value"]
+        }
+        func evaluate(_ expression: String, in itemID: UUID = tab) -> Any? {
+            value(send(itemID, "Runtime.evaluate", ["expression": expression, "returnByValue": true]))
+        }
+        func key(_ type: String, _ c: Character) -> [String: Any] {
+            ["type": type, "key": String(c), "code": "Key" + c.uppercased(), "text": type == "keyUp" ? "" : String(c)]
+        }
+        func failure(_ reply: Reply?) -> String? {
+            if case .failure(let error)? = reply { return error.message }
+            return nil
+        }
+        /// What the page logged, read past the debugger.
+        func logged(_ web: WKWebView) -> String {
+            var text: String?
+            web.evaluateJavaScript("log.join('')") { result, _ in text = result as? String ?? "?" }
+            spin(5) { text != nil }
+            return text ?? "?"
+        }
+        precondition(failure(call("attach", [tab.uuidString, "1.3"])) == nil && failure(call("attach", [other.uuidString, "1.3"])) == nil)
+
+        // unawaitedInputKeepsOrder: a hundred key commands, one that throws among them, and inserted text, none awaited,
+        // then an evaluation at once. A page slow to handle keys makes any overtaking show.
+        _ = evaluate("field.value = ''; field.focus(); log.length = 0; window.busy = 3")
+        let letters = Array(String(repeating: "abcdefghijklmnopqrstuvwxy", count: 2))
+        var keys: [() -> [Reply]] = []
+        for (i, c) in letters.enumerated() {
+            keys.append(send(tab, "Input.dispatchKeyEvent", key("keyDown", c)))
+            keys.append(send(tab, "Input.dispatchKeyEvent", key("keyUp", c)))
+            if i == 20 { keys.append(send(tab, "Input.dispatchKeyEvent", ["type": "nope"])) }
+        }
+        let inserted = send(tab, "Input.insertText", ["text": "XYZ"])
+        let read = evaluate("log.join('') + '|' + field.value") as? String
+        let typed = String(letters)
+        precondition(read == typed + "|" + typed + "XYZ", "the evaluation read \(read ?? "nil")")
+        precondition(keys.allSatisfy { $0().count == 1 } && inserted().count == 1, "an input command was not answered before the evaluation")
+        precondition(failure(keys[42]()[0]) == #"{"code":-32602,"message":"Invalid parameters"}"#, "\(keys[42]())")
+
+        // otherCommandsDoNotQueue: two slow evaluations run side by side, and input does not wait for either.
+        _ = evaluate("window.busy = 0")
+        let started = Date()
+        let slow = [1, 2].map { n in
+            send(tab, "Runtime.evaluate", ["expression": "new Promise(r => setTimeout(() => r(\(n)), 400))", "awaitPromise": true, "returnByValue": true])
+        }
+        let quick = send(tab, "Input.insertText", ["text": "q"])
+        spin(5) { !quick().isEmpty }
+        precondition(slow.allSatisfy { $0().isEmpty }, "input waited for an evaluation")
+        precondition(slow.map { value($0) as? Int } == [1, 2] && Date().timeIntervalSince(started) < 0.75,
+                     "two evaluations ran one after the other: \(Date().timeIntervalSince(started)) s")
+
+        // dialogCommandNeverWaits: while the page's alert waits for the client, input answers at once and goes nowhere,
+        // and the dialog's answer waits for no queue.
+        precondition(failure(call("sendCommand", [tab.uuidString, "Page.enable", [String: Any]()])) == nil)
+        _ = evaluate("log.length = 0; setTimeout(() => alert('hi'), 0), 1")
+        spin(5) { alerts.open }
+        precondition(alerts.open, "the alert did not open")
+        let blocked = Date()
+        let during = (0..<5).map { _ in send(tab, "Input.dispatchKeyEvent", key("keyDown", "z")) }
+        spin(5) { during.allSatisfy { !$0().isEmpty } }
+        precondition(Date().timeIntervalSince(blocked) < 0.4, "input waited for a page its dialog blocks: \(Date().timeIntervalSince(blocked)) s")
+        precondition(during.allSatisfy { failure($0().first) == nil })
+        let queuedBefore = (0..<3).map { _ in send(tab, "Input.dispatchKeyEvent", key("keyDown", "y")) }
+        let closing = send(tab, "Page.handleJavaScriptDialog", ["accept": true])
+        precondition(closing().count == 1 && failure(closing()[0]) == nil, "the dialog's answer waited")
+        spin(5) { !alerts.open && queuedBefore.allSatisfy { !$0().isEmpty } }
+        precondition(!logged(view).contains("z"), "a key sent while the dialog was open reached the page: \(logged(view))")
+
+        // queuedInputAnsweredOnDetach: the session ending answers every queued command at once, and none of them runs.
+        func queueThenEnd(_ end: () -> Void) {
+            _ = evaluate("log.length = 0; window.busy = 100")
+            let queued = (0..<10).map { _ in send(tab, "Input.dispatchKeyEvent", key("keyDown", "k")) }
+            spin(0.15) { false }
+            end()
+            precondition(queued.allSatisfy { $0().count == 1 }, "a queued command was not answered when the session ended")
+            precondition(queued.filter { failure($0()[0]) == "Detached while handling command." }.count >= 7, "\(queued.map { $0() })")
+            spin(1.5) { false }
+            let ran = logged(view).count
+            precondition(ran <= 3, "\(ran) queued keys ran after the session ended")
+            precondition(failure(call("attach", [tab.uuidString, "1.3"])) == nil)
+        }
+        queueThenEnd { precondition(failure(call("detach", [tab.uuidString])) == nil) }
+        queueThenEnd { debugger.tabClosed(tab) }
+        queueThenEnd { debugger.contextUnloaded(a) }
+
+        // inputQueuePerTab: one tab's busy queue does not delay another tab's commands.
+        precondition(failure(call("attach", [other.uuidString, "1.3"])) == nil)
+        _ = evaluate("log.length = 0; window.busy = 200")
+        let busy = (0..<4).map { _ in send(tab, "Input.dispatchKeyEvent", key("keyDown", "b")) }
+        spin(0.05) { false }
+        let elsewhere = Date()
+        let there = send(other, "Input.insertText", ["text": "w"])
+        spin(5) { !there().isEmpty }
+        precondition(Date().timeIntervalSince(elsewhere) < 0.3 && busy.contains { $0().isEmpty },
+                     "another tab's queue held this one back: \(Date().timeIntervalSince(elsewhere)) s")
+        spin(5) { busy.allSatisfy { !$0().isEmpty } }
+        _ = evaluate("window.busy = 0")
+        debugger.contextUnloaded(a)
+        views = [:]
+        panels.forEach { $0.close() }
     }
 
     /// The CDP events a page's console lines and requests become.
