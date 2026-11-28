@@ -13,17 +13,14 @@
 //  WebKit stops applying its MV3 policy to framed web documents.
 //
 //  `registerCustomURLScheme("chrome-extension")`, which `baseURL` requires (it throws otherwise), makes that
-//  scheme one WebKit's match patterns take, for the whole process. Measured (Task 19, fix rounds 1 and 2):
-//  `<all_urls>` and `*://*/*` content scripts never run in the wrapper page; a content script of another
-//  extension whose pattern names `chrome-extension://` with a wildcard host (`chrome-extension://*/*`,
-//  `chrome-extension://*/frame.html`), declared or registered at run time, DOES run there when its pattern is
-//  first parsed after the registration and any broad host grant of its own covers it (`<all_urls>`,
-//  `*://*/*`); one parsed before the registration stays refused for the process. A denied match pattern or
-//  address, set before or after the load, or `*://*/*` and `file:///*` granted in place of `<all_urls>`, does
-//  not stop that injection (measured); only an extension with no broad host grant is kept out. So no wall
-//  keeps such a script out, and it could post to the framed site as the store build. Every extension's content scripts run in
-//  the framed site itself, as in any frame of it. The wrapper is a tab to nobody, so no extension can
-//  address it with `scripting.executeScript`.
+//  scheme one WebKit's match patterns take, for the whole process, and WebKit then runs a content script whose
+//  pattern names it in the wrapper page whenever a granted pattern of its extension covers it, whatever is
+//  denied (measured, Task 19, fix rounds 2 and 3). So no context is ever granted such a pattern, no package
+//  keeps one (`ExtensionCompatPatcher.stripExtensionPagePatterns`, at install and at launch), and a store
+//  build's shim refuses to register one at run time. What stays: an extension without the shim that holds a
+//  broad host grant (`<all_urls>`, `*://*/*`) and registers such a script at run time; it already runs in the
+//  framed site's page, as in any frame of that site. `<all_urls>` and `*://*/*` scripts never run in the
+//  wrapper page, and the wrapper is a tab to nobody, so `scripting.executeScript` cannot reach it.
 //
 
 import AppKit
