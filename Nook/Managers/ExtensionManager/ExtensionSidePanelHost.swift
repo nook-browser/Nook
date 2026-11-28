@@ -46,6 +46,8 @@ final class ExtensionSidePanelHost {
         fileprivate var reloadedAt: Date?
         /// A crash reported and not yet handled: both views of the process report it in one turn.
         fileprivate var crashPending = false
+        /// Counts the documents the page has committed: a host request answers for the document that made it.
+        fileprivate var documents = 0
         /// Where the panel's keys go: the hosted frame when the person is typing there.
         var keyView: NSView {
             if typesInFrame, let hosted, hosted.view.superview != nil, !hosted.view.isHidden { return hosted.view }
@@ -109,6 +111,7 @@ final class ExtensionSidePanelHost {
         // is gone at the commit, not when a load starts, since a load may never commit.
         panel.delegate.committed = { [weak self, weak panel] in
             guard let panel else { return }
+            panel.documents += 1
             self?.endHosted(panel)
         }
         panel.delegate.processGone = { [weak self, weak panel] in if let panel { self?.processGone(panel) } }
@@ -207,15 +210,18 @@ final class ExtensionSidePanelHost {
     private func hostFrame(_ url: URL, hosts: [(host: String, subdomains: Bool)], in panel: Panel, manager: ExtensionManager,
                            decide: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let context = panel.context else { return decide(.allow) }
+        // The document that asks: a reply that comes after another document committed hosts nothing.
+        let document = panel.documents
         manager.frameHost.companion(for: context) { [weak self, weak panel, weak manager] companion in
-            guard let self, let panel, let manager, let companion, self.panels.contains(where: { $0 === panel }) else {
+            guard let self, let panel, let manager, let companion, self.panels.contains(where: { $0 === panel }),
+                  panel.documents == document else {
                 return decide(.allow)
             }
             let token = UUID().uuidString
             panel.view.callAsyncJavaScript(ExtensionFrameHost.dispatch, arguments: ["d": ["op": "host", "token": token, "url": url.absoluteString]],
                                            in: nil, in: .page) { [weak self, weak panel, weak manager] result in
                 guard let self, let panel, let manager, let context = panel.context, self.panels.contains(where: { $0 === panel }),
-                      case .success(let answer) = result, let attributes = answer as? [String: Any]
+                      panel.documents == document, case .success(let answer) = result, let attributes = answer as? [String: Any]
                 else { return decide(.allow) }
                 guard let hosted = ExtensionFrameHost.HostedFrame(
                     url, hosts: hosts, attributes: attributes, token: token, context: context, companion: companion, over: panel.view,
