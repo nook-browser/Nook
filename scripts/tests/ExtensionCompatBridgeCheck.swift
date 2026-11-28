@@ -68,6 +68,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesNeverFromPrivate()
         siteCookiesHeldWhileAPanelIsOpen()
         siteCookiesFollowedOnlyWhileHeld()
+        siteCookiesCurrentBeforeAPanelLoads()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameOriginIsOneOfTheSites()
@@ -2378,6 +2379,47 @@ struct ExtensionCompatBridgeCheck {
         setSiteCookie(siteCookie("session", "s3"), in: source)
         spin(2) { false }
         precondition(passes == closed && siteCookies(in: target)["session"]?.value == "b29", "followed after the panel closed")
+    }
+
+    /// siteCookiesCurrentBeforeAPanelLoads: a panel's page loads once `whenCurrent` answers, and by then the copy is what
+    /// the hold asked for: empty for a private window, though it held a profile's session just before; that profile's
+    /// session for a window of it. With nothing waiting it answers at once; a pass that does not end in time answers
+    /// false, and only once.
+    @MainActor
+    static func siteCookiesCurrentBeforeAPanelLoads() {
+        let regular = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "regular"), in: regular)
+        let mirror = siteMirror(into: target, defaults: UserDefaults(suiteName: "nook-site-cookies-ready-\(UUID().uuidString)")!)
+        mirror.follow(regular, isPrivate: false)
+        let values = siteCookieValues(in: target, becoming: ["session": "regular"])
+        precondition(values == ["session": "regular"], "front: \(values)")
+        var answers: [Bool] = []
+        mirror.whenCurrent(within: .seconds(5)) { answers.append($0) }
+        precondition(answers == [true], "nothing waiting: \(answers)")
+        // What a page that loads when `whenCurrent` answers reads first.
+        func atAnswer() -> [String]? {
+            var seen: [String]?
+            mirror.whenCurrent(within: .seconds(5)) { current in
+                answers.append(current)
+                target.httpCookieStore.getAllCookies { seen = $0.map(\.value) }
+            }
+            spin(10) { seen != nil }
+            return seen
+        }
+        mirror.hold(nil, isPrivate: true)
+        var seen = atAnswer()
+        precondition(answers == [true, true] && seen == [], "a private window's page would load with \(seen?.count ?? -1) cookies")
+        mirror.release()
+        mirror.hold(regular, isPrivate: false)
+        seen = atAnswer()
+        precondition(answers == [true, true, true] && seen == ["regular"], "a profile's page would load with \(seen ?? [])")
+        // A pass that waits its second: not current within 100 ms, and the pass that ends later answers nothing more.
+        mirror.sync()
+        mirror.whenCurrent(within: .milliseconds(100)) { answers.append($0) }
+        spin(2) { false }
+        precondition(answers == [true, true, true, false], "late: \(answers)")
+        mirror.release()
+        mirror.follow(nil, isPrivate: false)
     }
 
     // MARK: - A frame the app hosts for a panel

@@ -111,6 +111,9 @@ enum ExtensionCompatSiteCookies {
         private var written: [Key: Copy?] = [:]
         private var queue: Task<Void, Never>?
         private var waiting = false
+        /// Passes asked for and passes ended, in order; each `whenCurrent` waits for the last one asked when it was called.
+        private var asked = 0, ended = 0
+        private var waiters: [UUID: (pass: Int, then: (Bool) -> Void)] = [:]
         private var observers: [NSObjectProtocol] = []
 
         /// `defaults` and `key` keep the names of the cookies written, so that a relaunch with another profile in
@@ -182,6 +185,7 @@ enum ExtensionCompatSiteCookies {
                 return
             }
             waiting = true
+            asked += 1
             let previous = queue
             queue = Task { [weak self] in
                 await previous?.value
@@ -192,6 +196,19 @@ enum ExtensionCompatSiteCookies {
 
         /// How long a change waits for the ones after it: a busy page made a pass about every 300 ms at 200 ms (measured).
         static let delay: Duration = .seconds(1)
+
+        /// Calls `then` once the copy holds what the source holds now: at once when no pass is waiting or running, else
+        /// when the pass that reads the source as it is now has ended. `then(false)` instead if that pass has not ended
+        /// within `limit`; each call is answered once.
+        func whenCurrent(within limit: Duration, _ then: @escaping (Bool) -> Void) {
+            guard ended < asked else { return then(true) }
+            let id = UUID()
+            waiters[id] = (asked, then)
+            Task {
+                try? await Task.sleep(for: limit)
+                waiters.removeValue(forKey: id)?.then(false)
+            }
+        }
 
         nonisolated func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
             MainActor.assumeIsolated { sync() }
@@ -235,7 +252,12 @@ enum ExtensionCompatSiteCookies {
             if !changed.isEmpty || deleted > 0 {
                 log("site cookies: set \(changed.count), deleted \(deleted), mirrored \(written.count)")
             }
+            ended += 1
             passed?()
+            for (id, waiter) in waiters where waiter.pass <= ended {
+                waiters[id] = nil
+                waiter.then(true)
+            }
         }
     }
 }

@@ -73,15 +73,23 @@ extension ExtensionManager {
         }
         compatBridge.register(downloads)
 
-        // The panel docks in the browser window in front, as Chrome's does. Its sites' cookies keep its window's profile.
+        // The panel docks in the browser window in front, as Chrome's does. Its sites' cookies keep its window's profile,
+        // and its page loads only once the copy holds them, or none in a private window: a page keeps a session it saw
+        // once. A copy not current within 5 s (its cookie stores do not answer) closes the panel; opening it again retries.
         compatSidePanel.present = { [weak self] url, context, tab, closed in
             guard let self else { return nil }
-            let panel = ExtensionSidePanelHost.shared.open(url, context: context, perTab: tab != nil, manager: self) { [weak self] in
+            let id = context.uniqueIdentifier
+            return ExtensionSidePanelHost.shared.open(url, context: context, perTab: tab != nil, manager: self, closed: { [weak self] in
                 closed()
                 self?.followSiteCookieSource()
-            }
-            if panel != nil { followSiteCookieSource() }
-            return panel
+            }, ready: { [weak self] load in
+                self?.followSiteCookieSource()
+                guard let mirror = self?.siteCookieMirrors[id] else { return load(true) }
+                mirror.whenCurrent(within: .seconds(5)) { current in
+                    if !current { Self.logger.error("\(id, privacy: .public) side panel closed: its site cookies were not current after 5 s") }
+                    load(current)
+                }
+            })
         }
         // Panels dock on the side the developer column uses: the left when the sidebar is on the right.
         compatSidePanel.side = { [weak self] in self?.browserManagerRef?.nookSettings?.sidebarPosition == .right ? "left" : "right" }

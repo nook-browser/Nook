@@ -102,8 +102,9 @@ final class ExtensionSidePanelHost {
     /// Opens `url` as a panel of the browser window in front, and of the tab selected there when `perTab`. The page is
     /// hosted as the offscreen document is: a tab in no window, announced to its own extension only, so WebKit routes
     /// its messages and ports and no window or tab list shows it. Nil when no window of the set may show it.
+    /// `ready` is asked once the panel is in `panels` and before its page loads: true loads the page, false closes the panel.
     func open(_ url: URL, context: WKWebExtensionContext, perTab: Bool, manager: ExtensionManager,
-              closed: @escaping () -> Void) -> ExtensionCompatSidePanel.Panel? {
+              closed: @escaping () -> Void, ready: (@escaping (Bool) -> Void) -> Void) -> ExtensionCompatSidePanel.Panel? {
         guard let window = frontWindow(set: manager.setID, context: context),
               let configuration = context.webViewConfiguration else { return nil }
         // Handlers are keyed by name, so the view gets a controller of its own, as an extension tab does.
@@ -155,7 +156,10 @@ final class ExtensionSidePanelHost {
         watchInput()
         // The context's own call, where the controller's would tell every extension of the tab.
         context.didOpenTab(panel.tab)
-        view.load(URLRequest(url: url))
+        ready { [weak self, weak panel] load in
+            guard let self, let panel, self.panels.contains(where: { $0 === panel }) else { return }
+            if load { panel.view.load(URLRequest(url: url)) } else { self.close(panel) }
+        }
         return ExtensionCompatSidePanel.Panel(
             documentId: panel.documentId,
             focus: { [weak self, weak panel] in if let panel { self?.focus(panel) } },
