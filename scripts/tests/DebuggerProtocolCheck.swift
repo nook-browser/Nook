@@ -589,6 +589,18 @@ struct DebuggerProtocolCheck {
         r = await evaluate("await 0;\nwindow.w = 0;\nwhile (w < 3) {\n  w++\n}")
         let w = await js("return w", web) as? Int
         precondition(r["type"] as? String == "undefined" && w == 3, "a trailing while loop: \(r), w \(w ?? 0)")
+        // A body without braces is no statement of its own either: the loop runs whole, the condition answers undefined.
+        for (code, counter, count) in [("await 1; window.m = 0; for (const i of [1,2])\n  m = i", "m", 2),
+                                       ("await 1; window.w = 0; while (w < 3)\n  w++", "w", 3),
+                                       ("await 1; window.w = 0; for (let i = 0; i < 3; i++)\n  w++", "w", 3)] {
+            r = await evaluate(code)
+            let ran = await js("return \(counter)", web) as? Int
+            precondition(r["type"] as? String == "undefined" && ran == count, "\(code) reached into its body: \(r), \(counter) \(ran ?? -1)")
+        }
+        for code in ["await 1; window.x = true; if (x)\n  7", "await 1; window.x = false; if (x) 1\nelse\n  2", "await 1; do\n  3\nwhile (false)"] {
+            r = await evaluate(code)
+            precondition(r["type"] as? String == "undefined", "\(code) reached into its body: \(r)")
+        }
         for code in ["await 1; if (true) { 3 }", "await 1; if (false) {} else { 3 }", "await 1; try { 3 } finally {}",
                      "await 1; try { throw 0 } catch { 3 }", "await 1; switch (1) { case 1: 3 }", "await 1; do { 3 } while (false)"] {
             r = await evaluate(code)

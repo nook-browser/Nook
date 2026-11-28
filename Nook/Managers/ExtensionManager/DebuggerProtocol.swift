@@ -470,14 +470,15 @@ enum DebuggerProtocol {
         const AsyncFunction = (async () => {}).constructor;
         const parses = body => { try { new AsyncFunction(body); return true; } catch { return false; } };
         if (!parses(code)) return null;
-        // The tokens, enough to pair braces: comments, and what strings, templates and regular expressions hold, are
-        // skipped. A block is bare when its `{` starts a statement (first, or after `;`, `{` or `}`) or follows a label.
+        // The tokens, enough to pair braces and parentheses: comments, and what strings, templates and regular expressions
+        // hold, are skipped. A block is bare when its `{` starts a statement (first, or after `;`, `{` or `}`) or follows a
+        // label. A `)` closing the head of a `for`, `while`, `if` or `with` is marked: a body without braces follows it.
         // shortcut: a `/` after `)` or `}` is read as division; a regular expression there may leave the code unrewritten.
-        const tokens = [], open = [], word = /[\w$\u0080-\uffff]/;
+        const tokens = [], open = [], parens = [], word = /[\w$\u0080-\uffff]/;
         const regexAfter = /^(return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await)$/;
         const starts = t => !t || t.text === ';' || t.text === '{' || t.text === '}';
         let i = 0;
-        const push = (text, kind, bare) => tokens.push({ text, kind, bare, end: i });
+        const push = (text, kind, bare, head) => tokens.push({ text, kind, bare, head, end: i });
         // A template's text up to its end or its next `${`.
         const template = () => {
           for (; i < code.length; i++) {
@@ -520,10 +521,19 @@ enum DebuggerProtocol {
             const bare = open.pop();
             i++;
             if (bare === null) { if (!template()) return code; } else push('}', 'punct', bare);
+          } else if (c === '(') {
+            const before = tokens[tokens.length - 2];
+            parens.push(!!t && t.kind === 'word' && (/^(for|while|if|with)$/.test(t.text) || (t.text === 'await' && !!before && before.text === 'for')));
+            i++;
+            push('(', 'punct');
+          } else if (c === ')') {
+            if (!parens.length) return code;
+            i++;
+            push(')', 'punct', undefined, parens.pop());
           } else if ((c === '+' || c === '-') && code[i + 1] === c) { i += 2; push(c + c, 'punct'); }
           else { i++; push(c, 'punct'); }
         }
-        if (open.length) return code;
+        if (open.length || parens.length) return code;
         // The tail: `;`, `break label` and the braces of bare blocks. The last expression statement ends before it.
         let k = tokens.length;
         for (;;) {
@@ -536,9 +546,12 @@ enum DebuggerProtocol {
         if (!end) return code;
         const declaration = /^(\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*(\{|function\b|async\s+function\b|class\b|let\s*\[)/;
         // shortcut: 300 parses at most; past that, long code returns undefined instead of its last value.
-        let tries = 300, best = null;
+        let tries = 300, best = null, j = tokens.length - 1;
         for (let s = end; s >= 0 && tries > 0; s--) {
           if (s > 0 && !';{}\n'.includes(code[s - 1])) continue;
+          // No statement starts in a body without braces: after a loop's or a condition's head, `else` or `do`.
+          while (j >= 0 && tokens[j].end > s) j--;
+          if (j >= 0 && (tokens[j].head || tokens[j].text === 'else' || tokens[j].text === 'do')) continue;
           tries--;
           const statement = code.slice(s, end);
           const body = `${code.slice(0, s)}return (${statement}\n)${code.slice(end)}`;
