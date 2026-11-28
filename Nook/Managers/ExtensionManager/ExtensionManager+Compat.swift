@@ -326,3 +326,8 @@ extension InstalledExtension {
             added: ExtensionCompatPatcher.addedPermissions(packageAt: URL(fileURLWithPath: packagePath)))
     }
 }
+
+extension WKWebExtension.MatchPattern {
+    /// False for a pattern that names extension pages: no context is ever granted one (ruling R63).
+    var mayBeGranted: Bool { !ExtensionCompatPatcher.namesExtensionPages(String(describing: self)) }
+}

@@ -537,12 +537,12 @@ extension ExtensionManager {
         let extensionContext = WKWebExtensionContext(for: webExtension)
         configureContextIdentity(extensionContext, extensionId: entity.id)
 
-        // Required permissions and match patterns were approved at install time.
+        // Required permissions and match patterns were approved at install time. A pattern for extension pages never is.
         for p in webExtension.requestedPermissions {
             extensionContext.setPermissionStatus(.grantedExplicitly, for: p)
         }
         let optionalMatches = webExtension.optionalPermissionMatchPatterns
-        for m in webExtension.allRequestedMatchPatterns where !optionalMatches.contains(m) {
+        for m in webExtension.allRequestedMatchPatterns where !optionalMatches.contains(m) && m.mayBeGranted {
             extensionContext.setPermissionStatus(.grantedExplicitly, for: m)
         }
 
@@ -552,7 +552,7 @@ extension ExtensionManager {
                 extensionContext.setPermissionStatus(.grantedExplicitly, for: p)
             }
             let savedMatches = Set(entity.grantedOptionalMatchPatterns ?? [])
-            for m in optionalMatches where savedMatches.contains(String(describing: m)) {
+            for m in optionalMatches where savedMatches.contains(String(describing: m)) && m.mayBeGranted {
                 extensionContext.setPermissionStatus(.grantedExplicitly, for: m)
             }
             extensionContext.hasAccessToPrivateData = entity.allowsPrivateBrowsing

@@ -33,6 +33,44 @@ enum ExtensionCompatPatcher {
     static let pageTag = "<script src=\"/\(shimFile)\"></script>"
     private static let maxPageBytes = 4 << 20
 
+    // MARK: - Patterns for extension pages
+
+    /// The scheme of Chrome's extension pages. In Nook only a frame host's page is under it (Task 19), where another
+    /// extension's content script could speak to the framed site as the store build; Chrome refuses the scheme in a
+    /// content script's pattern, so no package needs it (ruling R63).
+    static let extensionPageScheme = "chrome-extension"
+
+    /// Whether a match pattern or an address names that scheme.
+    static func namesExtensionPages(_ pattern: String) -> Bool {
+        pattern.lowercased().hasPrefix(extensionPageScheme + ":")
+    }
+
+    /// Takes the patterns that name extension pages out of a manifest: from content scripts' `matches` (an entry left
+    /// with none goes), `host_permissions`, `optional_host_permissions`, and the host entries of `permissions` and
+    /// `optional_permissions`. Returns true when the manifest changed; a second run changes nothing.
+    static func stripExtensionPagePatterns(_ manifest: inout [String: Any]) -> Bool {
+        func named(_ value: Any) -> Bool { (value as? String).map(namesExtensionPages) ?? false }
+        var changed = false
+        for key in ["host_permissions", "optional_host_permissions", "permissions", "optional_permissions"] {
+            guard let list = manifest[key] as? [Any], list.contains(where: named) else { continue }
+            manifest[key] = list.filter { !named($0) }
+            changed = true
+        }
+        if let scripts = manifest["content_scripts"] as? [[String: Any]],
+           scripts.contains(where: { ($0["matches"] as? [Any])?.contains(where: named) == true }) {
+            manifest["content_scripts"] = scripts.compactMap { entry -> [String: Any]? in
+                guard let matches = entry["matches"] as? [Any], matches.contains(where: named) else { return entry }
+                let kept = matches.filter { !named($0) }
+                guard !kept.isEmpty else { return nil }
+                var entry = entry
+                entry["matches"] = kept
+                return entry
+            }
+            changed = true
+        }
+        return changed
+    }
+
     /// Puts the shim in the package at `root` and first in every context `manifest` declares, and
     /// returns true when `manifest` changed. Safe to repeat: it runs at install and at every launch.
     @discardableResult

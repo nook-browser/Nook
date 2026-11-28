@@ -355,6 +355,42 @@ struct ExtensionCompatPatcherCheck {
         precondition(ExtensionCompatPatcher.isBitwarden(manifest: ["name": "__MSG_extName__"], extensionId: "nngceckbapebfimnlniiiahkandclblb", knownIDs: ids))
         precondition(!ExtensionCompatPatcher.isBitwarden(manifest: ["name": "__MSG_extName__", "short_name": "Other"], extensionId: "x", knownIDs: ids))
 
+        extensionPagePatternsStripped()
         print("ExtensionCompatPatcherCheck passed")
+    }
+
+    /// extensionPagePatternsStripped (ruling R63): no package keeps a pattern for extension pages, in a content script or a
+    /// host permission of either manifest version; a content script left with no pattern goes; nothing else changes, and a
+    /// second run changes nothing.
+    static func extensionPagePatternsStripped() {
+        typealias P = ExtensionCompatPatcher
+        precondition(P.namesExtensionPages("chrome-extension://*/*") && P.namesExtensionPages("CHROME-EXTENSION://abc/frame.html"))
+        precondition(!P.namesExtensionPages("<all_urls>") && !P.namesExtensionPages("*://*/*") && !P.namesExtensionPages("https://chrome-extension.example/*"))
+        var manifest: [String: Any] = [
+            "manifest_version": 3, "name": "Probe",
+            "host_permissions": ["https://example.com/*", "chrome-extension://*/*"],
+            "optional_host_permissions": ["Chrome-Extension://abc/*"],
+            "content_scripts": [
+                ["matches": ["chrome-extension://*/*"], "js": ["a.js"], "world": "MAIN"],
+                ["matches": ["https://example.com/*", "chrome-extension://*/frame.html"], "js": ["b.js"], "all_frames": true],
+                ["matches": ["<all_urls>"], "js": ["c.js"]],
+            ],
+        ]
+        precondition(P.stripExtensionPagePatterns(&manifest))
+        precondition(manifest["host_permissions"] as? [String] == ["https://example.com/*"])
+        precondition((manifest["optional_host_permissions"] as? [String])?.isEmpty == true)
+        let scripts = manifest["content_scripts"] as? [[String: Any]] ?? []
+        precondition(scripts.count == 2, "\(scripts)")
+        precondition(scripts[0]["matches"] as? [String] == ["https://example.com/*"] && scripts[0]["js"] as? [String] == ["b.js"]
+                     && scripts[0]["all_frames"] as? Bool == true)
+        precondition(scripts[1]["matches"] as? [String] == ["<all_urls>"])
+        precondition(!P.stripExtensionPagePatterns(&manifest), "a second run changed the manifest")
+        // MV2 keeps host patterns among its permissions.
+        var mv2: [String: Any] = ["manifest_version": 2, "permissions": ["tabs", "chrome-extension://*/*", "<all_urls>"],
+                                  "optional_permissions": ["chrome-extension://abc/*", "bookmarks"]]
+        precondition(P.stripExtensionPagePatterns(&mv2))
+        precondition(mv2["permissions"] as? [String] == ["tabs", "<all_urls>"] && mv2["optional_permissions"] as? [String] == ["bookmarks"])
+        var clean: [String: Any] = ["manifest_version": 3, "host_permissions": ["https://example.com/*"]]
+        precondition(!P.stripExtensionPagePatterns(&clean))
     }
 }
