@@ -303,8 +303,14 @@ final class ExtensionFrameHost {
                 warn("it carries more than \(Self.portLimit) ports", in: page)
                 return nil
             }
-            let keys = list.compactMap { text($0, "port key", limit: 64, from: page) }
-            return keys.count == list.count ? keys : nil
+            let keys = list.compactMap { $0 as? String }
+            guard keys.count == list.count else { return nil }
+            // One warning for the message, however many keys are too long.
+            guard keys.allSatisfy({ $0.utf16.count <= 64 }) else {
+                warn("a port key is over 64 UTF-16 units", in: page)
+                return nil
+            }
+            return keys
         }
         private func warn(_ why: String, in page: WKWebView?) {
             page?.callAsyncJavaScript("console.warn(m)", arguments: ["m": "Nook: a message to or from the hosted frame was dropped: \(why)."],
