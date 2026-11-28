@@ -705,6 +705,9 @@ struct DebuggerProtocolCheck {
             // `$0` and `$1` of its own for those `break`s as well.
             ("await 1; calls.length = 0; g(String(f1())); window.x = 1.5.in / 2 + `/`; function f1() { // `;{\n$0: { $1: { $2: { 7 } } } }",
              "calls", "gundefined", "undefined"),
+            // Ruling R78: the same labels with `$` written as an escape; the tail check reads it as `$`.
+            ("await 1; calls.length = 0; g(String(f1())); window.x = 1.5.in / 2 + `/`; function f1() { // `;{\n\\u{24}0: { \\u{24}1: { \\u{24}2: { 7 } } } }",
+             "calls", "gundefined", "undefined"),
             // After `debugger` a `/` opens a regular expression: the tokens stay in step.
             ("await 1; calls.length = 0; debugger\n/[!-//]/.x; window.s = g\n(4)[0]/g.x", "calls", "g4", "NaN"),
             ("await 1; calls.length = 0; debugger\n/[!-//]/.x; window.s = g\n(4) + 1", "calls", "g4", "=6"),
