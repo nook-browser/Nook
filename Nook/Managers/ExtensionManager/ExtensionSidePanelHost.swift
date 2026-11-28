@@ -42,6 +42,8 @@ final class ExtensionSidePanelHost {
         fileprivate var link: ExtensionFrameHost.PanelLink?
         /// The person last clicked in the hosted frame, or it showed while the panel had the keyboard.
         fileprivate var typesInFrame = false
+        /// When the page last loaded again after its web process went.
+        fileprivate var reloadedAt: Date?
         /// Where the panel's keys go: the hosted frame when the person is typing there.
         var keyView: NSView {
             if typesInFrame, let hosted, hosted.view.superview != nil, !hosted.view.isHidden { return hosted.view }
@@ -101,6 +103,9 @@ final class ExtensionSidePanelHost {
         panel.delegate.home = url
         panel.delegate.closed = { [weak self, weak panel] in if let panel { self?.close(panel) } }
         panel.delegate.openTab = { [weak self, weak panel] url in if let panel { self?.openTab(url, from: panel) } }
+        // A new document of the panel's page (a reload, a page of its own) has none of the old one's frames.
+        panel.delegate.navigated = { [weak self, weak panel] in if let panel { self?.endHosted(panel) } }
+        panel.delegate.processGone = { [weak self, weak panel] in if let panel { self?.processGone(panel) } }
         // A store build's own site in a frame is shown by the frame host (Task 19, E23, E24). Its handler is there from the
         // page's start: the shim takes part only where it finds it.
         let frameHosts = manager.frameHost.hosts(for: context)
@@ -157,14 +162,30 @@ final class ExtensionSidePanelHost {
         }
         // The extension loses the tab now; the page stays on screen for the slide out (Motion.standard, 0.22 s) and
         // goes with the column. A hosted frame goes at once.
-        panel.hosted?.end()
-        panel.hosted = nil
+        endHosted(panel)
         panel.delegate.hostFrame = nil
         panel.context?.didCloseTab(panel.tab, windowIsClosing: false)
         panel.view.uiDelegate = nil
         panel.view.navigationDelegate = nil
         panel.view.stopLoading()
         panel.closed()
+    }
+
+    private func endHosted(_ panel: Panel) {
+        panel.hosted?.end()
+        panel.hosted = nil
+    }
+
+    /// The panel's page, or the frame it hosts, lost its web process; the two share one (measured). The frame goes, and
+    /// the page loads again once rather than stay a dead rectangle; a later crash closes the panel.
+    private func processGone(_ panel: Panel) {
+        guard panels.contains(where: { $0 === panel }) else { return }
+        endHosted(panel)
+        // Both views report the same crash.
+        if let at = panel.reloadedAt, Date().timeIntervalSince(at) < 5 { return }
+        guard panel.reloadedAt == nil, let home = panel.delegate.home else { return close(panel) }
+        panel.reloadedAt = Date()
+        panel.view.load(URLRequest(url: home))
     }
 
     /// A frame of the panel's page starts to load one of the extension's own sites. The page is asked for that frame; when
@@ -197,11 +218,11 @@ final class ExtensionSidePanelHost {
                 panel.hosted = hosted
                 panel.link?.hosted = hosted
                 hosted.openTab = { [weak self, weak panel] url in if let panel { self?.openTab(url, from: panel) } }
-                hosted.gone = { [weak panel, weak hosted] in
+                hosted.gone = { [weak self, weak panel, weak hosted] in
                     guard let panel, let hosted, panel.hosted === hosted else { return }
-                    hosted.end()
-                    panel.hosted = nil
+                    self?.endHosted(panel)
                 }
+                hosted.crashed = { [weak self, weak panel] in if let panel { self?.processGone(panel) } }
                 // Keys the panel had go to the framed page once it shows, as focus goes into a frame that takes it.
                 hosted.showed = { [weak panel] in
                     guard let panel, let window = panel.view.window, window.firstResponder === panel.view else { return }
@@ -329,10 +350,17 @@ private final class PanelDelegate: PopupUIDelegate, WKNavigationDelegate {
     var openTab: ((URL) -> Void)?
     /// A frame of the page starts a navigation; the host decides it.
     var hostFrame: ((URL, @escaping (WKNavigationActionPolicy) -> Void) -> Void)?
+    /// The main frame began loading another document.
+    var navigated: (() -> Void)?
+    var processGone: (() -> Void)?
     /// The page the panel opened, whose origin its main frame keeps.
     var home: URL?
 
     func webViewDidClose(_ webView: WKWebView) { closed?() }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { navigated?() }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { processGone?() }
 
     /// No "Reload Extension Popup": reloading the panel would lose what it holds, a conversation for one.
     override func webView(_ webView: WKWebView, contextMenu: NSMenu) -> NSMenu { contextMenu }

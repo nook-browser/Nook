@@ -199,6 +199,8 @@ final class ExtensionFrameHost {
         var gone: (() -> Void)?
         /// The page in front became visible: the panel may hand it the keyboard.
         var showed: (() -> Void)?
+        /// Its web process went.
+        var crashed: (() -> Void)?
         private let wrapper: URL
         private let tab: ExtensionCompatOffscreen.HiddenTab
         private weak var context: WKWebExtensionContext?
@@ -363,6 +365,11 @@ final class ExtensionFrameHost {
             else { return decisionHandler(.allow) }
             decisionHandler(.cancel)
             if let url = navigationAction.request.url, !url.absoluteString.isEmpty, url.absoluteString != "about:blank" { openTab?(url) }
+        }
+
+        /// The panel decides what is left (it shares the panel's web process, measured).
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            crashed?()
         }
 
         // MARK: WKUIDelegate
