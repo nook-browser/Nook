@@ -1947,9 +1947,9 @@ struct ExtensionCompatBridgeCheck {
 
     // MARK: - A frame the app hosts for a panel (Task 19, fix round 1)
 
-    /// hostedFrameBoxRefusesWhatIsNoRectangle: a box from the panel's page reaches AppKit only as a finite rectangle inside
-    /// the panel's view. A NaN frame traps AppKit (measured by the review), so a wrong type, a missing field, a non-finite
-    /// or negative number, or an unknown state is refused, and a huge box is kept inside the view.
+    /// hostedFrameBoxRefusesWhatIsNoRectangle: a box from the panel's page reaches AppKit only as a finite rectangle of a
+    /// sane size. A NaN frame traps AppKit (measured by the review), so a wrong type, a missing field, a non-finite or
+    /// negative number, an absurd size or place, or an unknown state is refused; a box partly outside keeps its size.
     @MainActor
     static func hostedFrameBoxRefusesWhatIsNoRectangle() {
         typealias P = ExtensionCompatSidePanel
@@ -1978,10 +1978,15 @@ struct ExtensionCompatBridgeCheck {
             fields[key] = nil
             precondition(box(fields) == nil, "missing \(key) was taken")
         }
-        // Finite but huge: kept inside the view; a product that overflows is refused; a box outside the view is empty.
-        precondition(box(["state": "shown", "x": -1e300, "y": -1e300, "width": 2e300, "height": 2e300])?.frame == bounds)
+        // Absurd: a coordinate or a size beyond 32,768 points once scaled, or a product that overflows.
+        precondition(box(["state": "shown", "x": -1e300, "y": 0, "width": 10, "height": 10]) == nil)
+        precondition(box(["state": "shown", "x": 0, "y": 0, "width": 32_769, "height": 10]) == nil)
+        precondition(box(["state": "shown", "x": 0, "y": 0, "width": 20_000, "height": 10], scale: 2) == nil)
         precondition(box(["state": "shown", "x": 0, "y": 0, "width": 1e308, "height": 10], scale: 10) == nil)
-        precondition(box(["state": "shown", "x": 5000, "y": 5000, "width": 10, "height": 10])?.frame.size == .zero)
+        precondition(box(["state": "shown", "x": 0, "y": 0, "width": 32_768, "height": 10])?.frame.width == 32_768)
+        // Partly or wholly outside the view: the size asked for; the panel's container clips it.
+        precondition(box(["state": "shown", "x": 200, "y": -350, "width": 400, "height": 700])?.frame == CGRect(x: 200, y: -350, width: 400, height: 700))
+        precondition(box(["state": "shown", "x": 5000, "y": 5000, "width": 10, "height": 10])?.frame == CGRect(x: 5000, y: 5000, width: 10, height: 10))
         precondition(P.hostedFrameBox(good, in: bounds, scale: .nan, flipped: true) == nil)
         // Gone needs no box.
         precondition(box(["state": "gone"])?.state == "gone")
