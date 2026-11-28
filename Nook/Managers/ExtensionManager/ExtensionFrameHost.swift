@@ -223,6 +223,8 @@ final class ExtensionFrameHost {
         var crashed: (() -> Void)?
         private let wrapper: URL
         private let tab: ExtensionCompatOffscreen.HiddenTab
+        /// The extension's own sites: the only origins a message from the framed page may carry.
+        private let hosts: [(host: String, subdomains: Bool)]
         private weak var context: WKWebExtensionContext?
         private weak var panelView: WKWebView?
         private var ready = false, loaded = false, shown = false, ended = false
@@ -252,6 +254,7 @@ final class ExtensionFrameHost {
             self.wrapper = wrapper
             self.context = context
             self.panelView = panelView
+            self.hosts = hosts
             tab = ExtensionCompatOffscreen.HiddenTab(view: view, owner: context.uniqueIdentifier, sawTab: sawTab)
             super.init(webView: view)
             extensionName = context.webExtension.displayName
@@ -381,6 +384,11 @@ final class ExtensionFrameHost {
                 guard let data = text(body["data"], "data", limit: Self.dataLimit, from: view),
                       let origin = text(body["origin"], "origin", from: view),
                       let ports = portKeys(body["ports"], from: view) else { return }
+                // Only an origin a framed page of the extension's own sites can have: a script that reached the wrapper
+                // must not show the panel another, such as the panel's own.
+                guard let url = URL(string: origin), ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
+                      let host = url.host, ExtensionCompatSiteCookies.covers(host, hosts), url.path.isEmpty, url.query == nil
+                else { return warn("its origin is not one of the extension's sites", in: view) }
                 toPanel(["op": "message", "data": data, "origin": origin, "ports": ports])
             case "port":
                 guard let key = text(body["key"], "port key", limit: 64, from: view),
