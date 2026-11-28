@@ -274,11 +274,11 @@ extension ExtensionManager {
 
     /// Tells the bridge what this package may do with native messaging before it can send any. Every load runs this
     /// just before it; the cookies of the extension's own sites follow once it has loaded.
-    func loadCompatState(for context: WKWebExtensionContext, entity: ExtensionEntity) {
+    func loadCompatState(for context: WKWebExtensionContext, entity: ExtensionEntity, load: ExtensionCompatBridge.Load) {
         let added = ExtensionCompatPatcher.addedPermissions(packageAt: URL(fileURLWithPath: entity.packagePath))
         compatBridge.contextLoaded(
             context, ownsChannel: added.contains(ExtensionCompatPatcher.channelPermission),
-            nativeMessagingGranted: entity.grantedOptionalPermissions?.contains(Self.nativeMessagingGrant) == true)
+            nativeMessagingGranted: entity.grantedOptionalPermissions?.contains(Self.nativeMessagingGrant) == true, load: load)
         DispatchQueue.main.async { [weak self, weak context] in
             if let self, let context { self.mirrorSiteCookies(of: context) }
         }

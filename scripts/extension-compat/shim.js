@@ -302,6 +302,37 @@
     };
   }
 
+  // WebKit fires runtime.onInstalled with reason "install" for every load after its controller's first five seconds: an
+  // extension enabled again, or the extensions of a set that wakes when a window of its profile opens (measured, Task 21).
+  // Such an event waits until Nook says what the load was. For an install or an update it reaches the extension's
+  // listeners; for a set that started it is onStartup, which WebKit then never fires; for an enable it is nothing, as in
+  // Chrome. Without an answer it goes as WebKit gave it. Any other reason is a version change WebKit saw, and goes at once.
+  var loadKind = null, installEvents = [];
+  function askLoad() {
+    if (!loadKind) loadKind = new Promise(function (done) {
+      native('nook', 'load').then(done, function () { done(null); });
+      setTimeout(function () { done(null); }, 10000);
+    });
+    return loadKind;
+  }
+  function installed(root) {
+    var runtime = root.runtime, event = runtime.onInstalled;
+    if (!send || !event || typeof event.addListener !== 'function' || installEvents.indexOf(event) >= 0) return;
+    installEvents.push(event);
+    function verdict(details) {
+      if (!details || details.reason !== 'install') return Promise.resolve('deliver');
+      return askLoad().then(function (kind) { return kind === 'launch' ? 'start' : kind === 'enable' ? 'drop' : 'deliver'; });
+    }
+    var started = rewire(runtime.onStartup, function (f, args) { return f.apply(this, args); });
+    // The shim's own listener, so that the event reaches this realm when the extension listens for onStartup alone.
+    event.addListener(function (details) { verdict(details).then(function (v) { if (v === 'start' && started) started([]); }); });
+    rewire(event, function (f, args, live) {
+      var self = this;
+      if (!args[0] || args[0].reason !== 'install') return f.apply(self, args);
+      verdict(args[0]).then(function (v) { if (v === 'deliver' && live()) f.apply(self, args); });
+    });
+  }
+
   // A page listed in externally_connectable messages the extension through Nook's bridge content script, so WebKit
   // delivers it on runtime.onMessage. Chrome delivers it on onMessageExternal, where Claude 1.0.109 listens (measured:
   // claude.ai's ping reached runtime.onMessage, nothing answered it, and the page got undefined). The bridge wraps what
@@ -2078,7 +2109,7 @@
   roots.forEach(function (root) {
     // newTabs after surface: tabGroups keeps WebKit's own tabs.get, from before the per-tab pass newTabs adds. external
     // after surface too, which gives onMessageExternal where WebKit has none.
-    [channel, startup, answers, extensionPages, ownChannel, surface, external, alarms, newTabs].forEach(function (part) { try { part(root); } catch (e) {} });
+    [channel, startup, installed, answers, extensionPages, ownChannel, surface, external, alarms, newTabs].forEach(function (part) { try { part(root); } catch (e) {} });
   });
   // After the channel, which it rides on.
   try { webSockets(); } catch (e) {}

@@ -429,7 +429,8 @@ extension ExtensionManager {
             if let existing, let previousRecord { previousRecord.apply(to: existing) }
             try? context.save()
             if let running, wasRunning, let existing {
-                loadCompatState(for: running, entity: existing)
+                // The version that ran before comes back: nothing was installed.
+                loadCompatState(for: running, entity: existing, load: .enable)
                 try? extensionController?.load(running)
             }
         }
@@ -504,7 +505,8 @@ extension ExtensionManager {
         if entity.isEnabled {
             do {
                 let webExtension = try await WKWebExtension(resourceBaseURL: finalDir)
-                try registerContext(for: entity, webExtension: webExtension, restoringGrants: !takesOver)
+                try registerContext(for: entity, webExtension: webExtension, restoringGrants: !takesOver,
+                                    load: existing == nil ? .install : .update)
             } catch {
                 guard carriedID != nil else {
                     putBack()
@@ -529,10 +531,12 @@ extension ExtensionManager {
     /// The externally_connectable bridge ships as the extension's own content scripts (see
     /// `patchManifestForWebKit`), so loading and unloading the context is all it needs.
     /// - Parameter restoringGrants: applies the optional grants and private-page access saved on `entity`.
+    /// - Parameter load: what this load is, which the extension is told as Chrome would tell it.
     func registerContext(
         for entity: ExtensionEntity,
         webExtension: WKWebExtension,
-        restoringGrants: Bool = true
+        restoringGrants: Bool = true,
+        load: ExtensionCompatBridge.Load
     ) throws {
         let extensionContext = WKWebExtensionContext(for: webExtension)
         configureContextIdentity(extensionContext, extensionId: entity.id)
@@ -561,7 +565,7 @@ extension ExtensionManager {
 
         extensionContext.isInspectable = true
         extensionContexts[entity.id] = extensionContext
-        loadCompatState(for: extensionContext, entity: entity)
+        loadCompatState(for: extensionContext, entity: entity, load: load)
 
         try extensionController?.load(extensionContext)
         objectWillChange.send()
@@ -746,7 +750,7 @@ extension ExtensionManager {
         if let context = extensionContexts[extensionId] {
             guard !context.isLoaded else { return }
             do {
-                loadCompatState(for: context, entity: entity)
+                loadCompatState(for: context, entity: entity, load: .enable)
                 try extensionController?.load(context)
                 if context.webExtension.hasBackgroundContent {
                     context.loadBackgroundContent { error in
@@ -766,7 +770,7 @@ extension ExtensionManager {
         Task { @MainActor [weak self] in
             do {
                 let webExtension = try await WKWebExtension(resourceBaseURL: packageURL)
-                try self?.registerContext(for: entity, webExtension: webExtension)
+                try self?.registerContext(for: entity, webExtension: webExtension, load: .enable)
             } catch {
                 Self.logger.error("Failed to enable extension '\(entity.name, privacy: .public)': \(error.localizedDescription, privacy: .public)")
             }
@@ -1298,7 +1302,7 @@ extension ExtensionManager {
             // Phase 2: Register contexts sequentially (must be on MainActor)
             for (entity, webExtension) in parsed where !self.isIdle && self.extensionContexts[entity.id] == nil {
                 do {
-                    try self.registerContext(for: entity, webExtension: webExtension)
+                    try self.registerContext(for: entity, webExtension: webExtension, load: .launch)
                 } catch {
                     Self.logger.error("Failed to load extension '\(entity.name, privacy: .public)': \(error.localizedDescription, privacy: .public)")
                 }

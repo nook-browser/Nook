@@ -51,6 +51,8 @@ const webkit = `
       if (key === 'idle.queryState') return Promise.resolve(typeof request.args[0] === 'number' ? { result: 'active' } : { error: 'A detection interval in seconds is required.' });
       if (key === 'nook.nativeMessagingGranted') return Promise.resolve({ result: nook.granted });
       if (key === 'nook.requestNativeMessaging') { nook.granted = true; return Promise.resolve({ result: true }); }
+      // What the extension's load was, as Nook says; 'never' is a Nook that does not answer.
+      if (key === 'nook.load' && nook.load !== undefined) return nook.load === 'never' ? new Promise(() => {}) : Promise.resolve({ result: nook.load });
       return Promise.resolve({ error: key + ' is not available' });
     };
     chrome.runtime.connectNative = application => {
@@ -2399,6 +2401,54 @@ panelPage.run(`frame.isConnected = true; dispatchEvent(new Event('resize'))`);
 resized();
 await pause(10);
 assert.equal(boxes().length, 4);
+
+// runtime.onInstalled: WebKit says "install" for every load after its controller's first five seconds, an enable among them
+// (measured, Task 21). Such an event waits for what Nook says the load was.
+async function lifecycle(kind, details, { listen = 'both', setTimeout: timer } = {}) {
+  const page = load('chrome', 'extension', {
+    before: 'chrome.runtime.onInstalled = liveEvent(); chrome.runtime.onStartup = liveEvent();' + (kind === undefined ? '' : `nook.load = ${JSON.stringify(kind)};`),
+    globals: timer ? { setTimeout: timer } : {} });
+  page.run(`globalThis.heard = []`);
+  if (listen !== 'startup') page.run(`chrome.runtime.onInstalled.addListener(d => heard.push('installed ' + d.reason + ' ' + (d.previousVersion || '-')))`);
+  if (listen !== 'installed') page.run(`chrome.runtime.onStartup.addListener(() => heard.push('startup'))`);
+  page.run(details ? `chrome.runtime.onInstalled.fire(${JSON.stringify(details)})` : `chrome.runtime.onStartup.fire()`);
+  await pause(10);
+  return { heard: page.run('heard.join()'), asked: page.run(`nook.requests.filter(r => r.endsWith(' nook.load')).length`), run: page.run };
+}
+const installEvent = { reason: 'install' };
+let life = await lifecycle('install', installEvent);
+assert.deepEqual([life.heard, life.asked], ['installed install -', 1]);
+// An update to the same version, which WebKit cannot tell from an install, goes as WebKit gave it.
+assert.equal((await lifecycle('update', installEvent)).heard, 'installed install -');
+// Enabled again: nothing, as in Chrome.
+assert.equal((await lifecycle('enable', installEvent)).heard, '');
+// A set that started late: onStartup once, which WebKit never fires then, and no onInstalled.
+assert.equal((await lifecycle('launch', installEvent)).heard, 'startup');
+assert.equal((await lifecycle('launch', installEvent, { listen: 'startup' })).heard, 'startup');
+assert.equal((await lifecycle('launch', installEvent, { listen: 'installed' })).heard, '');
+// A set that started early: WebKit's own onStartup goes through, and nothing is asked.
+life = await lifecycle('launch', null);
+assert.deepEqual([life.heard, life.asked], ['startup', 0]);
+// A version change is an update whatever the load was, and goes at once.
+life = await lifecycle('enable', { reason: 'update', previousVersion: '1.0' });
+assert.deepEqual([life.heard, life.asked], ['installed update 1.0', 0]);
+// Nook does not know the load, or fails the question: the event goes as WebKit gave it.
+assert.equal((await lifecycle(undefined, installEvent)).heard, 'installed install -');
+// A Nook that never answers: after ten seconds, as WebKit gave it.
+const tenSeconds = [];
+life = await lifecycle('never', installEvent, { setTimeout: (f, ms) => (ms >= 10000 ? tenSeconds.push(f) : setTimeout(f, ms)) });
+assert.equal(life.heard, '');
+tenSeconds.forEach(f => f());
+await pause(10);
+assert.equal(life.run('heard.join()'), 'installed install -');
+// The shim's own listener is not the extension's; a listener removed before the answer is not called; one question for all.
+life = await lifecycle('install', null, { listen: 'startup' });
+assert.equal(life.run('chrome.runtime.onInstalled.hasListeners()'), false);
+life.run(`const a = d => heard.push('a'), b = d => heard.push('b'); chrome.runtime.onInstalled.addListener(a); chrome.runtime.onInstalled.addListener(b);
+  chrome.runtime.onInstalled.fire({ reason: 'install' }); chrome.runtime.onInstalled.removeListener(a); chrome.runtime.onInstalled.fire({ reason: 'install' })`);
+await pause(10);
+assert.equal(life.run('heard.join()'), 'startup,b,b');
+assert.equal(life.run(`nook.requests.filter(r => r.endsWith(' nook.load')).length`), 1);
 
 console.log('extension compat shim: all checks passed');
 // The relay's message ports stay open, and would keep the process alive.

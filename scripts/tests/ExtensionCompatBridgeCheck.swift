@@ -20,6 +20,7 @@ struct ExtensionCompatBridgeCheck {
     @MainActor
     static func main() {
         wake()
+        loadKind()
         webNavigation()
         idle()
         notifications()
@@ -116,6 +117,29 @@ struct ExtensionCompatBridgeCheck {
         precondition(!B.mustWake(backgroundListens: true, reachedBackground: true))
         // An event only a page asked for wakes nothing.
         precondition(!B.mustWake(backgroundListens: false, reachedBackground: false))
+    }
+
+    /// What a load was, which the shim asks before it hands the extension a `runtime.onInstalled` with reason "install":
+    /// WebKit gives that reason to every load after its controller's first five seconds, an enable among them.
+    @MainActor
+    static func loadKind() {
+        typealias B = ExtensionCompatBridge
+        let bridge = B()
+        let context = WKWebExtensionContext(for: testExtension(["manifest_version": 3, "name": "Load", "version": "1.0"]))
+        context.uniqueIdentifier = "load-kind"
+        func ask() -> Any? {
+            var answer: Any?
+            bridge.handle(["api": "nook", "method": "load"], from: context) { reply, _ in answer = (reply as? [String: Any])?["result"] }
+            return answer
+        }
+        // Nook never described this load: no answer, and the shim hands the event on as WebKit gave it.
+        precondition(ask() is NSNull)
+        for load in [B.Load.install, .update, .launch, .enable] {
+            bridge.contextLoaded(context, ownsChannel: true, nativeMessagingGranted: false, load: load)
+            precondition(ask() as? String == load.rawValue, "\(load)")
+        }
+        bridge.contextUnloaded(context)
+        precondition(ask() is NSNull)
     }
 
     /// `idle`: the state an extension is told, and when Nook next has to look.

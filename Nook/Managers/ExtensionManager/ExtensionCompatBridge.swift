@@ -59,6 +59,11 @@ final class ExtensionCompatBridge {
     private var queued: [String: [(event: String, message: [String: Any], at: Date)]] = [:]
     /// Contexts the app has described. One it has not is treated as holding the channel alone.
     private var known: Set<String> = []
+    /// Why a context loaded, which WebKit cannot tell: it fires `runtime.onInstalled` with reason "install" for every load
+    /// after its controller's first five seconds, an enable among them (measured, Task 21). The shim asks before it hands
+    /// the extension that event.
+    enum Load: String { case install, update, launch, enable }
+    private var loads: [String: Load] = [:]
     /// Contexts whose `nativeMessaging` permission is Nook's addition and not the extension's own.
     private var ownedChannels: Set<String> = []
     /// Of those, the ones the person later granted `nativeMessaging` at the extension's request.
@@ -86,9 +91,10 @@ final class ExtensionCompatBridge {
 
     /// `ownsChannel`: Nook added `nativeMessaging` to this package for the bridge alone.
     /// `nativeMessagingGranted`: the person granted it since, at the extension's own request.
-    func contextLoaded(_ context: WKWebExtensionContext, ownsChannel: Bool, nativeMessagingGranted: Bool) {
+    func contextLoaded(_ context: WKWebExtensionContext, ownsChannel: Bool, nativeMessagingGranted: Bool, load: Load) {
         let id = context.uniqueIdentifier
         known.insert(id)
+        loads[id] = load
         if ownsChannel { ownedChannels.insert(id) } else { ownedChannels.remove(id) }
         if ownsChannel && nativeMessagingGranted { granted.insert(id) } else { granted.remove(id) }
     }
@@ -100,6 +106,7 @@ final class ExtensionCompatBridge {
         lazy[id] = nil
         queued[id] = nil
         known.remove(id)
+        loads[id] = nil
         ownedChannels.remove(id)
         granted.remove(id)
         unloaded?(context)
@@ -129,6 +136,9 @@ final class ExtensionCompatBridge {
             // A failure on its way to a callback: only WebKit can set `runtime.lastError`, and it does for this reply.
             let text = String(((request["args"] as? [Any])?.first as? String ?? "").prefix(500))
             return reply(nil, NSError(domain: "NookExtensionCompat", code: 1, userInfo: [NSLocalizedDescriptionKey: text]))
+        }
+        if name == "nook", method == "load" {
+            return reply(["result": loads[context.uniqueIdentifier].map { $0.rawValue as Any } ?? NSNull()], nil)
         }
         if name == "nook" {
             if let answer = channel(method, context, later: { reply(["result": $0], nil) }) { reply(["result": answer], nil) }
