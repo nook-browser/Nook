@@ -92,6 +92,7 @@ const webkit = `
       },
       getAll() { return Promise.resolve({ permissions: ['tabs', 'nativeMessaging'], origins: [] }); },
       request(query) { return Promise.resolve(true); },
+      remove(query) { return Promise.resolve(true); },
     },
     contextMenus: { made: [], create(props) {
       for (const c of props.contexts || []) if (!['all', 'page', 'link', 'action'].includes(c)) throw invalid('menus.create', "The 'contexts' value is invalid, because '" + c + "' is not a valid context.");
@@ -403,19 +404,29 @@ assert.equal(r62Page.run(`urls.splice(0).join('\\n')`), 'https://site.test/ http
 // An extension without the offscreen API has only panels among its windowless pages.
 assert.equal(r62Send(r62Realm(['sidePanel'], r62Worker), 'panel'), r62Panel);
 
-// contentScriptForExtensionPagesRefused (ruling R63): a script registered for an extension's own pages is refused in
-// Chrome's words, in either form of the call, and WebKit never sees it; any other script goes through.
+// contentScriptForExtensionPagesRefused (rulings R63 and R67): a script registered for extension pages, under either
+// scheme WebKit's patterns take for them, is refused in Chrome's words, in either form of the call, and WebKit never sees
+// it; any other script goes through.
 const r63 = load('chrome', 'extension', { permissions: ['scripting'] });
 await assert.rejects(r63.run(`chrome.scripting.registerContentScripts([{ id: 'ok', matches: ['https://example.com/*'], js: ['a.js'] }, { id: 'x', matches: ['https://a.test/*', 'chrome-extension://*/*'], js: ['a.js'] }])`),
                      { message: "Script with ID 'x' has invalid value for matches[1]: Invalid scheme." });
+await assert.rejects(r63.run(`chrome.scripting.registerContentScripts([{ id: 'w', matches: ['webkit-extension://*/*'], js: ['a.js'], world: 'MAIN' }])`),
+                     { message: "Script with ID 'w' has invalid value for matches[0]: Invalid scheme." });
+await assert.rejects(r63.run(`chrome.scripting.registerContentScripts([{ id: 'v', matches: ['https://a.test/*'], excludeMatches: ['https://b.test/*', 'Webkit-Extension://abc/*'], js: ['a.js'] }])`),
+                     { message: "Script with ID 'v' has invalid value for exclude_matches[1]: Invalid scheme." });
 assert.equal(await r63.run(`new Promise(done => chrome.scripting.registerContentScripts([{ id: 'y', matches: ['https://a.test/*'], excludeMatches: ['CHROME-EXTENSION://abc/*'], js: ['a.js'] }], () => done(chrome.runtime.lastError.message)))`),
              "Invalid call to runtime.sendNativeMessage(). Script with ID 'y' has invalid value for exclude_matches[0]: Invalid scheme.");
 assert.equal(r63.run('chrome.scripting.registered'), undefined);
 await r63.run(`chrome.scripting.registerContentScripts([{ id: 'fine', matches: ['https://example.com/*'], js: ['a.js'] }])`);
 assert.equal(r63.run('chrome.scripting.registered[0].id'), 'fine');
-// Such a pattern is never reported as granted, nor asked for; any other origin is WebKit's to answer.
-assert.equal(await r63.run(`chrome.permissions.contains({ origins: ['https://a.test/*', 'chrome-extension://*/*'] })`), false);
-assert.equal(await r63.run(`chrome.permissions.request({ origins: ['Chrome-Extension://abc/*'] })`), false);
+// Such an origin is refused as Chrome refuses it (read in Chrome for Testing 157, where request says so once it has a
+// gesture), naming the first one, in either form of the call; any other origin is WebKit's to answer.
+for (const [call, origins, named] of [['contains', ['https://a.test/*', 'chrome-extension://*/*'], 'chrome-extension://*/*'],
+    ['request', ['Chrome-Extension://abc/*'], 'Chrome-Extension://abc/*'], ['remove', ['webkit-extension://*/*', 'chrome-extension://*/*'], 'webkit-extension://*/*']]) {
+  await assert.rejects(r63.run(`chrome.permissions.${call}({ origins: ${JSON.stringify(origins)} })`), { message: `Invalid value for origin pattern ${named}: Invalid scheme.` });
+}
+assert.equal(await r63.run(`new Promise(done => chrome.permissions.contains({ origins: ['webkit-extension://abc/*'] }, v => done(v + ' ' + chrome.runtime.lastError.message)))`),
+             'undefined Invalid call to runtime.sendNativeMessage(). Invalid value for origin pattern webkit-extension://abc/*: Invalid scheme.');
 assert.equal(await r63.run(`chrome.permissions.contains({ origins: ['https://a.test/*'] })`), true);
 
 // webNavigation's two same-document events. Nook names the tab by address and place; the id comes from

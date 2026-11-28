@@ -411,10 +411,11 @@
     follow();
   }
 
-  // A content script for an extension's own pages: Chrome refuses that scheme in a pattern, and in Nook a frame host's
-  // page is under it, where such a script could speak to a framed site as another extension (Task 19, ruling R63).
-  // Refused here in Chrome's words (read from Chrome for Testing 157, which names excludeMatches exclude_matches),
-  // before WebKit sees it.
+  // A content script for extension pages, under either scheme WebKit's patterns take for them: Chrome refuses both, and
+  // in Nook such a script runs in another extension's page with that extension's API, a frame host's page included
+  // (Task 19, rulings R63 and R67). Refused here in Chrome's words (read from Chrome for Testing 157, which names
+  // excludeMatches exclude_matches), before WebKit sees it.
+  var EXTENSION_PAGES = /^(chrome|webkit)-extension:/i;
   function refusedScheme(scripts) {
     if (!Array.isArray(scripts)) return null;
     for (var i = 0; i < scripts.length; i++) {
@@ -423,7 +424,7 @@
       for (var j = 0; j < lists.length; j++) {
         var list = Array.isArray(lists[j][1]) ? lists[j][1] : [];
         for (var k = 0; k < list.length; k++) {
-          if (/^chrome-extension:/i.test(String(list[k]))) {
+          if (EXTENSION_PAGES.test(String(list[k]))) {
             return "Script with ID '" + script.id + "' has invalid value for " + lists[j][0] + '[' + k + ']: Invalid scheme.';
           }
         }
@@ -447,14 +448,18 @@
         api[name] = guarded;
       });
     });
-    // Nook never grants such a pattern, so it is never reported as granted, nor asked for.
+    // Nook never grants such a pattern: it is refused as Chrome refuses it (read in Chrome for Testing 157).
     var permissions = root.permissions;
-    ['contains', 'request'].forEach(function (name) {
+    ['contains', 'request', 'remove'].forEach(function (name) {
       var call = permissions && permissions[name];
       if (typeof call !== 'function' || call.nookExtensionPages) return;
       var guarded = function (query) {
-        var origins = query && query.origins;
-        if (Array.isArray(origins) && origins.some(function (o) { return /^chrome-extension:/i.test(String(o)); })) return answer(arguments, false);
+        var origins = query && Array.isArray(query.origins) ? query.origins : [];
+        for (var i = 0; i < origins.length; i++) {
+          if (EXTENSION_PAGES.test(String(origins[i]))) {
+            return settle(root, arguments, Promise.reject(new Error('Invalid value for origin pattern ' + origins[i] + ': Invalid scheme.')));
+          }
+        }
         return call.apply(this, arguments);
       };
       guarded.nookExtensionPages = true;
