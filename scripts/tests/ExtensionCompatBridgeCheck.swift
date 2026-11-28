@@ -1080,6 +1080,9 @@ struct ExtensionCompatBridgeCheck {
                 <input id=field><script>
                   window.log = [];
                   addEventListener('keydown', e => { log.push(e.key); const t = performance.now(); while (performance.now() - t < (window.busy || 0)); }, true);
+                  window.ups = [];
+                  addEventListener('keyup', e => ups.push(e.key), true);
+                  addEventListener('mouseup', () => ups.push('mouse'), true);
                 </script>
                 """, baseURL: URL(string: "https://a.test/"))
             spin(10) { !web.isLoading }
@@ -1164,7 +1167,7 @@ struct ExtensionCompatBridgeCheck {
         // dialogCommandNeverWaits: while the page's alert waits for the client, input answers at once and goes nowhere,
         // and the dialog's answer waits for no queue.
         precondition(failure(call("sendCommand", [tab.uuidString, "Page.enable", [String: Any]()])) == nil)
-        _ = evaluate("log.length = 0; setTimeout(() => alert('hi'), 0), 1")
+        _ = evaluate("log.length = 0; ups.length = 0; setTimeout(() => alert('hi'), 0), 1")
         spin(5) { alerts.open }
         precondition(alerts.open, "the alert did not open")
         let blocked = Date()
@@ -1172,11 +1175,25 @@ struct ExtensionCompatBridgeCheck {
         spin(5) { during.allSatisfy { !$0().isEmpty } }
         precondition(Date().timeIntervalSince(blocked) < 0.4, "input waited for a page its dialog blocks: \(Date().timeIntervalSince(blocked)) s")
         precondition(during.allSatisfy { failure($0().first) == nil })
+        // A release still goes, unawaited, so the page is not left holding a key or a button down: it may have opened
+        // the dialog from the press.
+        let released = Date()
+        let releases = [send(tab, "Input.dispatchKeyEvent", key("keyUp", "u")),
+                        send(tab, "Input.dispatchMouseEvent", ["type": "mouseReleased", "x": 10, "y": 10, "button": "left", "clickCount": 1])]
+        spin(5) { releases.allSatisfy { !$0().isEmpty } }
+        precondition(Date().timeIntervalSince(released) < 0.3 && releases.allSatisfy { failure($0().first) == nil },
+                     "a release waited for a page its dialog blocks: \(Date().timeIntervalSince(released)) s")
         let queuedBefore = (0..<3).map { _ in send(tab, "Input.dispatchKeyEvent", key("keyDown", "y")) }
         let closing = send(tab, "Page.handleJavaScriptDialog", ["accept": true])
         precondition(closing().count == 1 && failure(closing()[0]) == nil, "the dialog's answer waited")
         spin(5) { !alerts.open && queuedBefore.allSatisfy { !$0().isEmpty } }
         precondition(!logged(view).contains("z"), "a key sent while the dialog was open reached the page: \(logged(view))")
+        var ups = ""
+        spin(3) {
+            view.evaluateJavaScript("ups.sort().join()") { result, _ in ups = result as? String ?? "" }
+            return ups == "mouse,u"
+        }
+        precondition(ups == "mouse,u", "the releases sent while the dialog was open reached the page as \(ups)")
 
         // queuedInputAnsweredOnDetach: the session ending answers every queued command at once, and none of them runs.
         func queueThenEnd(_ end: () -> Void) {

@@ -603,6 +603,16 @@ commit(nav, 5, 'https://a.test/');
 nav.run('chrome.tabs.goBack(5); CLOCK += 9000');
 commit(nav, 5, 'https://a.test/');
 assert.equal(told(nav), 'again 5 link []|again 5 link ["forward_back"]');
+// A commit is decided once for its own listeners only: the next commit at the same address is new, timeStamp or not.
+nav.run('chrome.tabs.goBack(5)');
+nav.run(`chrome.webNavigation.onCommitted.fire({ tabId: 5, frameId: 0, url: 'https://a.test/same' })`);
+await pause(5);
+nav.run(`chrome.webNavigation.onCommitted.fire({ tabId: 5, frameId: 0, url: 'https://a.test/same' })`);
+// An address set out for lasts 10 s too: one that never committed (a download, a 204) is forgotten.
+setOut(nav, 5, 'https://a.test/download');
+nav.run('CLOCK += 10001');
+commit(nav, 5, 'https://b.test/later');
+assert.equal(told(nav), 'again 5 link ["forward_back"]|again 5 link []|again 5 link []');
 // historyMoveInOneDocumentIsMarked: a move back or forward inside one document is marked too, on the tab's next main-frame
 // event of the three, as Chrome's onHistoryStateUpdated says forward_back; the mark serves that event alone. A reload's
 // mark waits for its commit.

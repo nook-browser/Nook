@@ -48,18 +48,19 @@ struct DebuggerProtocolError: Error {
 
 @MainActor
 enum DebuggerProtocol {
-    static func run(_ method: String, _ params: [String: Any], in view: WKWebView) async throws -> [String: Any] {
+    /// `waits` false hands an input event to the view without waiting for the page to handle it.
+    static func run(_ method: String, _ params: [String: Any], in view: WKWebView, waits: Bool = true) async throws -> [String: Any] {
         _ = guards
         do {
             switch method {
             case "Page.captureScreenshot": return try await screenshot(params, view)
             case "Page.getFrameTree": return try await frameTree(view)
             case "Runtime.evaluate": return try await evaluate(params, view)
-            case "Input.dispatchMouseEvent": try await mouse(params, view); await waitUntilHandled(view)
+            case "Input.dispatchMouseEvent": try await mouse(params, view); if waits { await waitUntilHandled(view) }
             case "Input.dispatchKeyEvent":
                 let commands = try key(params, view)
                 // The same round trip and bound say whether the page let the key-down through, for its commands.
-                if await waitUntilHandled(view, reading: commands.isEmpty ? "" : "return !!window.nookKeyDown && !nookKeyDown.defaultPrevented") {
+                if waits, await waitUntilHandled(view, reading: commands.isEmpty ? "" : "return !!window.nookKeyDown && !nookKeyDown.defaultPrevented") {
                     carryOut(commands, view)
                 }
             case "Input.insertText": view.insertText(params["text"] as? String ?? "")

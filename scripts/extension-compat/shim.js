@@ -1397,9 +1397,9 @@
     });
   }
   // What a main-frame event says of itself, decided once for every listener of it: each may get its own copy of the
-  // details, and a mark serves one event. A mark lasts 10 s. A move back or forward may stay inside the document, as an
-  // onHistoryStateUpdated or onReferenceFragmentUpdated; a reload commits. An address set out for is compared with one
-  // commit.
+  // details, and a mark serves one event. The decision lasts until the next task, the event's listeners all running in
+  // this one. A mark lasts 10 s. A move back or forward may stay inside the document, as an onHistoryStateUpdated or
+  // onReferenceFragmentUpdated; a reload commits. An address set out for is compared with one commit, within 10 s.
   function commitOf(name, d) {
     var key = name + ' ' + d.url + ' ' + d.timeStamp, last = commits[d.tabId];
     if (last && last.key === key) return last;
@@ -1411,15 +1411,18 @@
     if (commit) {
       var asked = setOut[d.tabId];
       delete setOut[d.tabId];
-      if (asked !== undefined && String(asked).split('#')[0] !== String(d.url).split('#')[0]) how.qualifiers.push('server_redirect');
+      if (asked && Date.now() - asked.at < MARK_LIFETIME && String(asked.url).split('#')[0] !== String(d.url).split('#')[0]) {
+        how.qualifiers.push('server_redirect');
+      }
     }
+    setTimeout(function () { if (commits[d.tabId] === how) delete commits[d.tabId]; }, 0);
     return commits[d.tabId] = how;
   }
   // Where each tab's main frame set out for, heard only while the extension listens for commits: a listener of the
   // shim's own would wake the worker for nothing.
   function settingOut(committed, before) {
     var watching = false, add = committed.addListener, remove = committed.removeListener;
-    var watch = function (d) { if (d && d.frameId === 0) setOut[d.tabId] = d.url; };
+    var watch = function (d) { if (d && d.frameId === 0) setOut[d.tabId] = { url: d.url, at: Date.now() }; };
     function follow() {
       if (committed.hasListeners() === watching) return;
       watching = !watching;

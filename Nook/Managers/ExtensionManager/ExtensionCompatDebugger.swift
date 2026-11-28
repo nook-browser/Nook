@@ -289,8 +289,14 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
             page.bringToFront()
             return session.answer(number, .success([String: Any]()))
         }
-        // The page cannot take input while its dialog waits for the client: the command answers at once, and goes nowhere.
-        if Self.inputMethods.contains(method), session.pendingDialog != nil { return session.answer(number, .success([String: Any]())) }
+        // The page cannot take input while its dialog waits for the client: the command answers at once. A press or text
+        // goes nowhere, since WebKit would deliver it once the dialog closes, a right press then opening a menu nothing
+        // guards. A release still goes, unawaited: the page may have opened the dialog from the press it ends.
+        if Self.inputMethods.contains(method), session.pendingDialog != nil {
+            let type = params["type"] as? String
+            if type == "keyUp" || type == "mouseReleased" { _ = try? await DebuggerProtocol.run(method, params, in: page.webView, waits: false) }
+            return session.answer(number, .success([String: Any]()))
+        }
         if method.hasPrefix("Input.") { page.prepareInput() }
         // WebKit cannot stop a script, so the timeout answers in its place, as Chrome does on terminating it.
         if method == "Runtime.evaluate", let timeout = (params["timeout"] as? NSNumber)?.doubleValue, timeout.isFinite {
