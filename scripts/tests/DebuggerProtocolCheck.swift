@@ -147,6 +147,7 @@ struct DebuggerProtocolCheck {
         await inputAnswersWhenPageIsBusy(web)
         await screenshotNotBlank(web)
         await evaluateReturnsByValue(web)
+        await replModeThroughBlocks(web)
         await unknownMethod(web)
         await backgroundTabKeepsUserFocus(web, person: person, text: text, panel: panel, probe: probe)
         await sentKeysAreKnown()
@@ -458,6 +459,61 @@ struct DebuggerProtocolCheck {
         precondition(declared["exceptionDetails"] == nil, "\(declared)")
         r = result(await evaluate("callSeven()", in: strict))
         precondition(r["type"] as? String == "undefined", "the declared function returns \(r)")
+    }
+
+    /// `replMode` code wrapped as the extension (1.0.109) wraps it, its prelude included: a labelled block holding a bare
+    /// block holding the code. The answer is the value of the last expression statement, seen through bare and labelled
+    /// blocks at any depth, and never from inside another block.
+    @MainActor static func replModeThroughBlocks(_ web: WKWebView) async {
+        let label = "_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let origin = #""https://example.test""#
+        let prelude = #"if(location.origin!==\#(origin))throw"This page's address is not the one Claude checked, so the script did not run. Read the tab again before retrying.";"#
+        func evaluate(_ code: String) async -> [String: Any] {
+            let expression = #"\#(prelude)if(location.origin!==\#(origin))throw"\#(label)";\#(label):{{\#(code)"# + "\n};break \(label)}"
+            let response = await cdp("Runtime.evaluate", ["expression": expression, "returnByValue": true, "awaitPromise": true,
+                                                          "replMode": true], web)
+            precondition(response["exceptionDetails"] == nil, "\(code): \(response)")
+            return response["result"] as! [String: Any]
+        }
+        for (code, expected) in [
+            ("await Promise.resolve(42)", 42), ("await new Promise(r => setTimeout(r, 50)); 7", 7),
+            ("const a = await Promise.resolve(5); a * 2", 10), ("await 1; 42 // the answer", 42), ("await 1; 42 /* } */", 42),
+            ("await 1; { { 11 } }", 11), ("await 1; L: { M: { 12; break M } }", 12),
+            // The code the earlier checks run, unchanged.
+            ("const a = await Promise.resolve(2);\na * 3", 6),
+        ] {
+            let r = await evaluate(code)
+            precondition(r["value"] as? Int == expected, "\(code): \(r)")
+        }
+        var r = await evaluate("await 1; ({a: 1})")
+        precondition((r["value"] as? [String: Any])?["a"] as? Int == 1, "an object literal: \(r)")
+        r = await evaluate("const t = 'ok'; return t")
+        precondition(r["value"] as? String == "ok", "return: \(r)")
+        // Code that ends in a block that is not bare runs whole, answers undefined, and is not reached into.
+        r = await evaluate("await 1; for (const x of [1,2]) { window.n = x }")
+        let n = await js("return n", web) as? Int
+        precondition(r["type"] as? String == "undefined" && n == 2, "a trailing loop: \(r), n \(n ?? 0)")
+        r = await evaluate("await 0;\nwindow.w = 0;\nwhile (w < 3) {\n  w++\n}")
+        let w = await js("return w", web) as? Int
+        precondition(r["type"] as? String == "undefined" && w == 3, "a trailing while loop: \(r), w \(w ?? 0)")
+        for code in ["await 1; if (true) { 3 }", "await 1; if (false) {} else { 3 }", "await 1; try { 3 } finally {}",
+                     "await 1; try { throw 0 } catch { 3 }", "await 1; switch (1) { case 1: 3 }", "await 1; do { 3 } while (false)"] {
+            r = await evaluate(code)
+            precondition(r["type"] as? String == "undefined", "\(code) reached into its block: \(r)")
+        }
+        // A function's body, an arrow's, a method's and a getter's keep answering undefined after a trailing declaration.
+        _ = await evaluate("await 1; window.f = () => { 3 }")
+        _ = await evaluate("await 1; window.g = function () { 3 }")
+        _ = await evaluate("await 1; window.C = class { m() { 3 } }")
+        _ = await evaluate("await 1; window.o = { get v() { 3 } }")
+        _ = await evaluate("await 1; function h() { 3 }; window.h = h")
+        let bodies = await js("return [f(), g(), new C().m(), o.v, h()].map(String).join()", web) as? String
+        precondition(bodies == "undefined,undefined,undefined,undefined,undefined", "a body was reached into: \(bodies ?? "nil")")
+        // The code runs once.
+        _ = await js("window.ran = 0", web)
+        r = await evaluate("ran++; await 1; ran")
+        let ran = await js("return ran", web) as? Int
+        precondition(r["value"] as? Int == 1 && ran == 1, "the code ran \(ran ?? 0) times: \(r)")
     }
 
     @MainActor static func unknownMethod(_ web: WKWebView) async {

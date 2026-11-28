@@ -395,32 +395,92 @@ enum DebuggerProtocol {
         """#
 
     /// The code as an async function body that returns its completion value: `return (…)` around
-    /// the last expression statement, ahead of a `break label` and the braces closing its block, as
-    /// in the block the extension wraps code in. A statement that cannot be an expression statement
-    /// (a block, function or class declaration) is never wrapped, and braces closing a loop or block
-    /// are not a tail, so a trailing loop runs whole. The longest such expression wins, so a line
-    /// continuing the one above stays in it. Null when the code is no async function body at all.
+    /// the last expression statement, seen through the bare and labelled blocks that end the code, at
+    /// any depth, past `;` and `break label`, as in the extension's wrapper (measured in 1.0.109: a
+    /// labelled block holding a bare block holding the code). A brace closing any other block (a loop's,
+    /// a condition's, a function's, a class's, an object's) ends the tail, so such code runs whole. A
+    /// statement that cannot be an expression statement (a block, function or class declaration) is
+    /// never wrapped. The longest such expression wins, so a line continuing the one above stays in it.
+    /// Null when the code is no async function body at all.
     private static let rewrite = #"""
         const AsyncFunction = (async () => {}).constructor;
         const parses = body => { try { new AsyncFunction(body); return true; } catch { return false; } };
         if (!parses(code)) return null;
-        const tail = /^[\s;]*(break\s+[\w$]+[\s;]*(\}[\s;]*)*)?$/;
+        // The tokens, enough to pair braces: comments, and what strings, templates and regular expressions hold, are
+        // skipped. A block is bare when its `{` starts a statement (first, or after `;`, `{` or `}`) or follows a label.
+        // shortcut: a `/` after `)` or `}` is read as division; a regular expression there may leave the code unrewritten.
+        const tokens = [], open = [], word = /[\w$\u0080-\uffff]/;
+        const regexAfter = /^(return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await)$/;
+        const starts = t => !t || t.text === ';' || t.text === '{' || t.text === '}';
+        let i = 0;
+        const push = (text, kind, bare) => tokens.push({ text, kind, bare, end: i });
+        // A template's text up to its end or its next `${`.
+        const template = () => {
+          for (; i < code.length; i++) {
+            if (code[i] === '\\') i++;
+            else if (code[i] === '`') { i++; push('`', 'value'); return true; }
+            else if (code[i] === '$' && code[i + 1] === '{') { i += 2; open.push(null); push('${', 'punct'); return true; }
+          }
+          return false;
+        };
+        while (i < code.length) {
+          const c = code[i], t = tokens[tokens.length - 1];
+          if (/\s/.test(c)) i++;
+          else if (c === '/' && code[i + 1] === '/') { const n = code.indexOf('\n', i); i = n < 0 ? code.length : n; }
+          else if (c === '/' && code[i + 1] === '*') { const n = code.indexOf('*/', i + 2); if (n < 0) return code; i = n + 2; }
+          else if (c === '"' || c === "'") {
+            for (i++; i < code.length && code[i] !== c; i++) if (code[i] === '\\') i++;
+            if (i++ >= code.length) return code;
+            push(c, 'value');
+          } else if (c === '`') { i++; if (!template()) return code; }
+          else if (c === '/' && (!t || (t.kind === 'punct' && !')]}'.includes(t.text) && t.text !== '++' && t.text !== '--')
+                                 || (t.kind === 'word' && regexAfter.test(t.text)))) {
+            let inClass = false;
+            for (i++; i < code.length && (inClass || code[i] !== '/'); i++) {
+              if (code[i] === '\\') i++; else if (code[i] === '[') inClass = true; else if (code[i] === ']') inClass = false;
+            }
+            if (i++ >= code.length) return code;
+            while (i < code.length && word.test(code[i])) i++;
+            push('/', 'value');
+          } else if (word.test(c)) {
+            const start = i;
+            while (i < code.length && word.test(code[i])) i++;
+            push(code.slice(start, i), 'word');
+          } else if (c === '{') {
+            const before = tokens[tokens.length - 2], third = tokens[tokens.length - 3];
+            open.push(starts(t) || (t.text === ':' && !!before && before.kind === 'word' && starts(third)));
+            i++;
+            push('{', 'punct');
+          } else if (c === '}') {
+            if (!open.length) return code;
+            const bare = open.pop();
+            i++;
+            if (bare === null) { if (!template()) return code; } else push('}', 'punct', bare);
+          } else if ((c === '+' || c === '-') && code[i + 1] === c) { i += 2; push(c + c, 'punct'); }
+          else { i++; push(c, 'punct'); }
+        }
+        if (open.length) return code;
+        // The tail: `;`, `break label` and the braces of bare blocks. The last expression statement ends before it.
+        let k = tokens.length;
+        for (;;) {
+          const t = tokens[k - 1];
+          if (t && (t.text === ';' || t.text === 'break' || t.bare)) k--;
+          else if (t && t.kind === 'word' && k > 1 && tokens[k - 2].text === 'break') k -= 2;
+          else break;
+        }
+        const end = k ? tokens[k - 1].end : 0;
+        if (!end) return code;
         const declaration = /^(\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*(\{|function\b|async\s+function\b|class\b|let\s*\[)/;
         // shortcut: 300 parses at most; past that, long code returns undefined instead of its last value.
-        let tries = 300;
-        for (let end = code.search(/[\s;]*(break\s+[\w$]+[\s;]*(\}[\s;]*)*)?$/); end <= code.length && tries > 0; end++) {
-          if (!tail.test(code.slice(end))) continue;
-          let best = null;
-          for (let i = end; i >= 0 && tries > 0; i--) {
-            if (i > 0 && !';{}\n'.includes(code[i - 1])) continue;
-            tries--;
-            const statement = code.slice(i, end);
-            const body = `${code.slice(0, i)}return (${statement}\n)${code.slice(end)}`;
-            if (!declaration.test(statement) && parses(body)) best = body; else if (best) break;
-          }
-          if (best) return best;
+        let tries = 300, best = null;
+        for (let s = end; s >= 0 && tries > 0; s--) {
+          if (s > 0 && !';{}\n'.includes(code[s - 1])) continue;
+          tries--;
+          const statement = code.slice(s, end);
+          const body = `${code.slice(0, s)}return (${statement}\n)${code.slice(end)}`;
+          if (!declaration.test(statement) && parses(body)) best = body; else if (best) break;
         }
-        return code;
+        return best ?? code;
         """#
 
     // MARK: - Parameters
