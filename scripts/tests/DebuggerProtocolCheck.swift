@@ -642,8 +642,8 @@ struct DebuggerProtocolCheck {
             let done = await js("return String(\(did))", web) as? String
             precondition(done == expected, "\(code) did \(did) = \(done ?? "nil"), not \(expected)")
         }
-        // Ruling R55: where the tokens cannot know what JavaScript reads, the code stays unrewritten, so a token read wrong
-        // costs the answer and never changes what the code does. The reviewer's six inputs first, the endless one last.
+        // Ruling R55: where the tokens cannot know what JavaScript reads, the code stays unrewritten. The reviewer's six
+        // inputs first, the endless one last.
         for (code, did, expected) in [
             ("await 1; window.w = 0; while (w < 3) <!-- c\n  w++", "w", "3"),
             ("await 1; window.w = 0; while (w < 3)\n--> c\n  w++", "w", "3"),
@@ -666,7 +666,8 @@ struct DebuggerProtocolCheck {
         precondition(joined == "string" && r["value"] as? String == "<,!,-,-5", "a statement was split after a spread: x is \(joined ?? "nil"), answered \(r)")
         // Ruling R64: the tokens propose, the engine's parses decide. The review's inputs (fix round 3) and one input per
         // guard that fails without it: what each must do, and its answer, undefined or the value named ("=": kept).
-        // A `/` after a prefix `++` or `--` opens a regular expression the tokens read as division, so they run out of step.
+        // A `/` after a prefix `++` or `--`, or after `1.5.in`, opens a regular expression the tokens read as division, so
+        // they run out of step there.
         for (code, did, expected, value) in [
             // Template text the tokens take for code (N1, N2, P1): the parses refuse a candidate inside it.
             ("await 1; calls.length = 0; window.x = ++/`/.lastIndex; window.s = `a;g(1) // `", "calls + '|' + s", "|a;g(1) // ", "a;g(1) // "),
@@ -687,6 +688,12 @@ struct DebuggerProtocolCheck {
             ("await 1; calls.length = 0; var abc = 5, abreturn = v => 7, c = 1; window.x = g(a\\u{62}c)", "calls", "g5", "5"),
             // The join's control: the gap the tokens skip after `--/` holds code, so `;` in the break fails too.
             ("await 1; calls.length = 0; window.x = --/\\//.lastIndex; g\n\n(4)", "calls", "g4", "5"),
+            // Ruling R74: a class range whose order depends on the character at the break (`!`..` ` fails, `!`..`;` holds),
+            // with the tokens out of step inside it. A line break in the break ends that regular expression, so `g\n(4)`
+            // stays one call.
+            ("await 1; calls.length = 0; var x = ++/[!-//]/.lastIndex, y = g\n(4)[0]/g.x", "calls", "g4", "undefined"),
+            // After `debugger` a `/` opens a regular expression: the tokens stay in step.
+            ("await 1; calls.length = 0; debugger\n/[!-//]/.x; window.s = g\n(4)[0]/g.x", "calls", "g4", "NaN"),
             // U+2028 ends a `//` comment, as a lone \r does above: unrewritten.
             ("await 1; calls.length = 0; debugger // n\u{2028} y\n(4)", "calls", "y4", "3"),
         ] {
@@ -701,6 +708,11 @@ struct DebuggerProtocolCheck {
         let finallyRan = await js("return String(calls)", web) as? String
         let exception = (thrown["exceptionDetails"] as? [String: Any])?["exception"] as? [String: Any]
         precondition(exception?["value"] as? Int == 3 && finallyRan == "g1", "a finally block was lifted: \(thrown), calls \(finallyRan ?? "nil")")
+        // The same class range before `let\n[a]`: the declaration spans the break, calls g(1) and throws its TypeError.
+        let split = await respond("await 1; calls.length = 0; window.x = ++/[!-//]/.lastIndex; let\n[a] = [g(1)]/g.x")
+        let letRan = await js("return String(calls)", web) as? String
+        let error = (split["exceptionDetails"] as? [String: Any])?["exception"] as? [String: Any]
+        precondition(error?["className"] as? String == "TypeError" && letRan == "g1", "a declaration was split: \(split), calls \(letRan ?? "nil")")
         // One case per rule: what each answers, through or not at all.
         for (code, expected) in [
             ("await 1; window.m = 1 <!-- m = 2\nm", "1"),                    // `<!--` anywhere: a comment
