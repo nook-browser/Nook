@@ -53,8 +53,14 @@ struct CommittedAddressCheck {
         var committed = loaded.committed
         precondition(committed?.absoluteString == origin + "/a", "\(String(describing: committed))")
 
+        // The load is pending once its provisional navigation has started (the view names its address before that, and a
+        // change of the page's own address then still replaces it).
+        let provisional = loaded.provisionalStarts
         view.load(URLRequest(url: URL(string: "http://127.0.0.1:\(pending.port!.rawValue)/hang")!))
-        try? await Task.sleep(for: .milliseconds(300))
+        let started = Date()
+        while loaded.provisionalStarts == provisional, Date().timeIntervalSince(started) < 10 {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
         _ = try? await view.evaluateJavaScript("history.pushState({}, '', '/pushed'); 1")
         precondition(view.isLoading && view.url?.port == Int(pending.port!.rawValue), "WebKit names the pending load: \(String(describing: view.url))")
         // What PageSession hands the rule: the history item, else the view's address.
@@ -92,12 +98,17 @@ final class Loaded: NSObject, WKNavigationDelegate {
     private var continuation: CheckedContinuation<Void, Never>?
     /// The address at the last commit, as PageSession reads it.
     var committed: URL?
+    var provisionalStarts = 0
 
     func load(_ url: URL, in view: WKWebView) async {
         await withCheckedContinuation { continuation in
             self.continuation = continuation
             view.load(URLRequest(url: url))
         }
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        provisionalStarts += 1
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
