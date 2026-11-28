@@ -12,6 +12,12 @@
 //  over the panel's frame; the two pages talk through Nook (`hostedFrames` in the shim). Remove when
 //  WebKit stops applying its MV3 policy to framed web documents.
 //
+//  `registerCustomURLScheme("chrome-extension")` makes that scheme one WebKit's match patterns take, for the
+//  whole process; measured (Task 19, fix round 1) with another extension's and the store build's own
+//  `<all_urls>` content scripts, loaded before and after it: neither runs in the wrapper page, both run in
+//  the framed site as in any frame of it. The wrapper is the companion's tab to nobody, so no extension can
+//  address it either.
+//
 
 import AppKit
 import NookSettings
