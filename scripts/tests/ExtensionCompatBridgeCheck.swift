@@ -950,6 +950,20 @@ struct ExtensionCompatBridgeCheck {
         precondition(navigated?["type"] as? String == "Navigation" && object(navigated, "frame")?["url"] as? String == "https://a.test/next")
         precondition(debugger.isAttached(tab) && !debugger.isAttached(other))
 
+        // navigationStartedForAccess: a navigation's destination is told only to a client that may drive it; one that may
+        // not hears nothing of it, and the commit ends its session.
+        events = []
+        var destinations: [URL?] = []
+        debugger.navigationStarted(tab, to: URL(string: "https://a.test/next?q=1"), loaderId: "L1") { url, _ in destinations.append(url); return true }
+        let starting = events.first?.args[2] as? [String: Any]
+        precondition(events.count == 1 && events[0].args[1] as? String == "Page.frameStartedNavigating", "\(events)")
+        precondition(starting?["url"] as? String == "https://a.test/next?q=1" && starting?["loaderId"] as? String == "L1")
+        precondition(starting?["frameId"] as? String == "main" && starting?["navigationType"] as? String == "differentDocument")
+        events = []
+        debugger.navigationStarted(tab, to: URL(string: "https://bank.test/?account=1"), loaderId: "L2") { url, _ in destinations.append(url); return false }
+        precondition(events.isEmpty, "a destination the client may not drive was told: \(events)")
+        precondition(destinations.map { $0?.host } == ["a.test", "bank.test"])
+
         // detachOnClose: the command in flight and the dialog waiting are answered, and the client told once.
         precondition(dialog())
         let inFlight = send("sendCommand", [handle, "Runtime.evaluate",

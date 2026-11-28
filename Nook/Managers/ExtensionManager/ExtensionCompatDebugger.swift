@@ -231,6 +231,17 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
         event(method, params, in: session, of: itemID)
     }
 
+    /// The tab's main frame started a navigation to `url`. Chrome names the destination to every attached client and
+    /// detaches one that may not drive it once the document commits. Here only a client that `mayDrive` the address hears
+    /// of it, since the address, query included, belongs to a page it may not read; another hears nothing before the
+    /// commit ends its session, as Chrome ends it.
+    func navigationStarted(_ itemID: UUID, to url: URL?, loaderId: String, mayDrive: (URL?, WKWebExtensionContext) -> Bool) {
+        guard let session = sessions[itemID], session.domains.contains("Page"), let context = session.context,
+              mayDrive(url, context) else { return }
+        pageEvent(itemID, method: "Page.frameStartedNavigating",
+                  params: ["frameId": "main", "url": url?.absoluteString ?? "", "loaderId": loaderId, "navigationType": "differentDocument"])
+    }
+
     /// A JavaScript dialog of the page. True when the client takes it: it enabled `Page`, the app lets it see the
     /// page, it is told, and `respond` waits for its `Page.handleJavaScriptDialog`, or for the session to end.
     /// False leaves the dialog to the browser, and `respond` untouched.

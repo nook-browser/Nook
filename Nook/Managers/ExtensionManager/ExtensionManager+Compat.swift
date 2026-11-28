@@ -204,9 +204,12 @@ extension ExtensionManager {
         case .didStartProvisionalNavigation:
             let loader = UUID().uuidString
             debuggerLoaderIDs[itemID] = loader
-            compatDebugger.pageEvent(itemID, method: "Page.frameStartedNavigating", params: [
-                "frameId": "main", "url": session.webView?.url?.absoluteString ?? "", "loaderId": loader,
-                "navigationType": "differentDocument"])
+            let adapter = adapter(for: itemID)
+            compatDebugger.navigationStarted(itemID, to: session.webView?.url, loaderId: loader) { url, context in
+                adapter.map { adapter in
+                    ExtensionCompatDebugger.mayDrive(url, hasOpener: session.hasOpener, hasAccess: { context.hasAccess(to: $0, in: adapter) })
+                } ?? false
+            }
         case .didCommit:
             let url = session.committedURL ?? URL(string: "about:blank")!
             let origin = url.host.map { "\(url.scheme ?? "")://\($0)" + (url.port.map { ":\($0)" } ?? "") } ?? "null"
