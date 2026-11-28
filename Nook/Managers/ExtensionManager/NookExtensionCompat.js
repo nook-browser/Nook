@@ -1273,10 +1273,21 @@
       return getCurrent.apply(tabs, args.concat(function (tab) { return cb.call(this, current(tab)); }));
     };
   }
-  // Which windowless page is the offscreen document, without its fragment: the one this realm asked for, else the one
-  // Nook names. Undefined until known, null when there is none.
-  var offscreenAt, asking = null;
+  // Which windowless page of the extension is its offscreen document (rulings R52, R58): `offscreenAt` is its address
+  // without the fragment, null for none, undefined while unknown. Nook's answer settles the address that asked for it;
+  // what this realm itself created or closed wins over an answer asked for before (`changes` counts those). A failed
+  // answer is no answer: that address is asked about again the next time it comes.
+  var withOffscreen = false, offscreenAt, settled = {}, asked = {}, changes = 0;
   function withoutHash(url) { return String(url).split('#')[0]; }
+  function askOffscreen(address) {
+    if (asked[address]) return;
+    asked[address] = true;
+    var before = changes;
+    native('offscreen', 'document').then(function (doc) {
+      if (changes === before) offscreenAt = doc && doc.url ? withoutHash(doc.url) : null;
+      settled[address] = true;
+    }, function () { asked[address] = false; });
+  }
   function windowlessTabs(root, offscreen) {
     function dropping(position) {
       return function (f, args) { return windowless(args[position]) ? undefined : f.apply(this, args); };
@@ -1290,31 +1301,41 @@
     // Chrome names those pages under its own scheme, and a build for Chrome may check that: Claude's worker takes its side
     // panel's ports and tool relay only from a sender with no tab under `chrome-extension://<id>/` (measured, Task 19).
     // Only a side panel's sender is renamed (ruling R52): the offscreen document keeps WebKit's address, as the worker's
-    // clients list it, and until it is known which page that is, no sender is renamed.
-    var own = g.location.protocol + '//' + g.location.host, chromeOwn = 'chrome-extension://' + root.runtime.id;
-    if (!offscreen) offscreenAt = null;
-    else if (root.offscreen && keep.indexOf(root.offscreen) < 0) {
+    // clients list it. The first event must be right without a round trip (ruling R58): before Nook has answered for an
+    // address, the page the manifest names for the side panel is one, and any other page keeps its address.
+    var own = g.location.protocol + '//' + g.location.host, chromeOwn = 'chrome-extension://' + root.runtime.id, panelPage = null;
+    try {
+      var declared = (root.runtime.getManifest().side_panel || {}).default_path;
+      if (typeof declared === 'string') panelPage = withoutHash(new URL(declared, own + '/').href).split('?')[0];
+    } catch (e) {}
+    if (offscreen) withOffscreen = true;
+    if (offscreen && root.offscreen && keep.indexOf(root.offscreen) < 0) {
       var made = root.offscreen.createDocument, closed = root.offscreen.closeDocument;
       keep.push(root.offscreen);
-      var ask = function () {
-        native('offscreen', 'document').then(function (doc) { offscreenAt = doc && doc.url ? withoutHash(doc.url) : null; },
-                                             function () { if (offscreenAt === undefined) offscreenAt = null; });
-      };
-      // Known from the call on: the document may message the worker while it loads, before the call resolves.
+      // Known from the call on: the document may message the worker while it loads, before the call resolves. A call
+      // that fails leaves nothing known.
       root.offscreen.createDocument = function (parameters) {
-        try { offscreenAt = withoutHash(new URL(parameters.url, g.location.href).href); } catch (e) {}
+        try {
+          offscreenAt = withoutHash(new URL(parameters.url, g.location.href).href);
+          settled[offscreenAt] = true;
+          changes++;
+        } catch (e) {}
         var out = made.apply(this, arguments);
-        if (out && typeof out.then === 'function') out.then(null, ask);
+        if (out && typeof out.then === 'function') out.then(null, function () { offscreenAt = undefined; settled = {}; asked = {}; changes++; });
         return out;
       };
-      root.offscreen.closeDocument = function () { offscreenAt = null; return closed.apply(this, arguments); };
-      // The worker at its start, before WebKit hands it the message that woke it; another page on its first sender.
-      if (inBackground(root)) ask(); else asking = ask;
+      root.offscreen.closeDocument = function () { offscreenAt = null; changes++; return closed.apply(this, arguments); };
+    }
+    function sidePanel(url) {
+      if (!withOffscreen) return true;
+      var address = withoutHash(url);
+      if (settled[address] && offscreenAt !== undefined) return address !== offscreenAt;
+      askOffscreen(address);
+      return panelPage !== null && address.split('?')[0] === panelPage;
     }
     function asChrome(sender) {
-      if (offscreenAt === undefined && asking) { asking(); asking = null; }
-      if (IDENTITY === 'firefox' || offscreenAt === undefined || withoutHash(sender.url) === offscreenAt) return;
-      if (typeof sender.url === 'string' && sender.url.indexOf(own + '/') === 0) sender.url = chromeOwn + sender.url.slice(own.length);
+      if (IDENTITY === 'firefox' || typeof sender.url !== 'string' || sender.url.indexOf(own + '/') !== 0 || !sidePanel(sender.url)) return;
+      sender.url = chromeOwn + sender.url.slice(own.length);
       if (sender.origin === own) sender.origin = chromeOwn;
     }
     function withoutTab(sender) {
