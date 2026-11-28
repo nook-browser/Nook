@@ -692,8 +692,12 @@ struct DebuggerProtocolCheck {
             // with the tokens out of step inside it. A line break in the break ends that regular expression, so `g\n(4)`
             // stays one call.
             ("await 1; calls.length = 0; var x = ++/[!-//]/.lastIndex, y = g\n(4)[0]/g.x", "calls", "g4", "undefined"),
+            // The tokens end `above` inside a real `//` comment: joined with a space or `;` it swallows `(4`, so both fail,
+            // while a line break and `;` would let `(4\n)` stand alone. The `;` join's failure keeps `g\n(4\n)` one call.
+            ("await 1; calls.length = 0; window.x = ++/`/.lastIndex; window.s = g // `\n(4\n)", "calls", "g4", "5"),
             // After `debugger` a `/` opens a regular expression: the tokens stay in step.
             ("await 1; calls.length = 0; debugger\n/[!-//]/.x; window.s = g\n(4)[0]/g.x", "calls", "g4", "NaN"),
+            ("await 1; calls.length = 0; debugger\n/[!-//]/.x; window.s = g\n(4) + 1", "calls", "g4", "=6"),
             // U+2028 ends a `//` comment, as a lone \r does above: unrewritten.
             ("await 1; calls.length = 0; debugger // n\u{2028} y\n(4)", "calls", "y4", "3"),
         ] {
