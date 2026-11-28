@@ -128,11 +128,26 @@ enum DebuggerProtocol {
         }
         let image = try await view.takeSnapshot(configuration: configuration)
         let jpeg = params["format"] as? String == "jpeg"
-        guard let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff),
-              let data = bitmap.representation(using: jpeg ? .jpeg : .png,
-                                               properties: jpeg ? [.compressionFactor: number(params["quality"] ?? 80) / 100] : [:])
+        guard let pixels = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let data = await encoded(pixels, jpeg ? "public.jpeg" : "public.png", quality: jpeg ? number(params["quality"] ?? 80) / 100 : nil)
         else { throw DebuggerProtocolError(code: -32000, message: "Unable to capture screenshot") }
-        return ["data": data.base64EncodedString()]
+        return ["data": data]
+    }
+
+    /// Screenshots are encoded here, one at a time, so they answer in the order their snapshots came, and off the main
+    /// thread, which a 1280 x 800 page at 2x held 19 ms for a JPEG and 35 for a PNG, a TIFF made first (measured).
+    private static let encoder = DispatchQueue(label: "DebuggerProtocol.screenshot", qos: .userInitiated)
+
+    /// `image` in base64 as a JPEG of `quality` (0 to 1) or, with none, a PNG; nil when it cannot be encoded.
+    private static func encoded(_ image: CGImage, _ type: String, quality: Double?) async -> String? {
+        await withCheckedContinuation { done in
+            encoder.async {
+                let data = NSMutableData()
+                guard let destination = CGImageDestinationCreateWithData(data, type as CFString, 1, nil) else { return done.resume(returning: nil) }
+                CGImageDestinationAddImage(destination, image, quality.map { [kCGImageDestinationLossyCompressionQuality: $0] as CFDictionary })
+                done.resume(returning: CGImageDestinationFinalize(destination) ? (data as Data).base64EncodedString() : nil)
+            }
+        }
     }
 
     /// The main frame only. A document's timeOrigin is its own, so it is the loader id that a
