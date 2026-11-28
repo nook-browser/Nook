@@ -656,11 +656,11 @@ struct DebuggerProtocolCheck {
             let done = await js("return String(\(did))", web) as? String
             precondition(done == expected && r["value"] == nil, "\(code) did \(did) = \(done ?? "nil"), not \(expected); answered \(r)")
         }
-        // The join's control: after `...` the tokens read the regular expression as division and its `<!--` as a comment,
-        // so the join fails for the wrong reason. The `;` text fails too, and the statement is not split at that break.
+        // After the spread `...` a `/` opens a regular expression, its `<!--` no comment: the statement goes on across the
+        // break below it, and it answers its value.
         r = await evaluate("await 1; window.x = [.../<!--/.source]\n/* c\n */\n+ g(3)")
         let joined = await js("return typeof x", web) as? String
-        precondition(joined == "string", "a statement was split where its tokens were wrong: x is \(joined ?? "nil"), answered \(r)")
+        precondition(joined == "string" && r["value"] as? String == "<,!,-,-5", "a statement was split after a spread: x is \(joined ?? "nil"), answered \(r)")
         // One case per rule: what each answers, through or not at all.
         for (code, expected) in [
             ("await 1; window.m = 1 <!-- m = 2\nm", "1"),                    // `<!--` anywhere: a comment

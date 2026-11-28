@@ -479,8 +479,7 @@ enum DebuggerProtocol {
         // U+2029 (they end a `//` comment); a `-->` after a comment on its line; a `/` after `}` (block or object), or after
         // `of`, `yield` or `await` (each a name somewhere: `await` in a nested function that is not async); a string or
         // regular expression that meets a line break. A `/` after `)` opens a regular expression only after the head of
-        // `if`, `while`, `for` or `with`; after `.` it divides. shortcut: after the spread `...` a `/` opens a regular
-        // expression and is read as division; the join test's control below keeps such code doing what it does.
+        // `if`, `while`, `for` or `with`; after `.` it divides, after the spread `...` it opens one.
         if (/\r(?!\n)|[\u2028\u2029]/.test(code)) return code;
         const tokens = [], open = [], parens = [], word = /[\w$\u0080-\uffff]/;
         const regexAfter = /^(return|typeof|instanceof|in|new|delete|void|throw|case|do|else|extends)$/;
@@ -554,7 +553,8 @@ enum DebuggerProtocol {
             const bare = open.pop();
             i++;
             if (bare === null) { if (!template()) return code; } else push('}', 'punct', bare);
-          } else if ((c === '+' || c === '-' || c === '<') && code[i + 1] === c) { i += 2; push(c + c, 'punct'); }
+          } else if (code.startsWith('...', i)) { i += 3; push('...', 'punct'); }
+          else if ((c === '+' || c === '-' || c === '<') && code[i + 1] === c) { i += 2; push(c + c, 'punct'); }
           else { i++; push(c, 'punct'); }
         }
         if (open.length || parens.length) return code;
@@ -582,6 +582,7 @@ enum DebuggerProtocol {
           // line, a call on the next line, a body without braces): the candidate is refused, and the search ends there if
           // it has kept one. R55's control: an explicit `;` there must parse. Tokens that end inside a comment or a regular
           // expression they did not see swallow either character alike, and such a candidate never passes.
+          // It guards against token errors not yet found: a fuzz without it saw 27 in 80,000 while `...` was misread.
           if (code[s - 1] === '\n' && j >= 0) {
             tries -= 2;
             const above = code.slice(0, tokens[j].end), below = code.slice(next ? next.start : s);
