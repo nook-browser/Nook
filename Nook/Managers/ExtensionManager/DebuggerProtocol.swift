@@ -542,8 +542,9 @@ enum DebuggerProtocol {
             // A property name is never a keyword: a private `#name`, and a word after `.` or `?.`, unless that `.` ends a
             // number (`1. in x`).
             // shortcut: after a fraction or a legacy octal number the `.` is taken for a number's end (`1.5.in / 2` and
-            // `07.in / 2` read `in` as the operator), so the tokens run out of step and the parses below decide; read
-            // numbers whole if such code turns up.
+            // `07.in / 2` read `in` as the operator), so the tokens run out of step and the parses below decide; `break`,
+            // `continue` and `debugger` after such a `.` are misread the same way (answers only); read numbers whole if
+            // such code turns up.
             push(code.slice(start, i), 'word', undefined, { name: c === '#' || (!!t && t.text === '.' && !(before && /^[\d_]+$/.test(before.text))) });
           } else if (c === '(') {
             // A head's `(`: of `if`, `while`, `for`, `for await` or `with`. A method of that name is read as a head too.
@@ -608,8 +609,9 @@ enum DebuggerProtocol {
           if ((next && next.start < s) || (s > 0 && code[s - 1] !== '\n' && (j < 0 || tokens[j].end !== s))) continue;
           // After a line break, joined with a space the code must no longer parse: the statement above ends at the break
           // (Ruling R54). It must parse with `;` in the break (R55) and with a line break and `;` (R74). Where the tokens
-          // end `above` inside a regular expression or a string, that line break ends it there and the third text fails;
-          // inside a template's text or a comment, the first two texts differ only in that text, so both parse or neither.
+          // end `above` inside a regular expression, or a string not right after a backslash, that line break ends it there
+          // and the third text fails. Right after a string's backslash (a line continuation), inside a template's text or
+          // a comment, the first two texts differ only in that text, so both parse or neither.
           // A refusal ends the search if it has kept a candidate, so a break the code runs across is never crossed.
           if (code[s - 1] === '\n' && j >= 0) {
             const above = code.slice(0, tokens[j].end), below = code.slice(next ? next.start : s);
