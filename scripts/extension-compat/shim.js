@@ -1282,10 +1282,19 @@
       rewire(root.tabs.onUpdated, dropping(2));
       rewire(root.tabs.onRemoved, dropping(1));
     }
+    // Chrome names those pages under its own scheme, and a build for Chrome may check that: Claude's worker takes its side
+    // panel's ports and tool relay only from a sender with no tab under `chrome-extension://<id>/` (measured, Task 19).
+    var own = g.location.protocol + '//' + g.location.host, chromeOwn = 'chrome-extension://' + root.runtime.id;
+    function asChrome(sender) {
+      if (IDENTITY === 'firefox') return;
+      if (typeof sender.url === 'string' && sender.url.indexOf(own + '/') === 0) sender.url = chromeOwn + sender.url.slice(own.length);
+      if (sender.origin === own) sender.origin = chromeOwn;
+    }
     function withoutTab(sender) {
       if (!sender || !windowless(sender.tab)) return sender;
       var plain = Object.assign({}, sender);
       delete plain.tab;
+      asChrome(plain);
       return plain;
     }
     rewire(root.runtime.onMessage, function (f, args) { args[1] = withoutTab(args[1]); return f.apply(this, args); });
@@ -1294,7 +1303,7 @@
       // The link to the worker is the shim's own port.
       if (isLink(port)) return f.nookLink ? f.apply(this, args) : undefined;
       if (f.nookLink) return void closeUnheard(port);
-      try { if (port && windowless(port.sender && port.sender.tab)) delete port.sender.tab; } catch (e) {}
+      try { if (port && windowless(port.sender && port.sender.tab)) { delete port.sender.tab; asChrome(port.sender); } } catch (e) {}
       return f.apply(this, args);
     });
   }

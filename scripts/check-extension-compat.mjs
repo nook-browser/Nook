@@ -295,6 +295,16 @@ assert.equal(bridged.run('seen.join()'), 'created 1,updated 1,removed 1');
 assert.equal(bridged.run(`JSON.stringify(chrome.runtime.onMessage.fire('page', { tab: { id: 1, windowId: 7 } }, () => {}))`), '[false]');
 assert.equal(bridged.run(`JSON.stringify(chrome.runtime.onMessage.fire('async', { url: 'x', tab: { id: 2, windowId: -1 } }, () => {}))`), '[true]');
 assert.equal(bridged.run('seen.slice(3).join()'), 'page tab:1,async tab:none');
+// windowlessSenderUnderChromeScheme: such a page's own address reaches a Chrome build under Chrome's scheme, as its port's
+// sender does; any other address, and a page in a window, keep theirs.
+bridged.run(`globalThis.urls = []; chrome.runtime.onMessage.addListener((m, sender) => { urls.push(sender.url + ' ' + sender.origin); });
+  chrome.runtime.onConnect.addListener(port => urls.push('port ' + port.sender.url + ' ' + port.sender.tab));`);
+bridged.run(`chrome.runtime.onMessage.fire('a', { url: 'webkit-extension://abc/sidepanel.html?tabId=3', origin: 'webkit-extension://abc', tab: { id: 2, windowId: -1 } }, () => {});
+  chrome.runtime.onMessage.fire('b', { url: 'https://site.test/', origin: 'https://site.test', tab: { id: 2, windowId: -1 } }, () => {});
+  chrome.runtime.onMessage.fire('c', { url: 'webkit-extension://abc/popup.html', tab: { id: 1, windowId: 7 } }, () => {});
+  chrome.runtime.onConnect.fire({ name: 'cic-panel', sender: { url: 'webkit-extension://abc/sidepanel.html', tab: { id: 2, windowId: -1 } } });`);
+assert.deepEqual(bridged.run('urls.join()').split(','), ['chrome-extension://abc/sidepanel.html?tabId=3 chrome-extension://abc',
+    'https://site.test/ https://site.test', 'webkit-extension://abc/popup.html undefined', 'port chrome-extension://abc/sidepanel.html undefined']);
 // A listener is added once, is found again, and comes off.
 assert.equal(bridged.run(`chrome.tabs.onCreated.addListener(onCreated); chrome.tabs.onCreated.count() + ' ' + chrome.tabs.onCreated.hasListener(onCreated)`), '1 true');
 assert.equal(bridged.run(`chrome.tabs.onCreated.removeListener(onCreated); chrome.tabs.onCreated.count() + ' ' + chrome.tabs.onCreated.hasListener(onCreated)`), '0 false');
