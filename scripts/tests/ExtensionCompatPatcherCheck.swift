@@ -359,13 +359,16 @@ struct ExtensionCompatPatcherCheck {
         print("ExtensionCompatPatcherCheck passed")
     }
 
-    /// extensionPagePatternsStripped (ruling R63): no package keeps a pattern for extension pages, in a content script or a
-    /// host permission of either manifest version; a content script left with no pattern goes; nothing else changes, and a
-    /// second run changes nothing.
+    /// extensionPagePatternsStripped (rulings R63 and R67): no package keeps a pattern for extension pages, of either scheme
+    /// WebKit's patterns take for them, in a content script or a host permission of either manifest version; a content
+    /// script left with no pattern goes, and the list with it when none is left; nothing else changes, and a second run
+    /// changes nothing.
     static func extensionPagePatternsStripped() {
         typealias P = ExtensionCompatPatcher
         precondition(P.namesExtensionPages("chrome-extension://*/*") && P.namesExtensionPages("CHROME-EXTENSION://abc/frame.html"))
-        precondition(!P.namesExtensionPages("<all_urls>") && !P.namesExtensionPages("*://*/*") && !P.namesExtensionPages("https://chrome-extension.example/*"))
+        precondition(P.namesExtensionPages("webkit-extension://*/*") && P.namesExtensionPages("Webkit-Extension://abc/page.html"))
+        precondition(!P.namesExtensionPages("<all_urls>") && !P.namesExtensionPages("*://*/*") && !P.namesExtensionPages("https://chrome-extension.example/*")
+                     && !P.namesExtensionPages("https://webkit-extension.example/*") && !P.namesExtensionPages("file:///webkit-extension:/*"))
         var manifest: [String: Any] = [
             "manifest_version": 3, "name": "Probe",
             "host_permissions": ["https://example.com/*", "chrome-extension://*/*"],
@@ -392,5 +395,18 @@ struct ExtensionCompatPatcherCheck {
         precondition(mv2["permissions"] as? [String] == ["tabs", "<all_urls>"] && mv2["optional_permissions"] as? [String] == ["bookmarks"])
         var clean: [String: Any] = ["manifest_version": 3, "host_permissions": ["https://example.com/*"]]
         precondition(!P.stripExtensionPagePatterns(&clean))
+        // WebKit's own scheme for extension pages, with nothing else in the manifest's scripts: WebKit warns about an
+        // empty list, so none is left.
+        var webkit: [String: Any] = [
+            "manifest_version": 3, "host_permissions": ["https://example.org/*", "webkit-extension://*/*"],
+            "content_scripts": [["matches": ["webkit-extension://*/*"], "js": ["a.js"]], ["matches": ["webkit-extension://*/*"], "js": ["b.js"], "world": "MAIN"]],
+        ]
+        precondition(P.stripExtensionPagePatterns(&webkit))
+        precondition(webkit["content_scripts"] == nil, "\(webkit["content_scripts"] ?? "")")
+        precondition(webkit["host_permissions"] as? [String] == ["https://example.org/*"])
+        precondition(!P.stripExtensionPagePatterns(&webkit), "a second run changed the manifest")
+        // A package's own empty list is the package's.
+        var empty: [String: Any] = ["manifest_version": 3, "content_scripts": [[String: Any]]()]
+        precondition(!P.stripExtensionPagePatterns(&empty) && (empty["content_scripts"] as? [Any])?.isEmpty == true)
     }
 }

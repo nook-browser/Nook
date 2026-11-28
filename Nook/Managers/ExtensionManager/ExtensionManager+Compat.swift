@@ -328,6 +328,19 @@ extension InstalledExtension {
 }
 
 extension WKWebExtension.MatchPattern {
-    /// False for a pattern that names extension pages: no context is ever granted one (ruling R63).
+    /// False for a pattern that names extension pages, under either scheme WebKit's patterns take for them: no context is
+    /// ever granted one (rulings R63 and R67). With the strip (`ExtensionCompatPatcher.stripExtensionPagePatterns`),
+    /// the shim's refusal and the denial in `registerContext`, no extension's script reaches another extension's page,
+    /// except in one case no public WebKit API closes (measured, Task 20): an extension granted every host of http or
+    /// https (`<all_urls>`, `*://*/*`, `https://*/*`, even `https://*/x/*`) or any `file://` pattern that registers,
+    /// at run time, a content script whose pattern names an extension-page scheme. WebKit injects it, MAIN world too,
+    /// whatever is denied to that extension, pattern or address, and whenever it was denied. A store build's shim
+    /// refuses the call, but only cooperatively: deleting its own property brings WebKit's function back. An ephemeral
+    /// data store for the page keeps out only extensions not allowed in private windows, and the page loses its storage.
     var mayBeGranted: Bool { !ExtensionCompatPatcher.namesExtensionPages(String(describing: self)) }
+
+    /// Every page of every extension, denied to each context: a granted `<all_urls>` covers extension pages, and
+    /// `scripting.executeScript` ran in another extension's page in a tab with that page's API (measured, Task 20).
+    /// WebKit keeps a context's own pages its own whatever is denied.
+    static var extensionPages: WKWebExtension.MatchPattern? { try? WKWebExtension.MatchPattern(string: "webkit-extension://*/*") }
 }

@@ -545,6 +545,7 @@ extension ExtensionManager {
         for m in webExtension.allRequestedMatchPatterns where !optionalMatches.contains(m) && m.mayBeGranted {
             extensionContext.setPermissionStatus(.grantedExplicitly, for: m)
         }
+        if let pages = WKWebExtension.MatchPattern.extensionPages { extensionContext.setPermissionStatus(.deniedExplicitly, for: pages) }
 
         if restoringGrants {
             let savedPerms = Set(entity.grantedOptionalPermissions ?? [])

@@ -35,19 +35,22 @@ enum ExtensionCompatPatcher {
 
     // MARK: - Patterns for extension pages
 
-    /// The scheme of Chrome's extension pages. In Nook only a frame host's page is under it (Task 19), where another
-    /// extension's content script could speak to the framed site as the store build; Chrome refuses the scheme in a
-    /// content script's pattern, so no package needs it (ruling R63).
-    static let extensionPageScheme = "chrome-extension"
+    /// The schemes of extension pages that WebKit's match patterns take: its own, and Chrome's, which Nook registers for a
+    /// frame host's page (Task 19). No other scheme of an extension page parses (measured, Task 20). A content script
+    /// for them would run in another extension's page with that extension's API; Chrome refuses both schemes in a
+    /// content script's pattern, so no package needs one (rulings R63 and R67).
+    static let extensionPageSchemes = ["chrome-extension", "webkit-extension"]
 
-    /// Whether a match pattern or an address names that scheme.
+    /// Whether a match pattern or an address names one of those schemes.
     static func namesExtensionPages(_ pattern: String) -> Bool {
-        pattern.lowercased().hasPrefix(extensionPageScheme + ":")
+        let pattern = pattern.lowercased()
+        return extensionPageSchemes.contains { pattern.hasPrefix($0 + ":") }
     }
 
     /// Takes the patterns that name extension pages out of a manifest: from content scripts' `matches` (an entry left
-    /// with none goes), `host_permissions`, `optional_host_permissions`, and the host entries of `permissions` and
-    /// `optional_permissions`. Returns true when the manifest changed; a second run changes nothing.
+    /// with none goes, and the list when none is left), `host_permissions`, `optional_host_permissions`, and the host
+    /// entries of `permissions` and `optional_permissions`. Returns true when the manifest changed; a second run changes
+    /// nothing.
     static func stripExtensionPagePatterns(_ manifest: inout [String: Any]) -> Bool {
         func named(_ value: Any) -> Bool { (value as? String).map(namesExtensionPages) ?? false }
         var changed = false
@@ -58,7 +61,7 @@ enum ExtensionCompatPatcher {
         }
         if let scripts = manifest["content_scripts"] as? [[String: Any]],
            scripts.contains(where: { ($0["matches"] as? [Any])?.contains(where: named) == true }) {
-            manifest["content_scripts"] = scripts.compactMap { entry -> [String: Any]? in
+            let kept = scripts.compactMap { entry -> [String: Any]? in
                 guard let matches = entry["matches"] as? [Any], matches.contains(where: named) else { return entry }
                 let kept = matches.filter { !named($0) }
                 guard !kept.isEmpty else { return nil }
@@ -66,6 +69,8 @@ enum ExtensionCompatPatcher {
                 entry["matches"] = kept
                 return entry
             }
+            // WebKit warns of an empty list ("Empty or invalid `content_scripts` manifest entry").
+            manifest["content_scripts"] = kept.isEmpty ? nil : kept
             changed = true
         }
         return changed
