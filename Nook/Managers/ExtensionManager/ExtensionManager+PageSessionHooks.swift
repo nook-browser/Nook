@@ -54,8 +54,10 @@ extension ExtensionManager {
 
     /// Clicks an extension's action. WebKit ignores every click while it believes a popup is
     /// open, so a popover it still holds but no longer shows is closed first. Reading
-    /// `popupPopover` would build and load a new popup, hence the weak reference.
-    func performAction(_ context: WKWebExtensionContext, for tab: ExtensionTabAdapter?) {
+    /// `popupPopover` would build and load a new popup, hence the weak reference. Returns
+    /// whether the click shows a popup.
+    @discardableResult
+    func performAction(_ context: WKWebExtensionContext, for tab: ExtensionTabAdapter?) -> Bool {
         let tab = tab.flatMap { $0.isPrivate && !context.hasAccessToPrivateData ? nil : $0 }
         if let popover = shownPopover, !popover.isShown {
             context.action(for: tab)?.closePopup()
@@ -64,9 +66,10 @@ extension ExtensionManager {
         // As in Chrome: a button with no popup opens the side panel when the extension asked for that.
         if context.action(for: tab)?.presentsPopup != true, compatSidePanel.opensOnActionClick(context) {
             compatSidePanel.open(context)
-            return
+            return false
         }
         context.performAction(for: tab)
+        return context.action(for: tab)?.presentsPopup == true
     }
 
     /// Opened Peek and mini window pages hosted by `window`.
