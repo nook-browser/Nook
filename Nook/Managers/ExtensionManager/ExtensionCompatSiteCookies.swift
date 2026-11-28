@@ -69,8 +69,8 @@ enum ExtensionCompatSiteCookies {
     /// One extension's copy of its sites' cookies in `target`. It follows one source store at a time, never a private
     /// one. A cookie added or changed there is set here, one that went is deleted here, and it deletes only cookies it
     /// wrote itself and nobody changed since: a cookie the extension's own pages set here stays until the source changes
-    /// that same cookie. A cookie of any other site is dropped as soon as it is read. Names and counts may be logged,
-    /// never a value.
+    /// that same cookie. A cookie of any other site is dropped as soon as it is read. Counts may be logged, never a name
+    /// or a value.
     final class Mirror: NSObject, WKHTTPCookieStoreObserver {
         private struct Key: Hashable {
             let name: String, domain: String, path: String
@@ -215,7 +215,7 @@ enum ExtensionCompatSiteCookies {
                 if names.isEmpty { defaults.removeObject(forKey: rememberKey) } else { defaults.set(names, forKey: rememberKey) }
             }
             if !changed.isEmpty || deleted > 0 {
-                log("site cookies: set \(changed.count) (\(changed.keys.map(\.name).sorted().joined(separator: ", "))), deleted \(deleted), mirrored \(written.count)")
+                log("site cookies: set \(changed.count), deleted \(deleted), mirrored \(written.count)")
             }
             passed?()
         }

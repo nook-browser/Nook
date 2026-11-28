@@ -181,8 +181,9 @@ final class ExtensionCompatSilentPage: NSObject, WKNavigationDelegate, WKUIDeleg
         // store answers in order, so its answer comes after them and the first request carries them.
         view.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
             guard let self, self.done != nil else { return }
-            let names = cookies.filter { Self.isSent($0, to: url) }.map(\.name).sorted()
-            self.log?("silent flow of \(self.extensionID) starts at \(Self.logged(url)), cookies for the host: \(names)")
+            // A count: log lines are public, and cookie names are the site's own.
+            let sent = cookies.filter { Self.isSent($0, to: url) }.count
+            self.log?("silent flow of \(self.extensionID) starts at \(Self.logged(url)), cookies for the host: \(sent)")
             self.view.load(URLRequest(url: url))
         }
     }
