@@ -622,7 +622,7 @@
       if (declared.indexOf(T.bridgedEvents[path]) >= 0) add(root, path, function () { return tabEvent(root, path); });
     });
     if (offscreen || panels) {
-      windowlessTabs(root);
+      windowlessTabs(root, offscreen);
       if (offscreen) { workerClients(root); workerLink(root); }
       add(root, 'runtime.getContexts', function () { return getContexts(root, offscreen, panels); });
     }
@@ -1273,7 +1273,11 @@
       return getCurrent.apply(tabs, args.concat(function (tab) { return cb.call(this, current(tab)); }));
     };
   }
-  function windowlessTabs(root) {
+  // Which windowless page is the offscreen document, without its fragment: the one this realm asked for, else the one
+  // Nook names. Undefined until known, null when there is none.
+  var offscreenAt, asking = null;
+  function withoutHash(url) { return String(url).split('#')[0]; }
+  function windowlessTabs(root, offscreen) {
     function dropping(position) {
       return function (f, args) { return windowless(args[position]) ? undefined : f.apply(this, args); };
     }
@@ -1285,9 +1289,31 @@
     }
     // Chrome names those pages under its own scheme, and a build for Chrome may check that: Claude's worker takes its side
     // panel's ports and tool relay only from a sender with no tab under `chrome-extension://<id>/` (measured, Task 19).
+    // Only a side panel's sender is renamed (ruling R52): the offscreen document keeps WebKit's address, as the worker's
+    // clients list it, and until it is known which page that is, no sender is renamed.
     var own = g.location.protocol + '//' + g.location.host, chromeOwn = 'chrome-extension://' + root.runtime.id;
+    if (!offscreen) offscreenAt = null;
+    else if (root.offscreen && keep.indexOf(root.offscreen) < 0) {
+      var made = root.offscreen.createDocument, closed = root.offscreen.closeDocument;
+      keep.push(root.offscreen);
+      var ask = function () {
+        native('offscreen', 'document').then(function (doc) { offscreenAt = doc && doc.url ? withoutHash(doc.url) : null; },
+                                             function () { if (offscreenAt === undefined) offscreenAt = null; });
+      };
+      // Known from the call on: the document may message the worker while it loads, before the call resolves.
+      root.offscreen.createDocument = function (parameters) {
+        try { offscreenAt = withoutHash(new URL(parameters.url, g.location.href).href); } catch (e) {}
+        var out = made.apply(this, arguments);
+        if (out && typeof out.then === 'function') out.then(null, ask);
+        return out;
+      };
+      root.offscreen.closeDocument = function () { offscreenAt = null; return closed.apply(this, arguments); };
+      // The worker at its start, before WebKit hands it the message that woke it; another page on its first sender.
+      if (inBackground(root)) ask(); else asking = ask;
+    }
     function asChrome(sender) {
-      if (IDENTITY === 'firefox') return;
+      if (offscreenAt === undefined && asking) { asking(); asking = null; }
+      if (IDENTITY === 'firefox' || offscreenAt === undefined || withoutHash(sender.url) === offscreenAt) return;
       if (typeof sender.url === 'string' && sender.url.indexOf(own + '/') === 0) sender.url = chromeOwn + sender.url.slice(own.length);
       if (sender.origin === own) sender.origin = chromeOwn;
     }
