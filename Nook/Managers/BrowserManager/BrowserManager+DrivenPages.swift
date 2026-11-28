@@ -94,9 +94,10 @@ final class DrivenPagePanel: NSPanel {
         }
     }
 
-    /// Takes the view, sized like the page area it comes from, unless a browser window shows it.
+    /// Takes the view, sized like the page area it comes from, unless a browser window has it: one hidden with the app
+    /// (Cmd-H) or minimized shows it again when it comes back.
     private func host(_ view: WKWebView, size: NSSize) {
-        if let window = view.window, window !== self, window.isVisible || window.isMiniaturized { return }
+        if let window = view.window, window !== self { return }
         setContentSize(size)
         view.frame = contentView?.bounds ?? NSRect(origin: .zero, size: size)
         view.autoresizingMask = [.width, .height]
