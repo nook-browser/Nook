@@ -1873,7 +1873,7 @@ struct ExtensionCompatBridgeCheck {
                 self.events.append((event, args, context.uniqueIdentifier))
                 self.log.append(event)
             }
-            api.saved = { [unowned self] file, source, size in self.saved.append((file, size, source?.absoluteString)) }
+            api.saved = { [unowned self] file, source, size, _ in self.saved.append((file, size, source?.absoluteString)) }
         }
 
         /// The one answer to a call, waited for while Nook reads or fetches.

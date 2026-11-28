@@ -63,10 +63,13 @@ extension ExtensionManager {
             return (offscreen?.view(for: context).map { [$0] } ?? []) + panels.map(\.view)
         }
         // The file joins Nook's own downloads, quarantined as they are, under the profile a sign-in would use and with its
-        // privacy: the bridge knows the extension, not which of its pages asked. No profile known is private, as for a page.
-        downloads.saved = { [weak self] file, source, size in
+        // privacy. While a panel of the extension is open in a window that reads nothing, it is private with no profile, as
+        // that panel's cookie copy is. No profile known is private, as for a page.
+        // ponytail: the bridge knows the extension, not which of its pages asked, so a download its worker or a regular
+        // window's panel makes while such a panel is open is kept off the list as well; tell the pages apart if that matters.
+        downloads.saved = { [weak self] file, source, size, context in
             DownloadManager.setQuarantineAttribute(on: file)
-            let profile = self?.authFlowSpace()?.profile
+            let profile = self.flatMap { $0.hasPanelReadingNothing(context) ? nil : $0.authFlowSpace()?.profile }
             DownloadManager.shared.listCompletedFile(
                 file, size: size, originalURL: source ?? file, from: nil,
                 origin: DownloadOrigin(isPrivate: profile?.isEphemeral != false, profileID: profile?.id, pageTitle: nil))
@@ -365,6 +368,13 @@ extension ExtensionManager {
                 mirror.release()
                 mirror.follow(front?.dataStore, isPrivate: front?.isEphemeral ?? false)
             }
+        }
+    }
+
+    /// Whether a panel of the extension is open in this set in a window that reads no profile's cookies.
+    private func hasPanelReadingNothing(_ context: WKWebExtensionContext) -> Bool {
+        ExtensionSidePanelHost.shared.panels.contains {
+            $0.set == setID && $0.extensionID == context.uniqueIdentifier && $0.window.map { siteCookieSource(of: $0).readsNothing } == true
         }
     }
 

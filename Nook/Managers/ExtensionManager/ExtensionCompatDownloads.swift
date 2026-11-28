@@ -26,8 +26,8 @@ final class ExtensionCompatDownloads: ExtensionCompatAPI {
     var folder: () -> URL? = { FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first }
     /// The extension's pages Nook hosts, the offscreen document first: one of them made a `blob:` URL another context downloads.
     var pages: (WKWebExtensionContext) -> [WKWebView] = { _ in [] }
-    /// A file was saved: the app lists it with its own downloads.
-    var saved: ((_ file: URL, _ source: URL?, _ size: Int64) -> Void)?
+    /// A file was saved for `context`: the app lists it with its own downloads.
+    var saved: ((_ file: URL, _ source: URL?, _ size: Int64, _ context: WKWebExtensionContext) -> Void)?
 
     init(bridge: ExtensionCompatBridge) {
         emit = { [weak bridge] event, arguments, context in bridge?.emit(event, arguments, to: context) }
@@ -176,7 +176,7 @@ final class ExtensionCompatDownloads: ExtensionCompatAPI {
         items[context.uniqueIdentifier, default: []].append(item)
         // A data: URL is its bytes: the list keeps its header only.
         let source = item.url.lowercased().hasPrefix("data:") ? String(item.url.prefix { $0 != "," }) + "," : item.url
-        if written { saved?(file, URL(string: source), item.size) }
+        if written { saved?(file, URL(string: source), item.size, context) }
         reply(.success(item.id))
         // onChanged, to every context of the extension that listens.
         emit("downloads.onChanged", [["id": item.id, "state": ["previous": "in_progress", "current": item.state]]], context)
