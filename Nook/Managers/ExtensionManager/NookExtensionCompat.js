@@ -1390,25 +1390,30 @@
   // The details as Chrome gives them, keeping what WebKit gave.
   function described(name, details) {
     if (!details || typeof details !== 'object') return details;
-    var how = name === 'onCommitted' && details.frameId === 0 ? commitOf(details) : { qualifiers: [] };
+    var how = details.frameId === 0 ? commitOf(name, details) : { qualifiers: [] };
     var given = Array.isArray(details.transitionQualifiers) ? details.transitionQualifiers : [];
     return Object.assign({}, details, {
       transitionType: typeof details.transitionType === 'string' ? details.transitionType : how.type || 'link',
       transitionQualifiers: given.concat(how.qualifiers.filter(function (q) { return given.indexOf(q) < 0; }))
     });
   }
-  // What a main-frame commit says of itself, decided once for every listener of it: each may get its own copy of the
-  // details, and a mark serves one commit. A mark lasts 10 s; an address set out for is compared with one commit.
-  function commitOf(d) {
-    var key = d.url + ' ' + d.timeStamp, last = commits[d.tabId];
+  // What a main-frame event says of itself, decided once for every listener of it: each may get its own copy of the
+  // details, and a mark serves one event. A mark lasts 10 s. A move back or forward may stay inside the document, as an
+  // onHistoryStateUpdated or onReferenceFragmentUpdated; a reload commits. An address set out for is compared with one
+  // commit.
+  function commitOf(name, d) {
+    var key = name + ' ' + d.url + ' ' + d.timeStamp, last = commits[d.tabId];
     if (last && last.key === key) return last;
-    var mark = marks[d.tabId], asked = setOut[d.tabId], how = { key: key, qualifiers: [] };
-    delete marks[d.tabId];
-    delete setOut[d.tabId];
-    if (mark && Date.now() - mark.at < MARK_LIFETIME) {
-      if (mark.how === 'reload') how.type = 'reload'; else how.qualifiers.push(mark.how);
+    var commit = name === 'onCommitted', mark = marks[d.tabId], how = { key: key, qualifiers: [] };
+    if (mark && (commit || mark.how === 'forward_back')) {
+      delete marks[d.tabId];
+      if (Date.now() - mark.at < MARK_LIFETIME) { if (mark.how === 'reload') how.type = 'reload'; else how.qualifiers.push(mark.how); }
     }
-    if (asked !== undefined && String(asked).split('#')[0] !== String(d.url).split('#')[0]) how.qualifiers.push('server_redirect');
+    if (commit) {
+      var asked = setOut[d.tabId];
+      delete setOut[d.tabId];
+      if (asked !== undefined && String(asked).split('#')[0] !== String(d.url).split('#')[0]) how.qualifiers.push('server_redirect');
+    }
     return commits[d.tabId] = how;
   }
   // Where each tab's main frame set out for, heard only while the extension listens for commits: a listener of the

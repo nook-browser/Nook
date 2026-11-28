@@ -603,6 +603,23 @@ commit(nav, 5, 'https://a.test/');
 nav.run('chrome.tabs.goBack(5); CLOCK += 9000');
 commit(nav, 5, 'https://a.test/');
 assert.equal(told(nav), 'again 5 link []|again 5 link ["forward_back"]');
+// historyMoveInOneDocumentIsMarked: a move back or forward inside one document is marked too, on the tab's next main-frame
+// event of the three, as Chrome's onHistoryStateUpdated says forward_back; the mark serves that event alone. A reload's
+// mark waits for its commit.
+const sameDocument = (event, url) => nav.run(`chrome.tabs.onUpdated.fire(7, { url: '${url}' }, {});
+  nook.post({ event: 'webNavigation.${event}', args: [{ url: '${url}', tabIndex: 0, frameId: 0, timeStamp: Date.now() + Math.random() }] })`);
+nav.run('chrome.tabs.goBack(7)');
+sameDocument('onHistoryStateUpdated', 'https://b.test/back');
+await pause(5);
+commit(nav, 7, 'https://b.test/next');
+nav.run('chrome.tabs.goForward(7)');
+sameDocument('onReferenceFragmentUpdated', 'https://b.test/next#f');
+await pause(5);
+nav.run('chrome.tabs.reload(7)');
+sameDocument('onHistoryStateUpdated', 'https://b.test/r');
+await pause(5);
+commit(nav, 7, 'https://b.test/r');
+assert.equal(told(nav), 'history 7 link ["forward_back"]|again 7 link []|fragment 7 link ["forward_back"]|history 7 link []|again 7 reload []');
 // A worker restarted between the call and the commit knows of no mark, and its listeners still get both keys.
 nav.run('chrome.tabs.goBack(5)');
 const navRestarted = navigation('');
