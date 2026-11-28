@@ -58,6 +58,9 @@ struct ExtensionCompatBridgeCheck {
         blobReadWhereItWasMade()
         largeDownload()
         dataURLDecodedByNook()
+        siteCookieHostsFromManifest()
+        siteCookiesMirror()
+        siteCookiesNeverFromPrivate()
         print("ExtensionCompatBridgeCheck passed")
     }
 
@@ -1766,5 +1769,177 @@ struct ExtensionCompatBridgeCheck {
         guard let id = h.download(["url": "blob:webkit-extension://abc/big", "filename": "big.gif", "data": big.base64EncodedString(), "mime": "image/gif"])
         else { preconditionFailure("no download") }
         precondition(h.item(id)?["bytesReceived"] as? Int64 == Int64(big.count) && h.file("big.gif") == big)
+    }
+
+    // MARK: - The cookies of an extension's own sites (Task 19, part A)
+
+    /// siteCookieHostsFromManifest: the https hosts of `externally_connectable.matches`, each once; nothing for a pattern
+    /// without a real host, and nothing from a malformed one.
+    @MainActor
+    static func siteCookieHostsFromManifest() {
+        typealias S = ExtensionCompatSiteCookies
+        func hosts(_ matches: [Any]) -> [String] {
+            S.hosts(inManifest: ["externally_connectable": ["matches": matches]]).map { $0.host + ($0.subdomains ? " and below" : "") }
+        }
+        precondition(hosts(["https://claude.ai/*", "https://*.claude.ai/*"]) == ["claude.ai and below"], "\(hosts(["https://claude.ai/*", "https://*.claude.ai/*"]))")
+        precondition(hosts(["https://claude.ai/*"]) == ["claude.ai"])
+        precondition(hosts(["<all_urls>", "*://*/*", "https://*/*", "https://*.com/*", "http://example.com/*", "*://example.com/*"]).isEmpty)
+        // A path or a port narrows nothing: a cookie belongs to a host.
+        precondition(hosts(["https://example.com/app/*", "https://example.org:8443/*"]) == ["example.com", "example.org"])
+        precondition(hosts(["https//claude.ai/*", "https://claude.ai", "https://cla ude.ai/*", "https://claude.ai:x/*", "", "https://.ai/*", 42]).isEmpty)
+        precondition(S.hosts(inManifest: [:]).isEmpty && S.hosts(inManifest: ["externally_connectable": ["ids": ["*"]]]).isEmpty)
+        let claude = S.hosts(inManifest: ["externally_connectable": ["matches": ["https://*.claude.ai/*"]]])
+        precondition(S.covers("claude.ai", claude) && S.covers(".claude.ai", claude) && S.covers("a.b.Claude.ai", claude))
+        precondition(!S.covers("notclaude.ai", claude) && !S.covers("claude.ai.example.com", claude) && !S.covers("ai", claude))
+        precondition(!S.covers("a.claude.ai", [("claude.ai", false)]) && S.covers(".claude.ai", [("claude.ai", false)]))
+    }
+
+    /// A cookie for a test store.
+    static func siteCookie(_ name: String, _ value: String, domain: String = ".claude.ai", httpOnly: Bool = false,
+                           expires: Date? = nil) -> HTTPCookie {
+        var properties: [HTTPCookiePropertyKey: Any] = [.name: name, .value: value, .domain: domain, .path: "/", .secure: "TRUE"]
+        if httpOnly { properties[HTTPCookiePropertyKey("HttpOnly")] = "TRUE" }
+        if let expires { properties[.expires] = expires }
+        return HTTPCookie(properties: properties)!
+    }
+
+    /// The cookies of a store, by name.
+    @MainActor
+    static func siteCookies(in store: WKWebsiteDataStore) -> [String: HTTPCookie] {
+        var all: [HTTPCookie]?
+        store.httpCookieStore.getAllCookies { all = $0 }
+        spin(10) { all != nil }
+        return Dictionary((all ?? []).map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+    }
+
+    @MainActor
+    static func setSiteCookie(_ cookie: HTTPCookie, in store: WKWebsiteDataStore) {
+        var done = false
+        store.httpCookieStore.setCookie(cookie) { done = true }
+        spin(10) { done }
+    }
+
+    @MainActor
+    static func deleteSiteCookie(_ name: String, in store: WKWebsiteDataStore) {
+        guard let cookie = siteCookies(in: store)[name] else { return }
+        var done = false
+        store.httpCookieStore.delete(cookie) { done = true }
+        spin(10) { done }
+    }
+
+    /// The names and values of a store's cookies once they read `expected`, or as they are after 10 s.
+    @MainActor
+    static func siteCookieValues(in store: WKWebsiteDataStore, becoming expected: [String: String]) -> [String: String] {
+        var now: [String: String] = [:]
+        let end = Date() + 10
+        repeat {
+            now = siteCookies(in: store).mapValues(\.value)
+            if now == expected { break }
+            spin(0.2) { false }
+        } while Date() < end
+        return now
+    }
+
+    @MainActor
+    static func siteMirror(into target: WKWebsiteDataStore, defaults: UserDefaults) -> ExtensionCompatSiteCookies.Mirror {
+        let mirror = ExtensionCompatSiteCookies.Mirror(into: target.httpCookieStore, defaults: defaults, key: "mirror", log: { _ in })
+        mirror.hosts = [("claude.ai", true)]
+        mirror.hasAccess = { _ in true }
+        return mirror
+    }
+
+    /// siteCookiesMirror: copied with their attributes, then followed: a change is set, a cookie that went is deleted. A
+    /// cookie of another site is never copied, one the extension's pages set is left alone until the source changes it,
+    /// and a new source replaces what came from the old one, after a relaunch too.
+    @MainActor
+    static func siteCookiesMirror() {
+        let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        let defaults = UserDefaults(suiteName: "nook-site-cookies-check-\(UUID().uuidString)")!
+        let later = Date() + 3600
+        setSiteCookie(siteCookie("session", "s1", httpOnly: true), in: source)
+        setSiteCookie(siteCookie("active", "a1", domain: "claude.ai", expires: later), in: source)
+        setSiteCookie(siteCookie("tracker", "t1", domain: ".example.com"), in: source)
+        setSiteCookie(siteCookie("lookalike", "l1", domain: "notclaude.ai"), in: source)
+        let mirror = siteMirror(into: target, defaults: defaults)
+        mirror.follow(source, isPrivate: false)
+        var values = siteCookieValues(in: target, becoming: ["session": "s1", "active": "a1"])
+        precondition(values == ["session": "s1", "active": "a1"], "copy: \(values)")
+        let copied = siteCookies(in: target)
+        precondition(copied["session"]?.isHTTPOnly == true && copied["session"]?.isSessionOnly == true, "HttpOnly and session cookies keep both")
+        precondition(copied["active"]?.isSessionOnly == false && copied["active"]?.domain == "claude.ai", "a host cookie stays one")
+
+        // Followed: a change and a deletion in the source.
+        setSiteCookie(siteCookie("active", "a2", domain: "claude.ai", expires: later), in: source)
+        values = siteCookieValues(in: target, becoming: ["session": "s1", "active": "a2"])
+        precondition(values == ["session": "s1", "active": "a2"], "change: \(values)")
+        deleteSiteCookie("session", in: source)
+        values = siteCookieValues(in: target, becoming: ["active": "a2"])
+        precondition(values == ["active": "a2"], "delete: \(values)")
+
+        // The extension's own pages set cookies here: those stay while the source leaves them alone, even when the
+        // source deletes a cookie the extension has changed since it was copied.
+        setSiteCookie(siteCookie("own", "o1"), in: target)
+        setSiteCookie(siteCookie("active", "mine", domain: "claude.ai", expires: later), in: target)
+        setSiteCookie(siteCookie("fresh", "f1"), in: source)
+        values = siteCookieValues(in: target, becoming: ["own": "o1", "active": "mine", "fresh": "f1"])
+        precondition(values == ["own": "o1", "active": "mine", "fresh": "f1"], "own cookies: \(values)")
+        deleteSiteCookie("active", in: source)
+        spin(1) { false }
+        values = siteCookieValues(in: target, becoming: ["own": "o1", "active": "mine", "fresh": "f1"])
+        precondition(values == ["own": "o1", "active": "mine", "fresh": "f1"], "a changed cookie is not the mirror's: \(values)")
+        // The source changes that cookie: its value wins.
+        setSiteCookie(siteCookie("active", "a3", domain: "claude.ai", expires: later), in: source)
+        values = siteCookieValues(in: target, becoming: ["own": "o1", "active": "a3", "fresh": "f1"])
+        precondition(values == ["own": "o1", "active": "a3", "fresh": "f1"], "the source's change: \(values)")
+
+        // Another profile comes in front: what came from the first goes, the second's comes, the extension's own stays.
+        let second = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "s2", httpOnly: true), in: second)
+        mirror.follow(second, isPrivate: false)
+        values = siteCookieValues(in: target, becoming: ["own": "o1", "session": "s2"])
+        precondition(values == ["own": "o1", "session": "s2"], "switched: \(values)")
+
+        // Host access taken away: nothing of the site stays but the extension's own.
+        mirror.hasAccess = { _ in false }
+        mirror.sync()
+        values = siteCookieValues(in: target, becoming: ["own": "o1"])
+        precondition(values == ["own": "o1"], "no access: \(values)")
+        mirror.hasAccess = { _ in true }
+        mirror.sync()
+        values = siteCookieValues(in: target, becoming: ["own": "o1", "session": "s2"])
+        precondition(values == ["own": "o1", "session": "s2"], "access again: \(values)")
+
+        // A relaunch with a profile that has no session: the mirror of the new launch knows what the last one wrote.
+        let relaunched = siteMirror(into: target, defaults: defaults)
+        relaunched.follow(WKWebsiteDataStore.nonPersistent(), isPrivate: false)
+        mirror.follow(nil, isPrivate: false)
+        values = siteCookieValues(in: target, becoming: ["own": "o1"])
+        precondition(values == ["own": "o1"], "relaunched: \(values)")
+        relaunched.follow(nil, isPrivate: false)
+        spin(1) { false }
+        precondition(defaults.stringArray(forKey: "mirror") == nil, "nothing left to remember")
+    }
+
+    /// siteCookiesNeverFromPrivate: a private store is never read, and moving to one takes out what was mirrored.
+    @MainActor
+    static func siteCookiesNeverFromPrivate() {
+        let regular = WKWebsiteDataStore.nonPersistent(), privateStore = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "regular"), in: regular)
+        setSiteCookie(siteCookie("session", "private"), in: privateStore)
+        let mirror = siteMirror(into: target, defaults: UserDefaults(suiteName: "nook-site-cookies-private-\(UUID().uuidString)")!)
+        var passes = 0
+        mirror.passed = { passes += 1 }
+        mirror.follow(privateStore, isPrivate: true)
+        spin(2) { false }
+        precondition(siteCookies(in: target).isEmpty, "a private store was read")
+        mirror.follow(regular, isPrivate: false)
+        var values = siteCookieValues(in: target, becoming: ["session": "regular"])
+        precondition(values == ["session": "regular"], "regular: \(values)")
+        mirror.follow(privateStore, isPrivate: true)
+        values = siteCookieValues(in: target, becoming: [:])
+        precondition(values.isEmpty, "private: \(values)")
+        setSiteCookie(siteCookie("later", "private"), in: privateStore)
+        spin(1) { false }
+        precondition(siteCookies(in: target).isEmpty && passes >= 2, "a private store was followed")
     }
 }

@@ -80,6 +80,8 @@ extension ExtensionManager {
     }
 
     func notifyTabActivated(new: PageSession, previous: PageSession?) {
+        // A tab of another space may have come in front, and with it another profile.
+        followSiteCookieSource()
         guard let controller = extensionController else { return }
         let oldAdapter = previous.flatMap { openedAdapter(for: $0.itemID) }
         guard let newAdapter = openedAdapter(for: new.itemID) else {

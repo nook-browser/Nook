@@ -115,6 +115,7 @@ extension ExtensionManager {
     }
 
     private func windowBecameMain(_ nsWindow: NSWindow?) {
+        followSiteCookieSource()
         guard let nsWindow, let controller = extensionController, let bm = browserManagerRef else { return }
         guard let window = bm.windowRegistry?.allWindows.first(where: { $0.window === nsWindow }) else {
             // A mini window: its page becomes the active tab of the window hosting it.

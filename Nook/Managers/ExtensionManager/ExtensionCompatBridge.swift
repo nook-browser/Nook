@@ -67,6 +67,8 @@ final class ExtensionCompatBridge {
     var askForNativeMessaging: ((WKWebExtensionContext, @escaping (Bool) -> Void) -> Void)?
     /// Tells the app the grant changed, so it survives a relaunch.
     var nativeMessagingGrantChanged: ((WKWebExtensionContext, Bool) -> Void)?
+    /// Told after the APIs here when an extension unloads, so that the app lets go of what it holds for it too.
+    var unloaded: ((WKWebExtensionContext) -> Void)?
 
     func register(_ api: ExtensionCompatAPI) { apis[api.name] = api }
 
@@ -100,6 +102,7 @@ final class ExtensionCompatBridge {
         known.remove(id)
         ownedChannels.remove(id)
         granted.remove(id)
+        unloaded?(context)
     }
 
     /// True when the only native messaging this extension may do is with the bridge: its

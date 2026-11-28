@@ -1,0 +1,198 @@
+// Licensed under GPL-3.0. See LICENSE.
+//
+//  ExtensionCompatSiteCookies.swift
+//  Nook
+//
+//  The cookies of an extension's own sites, the hosts its `externally_connectable.matches` names, mirrored
+//  one way from a profile into the store the extension's pages run in. Those pages run in the extension
+//  set's own store and never in a space's (E21), so a page that checks the person's session on its site
+//  with `credentials: "include"` finds none; with the cookies copied it does (E22), and so does a frame of
+//  that site. Foundation and WebKit only.
+//
+
+import Foundation
+import WebKit
+
+@MainActor
+enum ExtensionCompatSiteCookies {
+    /// The hosts of the https patterns in `externally_connectable.matches`, each once, and whether its subdomains are in.
+    /// A pattern with no real host (`<all_urls>`, `*://*/*`, `https://*/*`, `https://*.com/*`) gives none; a path or a
+    /// port in a pattern narrows nothing, since a cookie belongs to a host.
+    nonisolated static func hosts(inManifest manifest: [String: Any]) -> [(host: String, subdomains: Bool)] {
+        let patterns = ((manifest["externally_connectable"] as? [String: Any])?["matches"] as? [Any] ?? []).compactMap { $0 as? String }
+        var found: [(host: String, subdomains: Bool)] = []
+        for pattern in patterns {
+            guard let host = host(ofPattern: pattern) else { continue }
+            if let index = found.firstIndex(where: { $0.host == host.host }) {
+                found[index].subdomains = found[index].subdomains || host.subdomains
+            } else {
+                found.append(host)
+            }
+        }
+        return found
+    }
+
+    /// `https://<host>[:port]/<path>`, the host optionally `*.` and a name of at least two labels.
+    nonisolated private static func host(ofPattern pattern: String) -> (host: String, subdomains: Bool)? {
+        let scheme = "https://"
+        guard pattern.lowercased().hasPrefix(scheme) else { return nil }
+        let rest = pattern.dropFirst(scheme.count)
+        guard let slash = rest.firstIndex(of: "/") else { return nil }
+        var host = rest[..<slash].lowercased()
+        if let colon = host.firstIndex(of: ":") {
+            let port = host[host.index(after: colon)...]
+            guard port == "*" || (!port.isEmpty && port.allSatisfy { $0.isASCII && $0.isNumber }) else { return nil }
+            host = String(host[..<colon])
+        }
+        let subdomains = host.hasPrefix("*.")
+        if subdomains { host.removeFirst(2) }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2, labels.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") } })
+        else { return nil }
+        return (host, subdomains)
+    }
+
+    /// Whether `name`, an address's host or a cookie's domain (a leading dot ignored), is one of `hosts`.
+    nonisolated static func covers(_ name: String, _ hosts: [(host: String, subdomains: Bool)]) -> Bool {
+        var name = name.lowercased()
+        if name.hasPrefix(".") { name.removeFirst() }
+        return hosts.contains { name == $0.host || ($0.subdomains && name.hasSuffix("." + $0.host)) }
+    }
+
+    /// One extension's copy of its sites' cookies in `target`. It follows one source store at a time, never a private
+    /// one. A cookie added or changed there is set here, one that went is deleted here, and it deletes only cookies it
+    /// wrote itself and nobody changed since: a cookie the extension's own pages set here stays until the source changes
+    /// that same cookie. A cookie of any other site is dropped as soon as it is read. Names and counts may be logged,
+    /// never a value.
+    final class Mirror: NSObject, WKHTTPCookieStoreObserver {
+        private struct Key: Hashable {
+            let name: String, domain: String, path: String
+            init(_ cookie: HTTPCookie) { (name, domain, path) = (cookie.name, cookie.domain, cookie.path) }
+            init(_ stored: String) {
+                let parts = stored.components(separatedBy: "\t")
+                (name, domain, path) = (parts[0], parts.count > 1 ? parts[1] : "", parts.count > 2 ? parts[2] : "")
+            }
+            var stored: String { [name, domain, path].joined(separator: "\t") }
+        }
+        /// Everything that tells two copies of a cookie apart, but when each was made.
+        private struct Copy: Equatable {
+            let value: String, expires: Date?, secure: Bool, httpOnly: Bool, sameSite: String?
+            init(_ cookie: HTTPCookie) {
+                (value, expires, secure, httpOnly) = (cookie.value, cookie.expiresDate, cookie.isSecure, cookie.isHTTPOnly)
+                sameSite = cookie.sameSitePolicy?.rawValue
+            }
+        }
+
+        /// The extension's hosts, as `hosts(inManifest:)` reads them. Set before `follow`, and `sync` after a change.
+        var hosts: [(host: String, subdomains: Bool)] = []
+        /// Whether the extension may reach a host now. Asked on every pass.
+        var hasAccess: (String) -> Bool = { _ in false }
+        /// Told when a pass is done; for the checks.
+        var passed: (() -> Void)?
+        private let target: WKHTTPCookieStore
+        private let defaults: UserDefaults
+        private let rememberKey: String
+        private let log: (String) -> Void
+        private var source: WKWebsiteDataStore?
+        /// The source's cookies in scope at the last pass.
+        private var seen: [Key: Copy] = [:]
+        /// What this mirror wrote. The keys outlive a relaunch, the copies do not (nil).
+        private var written: [Key: Copy?] = [:]
+        private var queue: Task<Void, Never>?
+        private var waiting = false
+        private var observers: [NSObjectProtocol] = []
+
+        /// `defaults` and `key` keep the names of the cookies written, so that a relaunch with another profile in
+        /// front still takes out what came from the last one.
+        init(into target: WKHTTPCookieStore, defaults: UserDefaults, key: String, log: @escaping (String) -> Void) {
+            self.target = target
+            self.defaults = defaults
+            rememberKey = key
+            self.log = log
+            super.init()
+            for stored in defaults.stringArray(forKey: key) ?? [] { written[Key(stored)] = .some(nil) }
+            // Host access granted or taken away: what is in scope may have changed.
+            let names = [WKWebExtensionContext.permissionMatchPatternsWereGrantedNotification,
+                         WKWebExtensionContext.grantedPermissionMatchPatternsWereRemovedNotification,
+                         WKWebExtensionContext.permissionMatchPatternsWereDeniedNotification]
+            observers = names.map {
+                NotificationCenter.default.addObserver(forName: $0, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.sync() }
+                }
+            }
+        }
+
+        deinit {
+            observers.forEach(NotificationCenter.default.removeObserver)
+        }
+
+        /// The profile store to follow, or nil to stop: what came from the last source goes, and the new one's comes.
+        /// A private store is never read.
+        func follow(_ store: WKWebsiteDataStore?, isPrivate: Bool) {
+            let store = isPrivate ? nil : store
+            guard store !== source else { return }
+            source?.httpCookieStore.remove(self)
+            source = store
+            seen = [:]
+            store?.httpCookieStore.add(self)
+            sync()
+        }
+
+        /// A pass after the ones already asked for. A burst of changes, as a page load makes, is one pass.
+        func sync() {
+            guard !waiting else { return }
+            waiting = true
+            let previous = queue
+            queue = Task { [weak self] in
+                await previous?.value
+                try? await Task.sleep(for: .milliseconds(200))
+                await self?.pass()
+            }
+        }
+
+        nonisolated func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+            MainActor.assumeIsolated { sync() }
+        }
+
+        private func pass() async {
+            waiting = false
+            let hosts = hosts, hasAccess = hasAccess
+            var now: [Key: HTTPCookie] = [:]
+            if let store = source?.httpCookieStore {
+                for cookie in await store.allCookies() {
+                    var host = cookie.domain.lowercased()
+                    if host.hasPrefix(".") { host.removeFirst() }
+                    guard ExtensionCompatSiteCookies.covers(host, hosts), hasAccess(host) else { continue }
+                    now[Key(cookie)] = cookie
+                }
+            }
+            let changed = now.filter { seen[$0.key] != Copy($0.value) }
+            let gone = Set(written.keys).subtracting(now.keys)
+            seen = now.mapValues(Copy.init)
+            for (key, cookie) in changed {
+                await target.setCookie(cookie)
+                written[key] = .some(Copy(cookie))
+            }
+            var deleted = 0
+            if !gone.isEmpty {
+                for cookie in await target.allCookies() {
+                    let key = Key(cookie)
+                    guard gone.contains(key), let mine = written[key] else { continue }
+                    // Changed here since it was written: the extension's own now.
+                    if let mine, mine != Copy(cookie) { continue }
+                    await target.deleteCookie(cookie)
+                    deleted += 1
+                }
+                gone.forEach { written[$0] = nil }
+            }
+            let names = written.keys.map(\.stored).sorted()
+            if names != (defaults.stringArray(forKey: rememberKey) ?? []).sorted() {
+                if names.isEmpty { defaults.removeObject(forKey: rememberKey) } else { defaults.set(names, forKey: rememberKey) }
+            }
+            if !changed.isEmpty || deleted > 0 {
+                log("site cookies: set \(changed.count) (\(changed.keys.map(\.name).sorted().joined(separator: ", "))), deleted \(deleted), mirrored \(written.count)")
+            }
+            passed?()
+        }
+    }
+}

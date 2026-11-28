@@ -115,6 +115,10 @@ extension ExtensionManager {
                 onCancel: { done(false) },
                 extensionLogo: context.webExtension.icon(for: .init(width: 64, height: 64)) ?? NSImage())
         }
+        // What the app holds for an extension goes with it: its sites' cookies.
+        compatBridge.unloaded = { [weak self] context in
+            self?.siteCookieMirrors[context.uniqueIdentifier]?.follow(nil, isPrivate: false)
+        }
         compatBridge.nativeMessagingGrantChanged = { [weak self] context, granted in
             guard let self, let entity = self.fetchEntity(id: context.uniqueIdentifier) else { return }
             var grants = Set(entity.grantedOptionalPermissions ?? [])
@@ -267,12 +271,50 @@ extension ExtensionManager {
         compatManagement.changed(change(managementInfo(installed)))
     }
 
-    /// Tells the bridge what this package may do with native messaging before it can send any.
+    /// Tells the bridge what this package may do with native messaging before it can send any. Every load runs this
+    /// just before it; the cookies of the extension's own sites follow once it has loaded.
     func loadCompatState(for context: WKWebExtensionContext, entity: ExtensionEntity) {
         let added = ExtensionCompatPatcher.addedPermissions(packageAt: URL(fileURLWithPath: entity.packagePath))
         compatBridge.contextLoaded(
             context, ownsChannel: added.contains(ExtensionCompatPatcher.channelPermission),
             nativeMessagingGranted: entity.grantedOptionalPermissions?.contains(Self.nativeMessagingGrant) == true)
+        DispatchQueue.main.async { [weak self, weak context] in
+            if let self, let context { self.mirrorSiteCookies(of: context) }
+        }
+    }
+
+    // MARK: - The cookies of an extension's own sites
+
+    /// A store build's pages check the person's session on the sites its `externally_connectable` names, in the set's
+    /// store, where nothing signed them in (E21, E22). Those sites' cookies are copied there from the profile a sign-in
+    /// would use, and followed, for as long as the extension is loaded and may reach them. A sideload, even one with a
+    /// store build's key, gets none.
+    private func mirrorSiteCookies(of context: WKWebExtensionContext) {
+        let id = context.uniqueIdentifier
+        guard context.isLoaded, extensionContexts[id] === context, hasStoreVerifiedChromeID(context),
+              case let hosts = ExtensionCompatSiteCookies.hosts(inManifest: context.webExtension.manifest), !hosts.isEmpty,
+              let store = context.webViewConfiguration?.websiteDataStore
+        else { return }
+        let key = "ExtensionSiteCookies.\(setID.uuidString).\(id)"
+        let mirror = siteCookieMirrors[id] ?? ExtensionCompatSiteCookies.Mirror(
+            into: store.httpCookieStore, defaults: .standard, key: key,
+            log: { Self.logger.debug("\(id, privacy: .public) \($0, privacy: .public)") })
+        siteCookieMirrors[id] = mirror
+        mirror.hosts = hosts
+        mirror.hasAccess = { [weak context] host in
+            URL(string: "https://\(host)/").map { context?.hasAccess(to: $0) == true } ?? false
+        }
+        mirror.sync()
+        followSiteCookieSource()
+    }
+
+    /// The front space may have changed: each mirror follows the profile a sign-in would use now, never a private one.
+    func followSiteCookieSource() {
+        guard !siteCookieMirrors.isEmpty else { return }
+        let profile = authFlowSpace()?.profile
+        for (id, mirror) in siteCookieMirrors where extensionContexts[id]?.isLoaded == true {
+            mirror.follow(profile?.dataStore, isPrivate: profile?.isEphemeral ?? false)
+        }
     }
 }
 
