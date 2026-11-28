@@ -124,6 +124,9 @@ class PopupUIDelegate: NSObject, WKUIDelegate {
     weak var webView: WKWebView?
     /// Who the extension's own pages speak as in their dialogs.
     var extensionName: String?
+    /// Off for the toolbar popover: a sheet on its window took no clicks while the browser window was key, so there an
+    /// alert returns at once, a confirm gets false and a prompt nil, and no file picker opens, as before.
+    var presentsDialogs = true
     /// From the second dialog on, the person may stop them, so `while(1) alert()` cannot hold the window.
     private var dialogCount = 0
     private var dialogsSuppressed = false
@@ -135,8 +138,10 @@ class PopupUIDelegate: NSObject, WKUIDelegate {
 
     // MARK: - Dialogs and file pickers, as a tab's page has them
 
-    /// The app's presenter, while the person has not stopped this page's dialogs.
-    private var dialogs: AlertPresenter? { dialogsSuppressed ? nil : ExtensionSetRegistry.shared.browserManager }
+    /// The app's presenter, while this page shows dialogs and the person has not stopped them.
+    private var dialogs: AlertPresenter? {
+        presentsDialogs && !dialogsSuppressed ? ExtensionSetRegistry.shared.browserManager : nil
+    }
 
     /// The extension for its own frames, else the frame's host, so an embedded site cannot speak as the extension.
     private func speaker(_ frame: WKFrameInfo) -> String {
@@ -172,7 +177,7 @@ class PopupUIDelegate: NSObject, WKUIDelegate {
 
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
-        guard let presenter = ExtensionSetRegistry.shared.browserManager else { return completionHandler(nil) }
+        guard presentsDialogs, let presenter = ExtensionSetRegistry.shared.browserManager else { return completionHandler(nil) }
         presenter.presentOpenPanel(allowsMultipleSelection: parameters.allowsMultipleSelection,
                                    allowsDirectories: parameters.allowsDirectories, over: webView,
                                    completion: completionHandler)

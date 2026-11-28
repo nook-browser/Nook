@@ -54,6 +54,7 @@ extension ExtensionManager {
             // webkit-extension:// URLs. Overriding it breaks popup loading.
             let delegate = PopupUIDelegate(webView: webView)
             delegate.extensionName = extensionContext.webExtension.displayName
+            delegate.presentsDialogs = false
             self.popupUIDelegate = delegate
             webView.uiDelegate = delegate
 
