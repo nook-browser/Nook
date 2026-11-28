@@ -78,7 +78,8 @@ extension ExtensionManager {
         // once. A copy not current within 5 s (its cookie stores do not answer) closes a panel whose window reads nothing,
         // which may still hold a profile's session, and opening it again retries; any other panel loads its page anyway,
         // its copy that profile's at worst a moment old: a panel that closes by itself is worse than a late page.
-        // A private window's panel is refused while another window's panel holds a profile's session: one copy serves both.
+        // A panel whose window reads nothing is refused while another panel of the extension holds a profile's session: one
+        // copy serves both.
         compatSidePanel.present = { [weak self] url, context, tab, closed in
             guard let self else { return nil }
             let id = context.uniqueIdentifier
@@ -90,7 +91,7 @@ extension ExtensionManager {
                 guard let self, let mirror = self.siteCookieMirrors[id] else { _ = load(true); return }
                 let readsNothing = self.siteCookieSource(of: window).readsNothing
                 if readsNothing, mirror.isHeldOnStore {
-                    Self.logger.error("\(id, privacy: .public) side panel not opened in a private window: another window's panel holds its site's session")
+                    Self.logger.error("\(id, privacy: .public) side panel not opened: its window reads no profile's cookies while another panel of the extension holds a profile's session")
                     _ = load(false)
                     return
                 }
@@ -349,8 +350,8 @@ extension ExtensionManager {
     /// panel of the extension is open, the profile of the window the first of them opened in, followed until none is open,
     /// so a panel never sees its session change under it; else the one a sign-in would use now, read once.
     /// ponytail: panels of one extension in windows of two profiles all show the first one's session until every one of
-    /// them is closed, and a regular window's panel opened while a private window's is open shows no session; a private
-    /// window's panel is refused while another window's panel holds a profile's session (`compatSidePanel.present`).
+    /// them is closed, and a regular window's panel opened while a private window's is open shows no session; a panel whose
+    /// window reads no profile's cookies is refused while another panel holds a profile's session (`compatSidePanel.present`).
     /// Hold a source per panel if an extension ever needs two sessions at once.
     func followSiteCookieSource() {
         guard !siteCookieMirrors.isEmpty else { return }
