@@ -22,6 +22,8 @@ extension PageSession {
 
     /// Developer Mode changed: script and handler on or off for every view, capture made or dropped. A capture a
     /// debugger client forced stays, with bodies only while Developer Mode shows them.
+    /// ponytail: turned on while a client is attached, the document shown keeps its capture without bodies until it
+    /// loads again, and the dev MCP's `network` detail finds no bodies on a page whose capture only a client forced.
     func setDeveloperMode(_ on: Bool) {
         let bodies = on
         let on = on || captureForced
