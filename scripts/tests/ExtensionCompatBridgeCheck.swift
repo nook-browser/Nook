@@ -70,6 +70,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesHeldWhileAPanelIsOpen()
         siteCookiesFollowedOnlyWhileHeld()
         siteCookiesCurrentBeforeAPanelLoads()
+        siteCookiesTellWhetherHeldOnAStore()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameOriginIsOneOfTheSites()
@@ -2448,6 +2449,27 @@ struct ExtensionCompatBridgeCheck {
         precondition(answers == [true, true, true, false], "late: \(answers)")
         mirror.release()
         mirror.follow(nil, isPrivate: false)
+    }
+
+    /// siteCookiesTellWhetherHeldOnAStore: `isHeldOnStore`, which refuses a private window's panel, is true only while a
+    /// hold keeps the copy on a store: not while the mirror merely follows one, not while a private window's hold keeps
+    /// it on nothing, and not once released. A second hold changes nothing.
+    @MainActor
+    static func siteCookiesTellWhetherHeldOnAStore() {
+        let store = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        let mirror = siteMirror(into: target, defaults: UserDefaults(suiteName: "nook-site-cookies-holds-\(UUID().uuidString)")!)
+        mirror.follow(store, isPrivate: false)
+        precondition(!mirror.isHeldOnStore, "following, before a hold")
+        mirror.hold(store, isPrivate: false)
+        mirror.hold(nil, isPrivate: true)
+        precondition(mirror.isHeldOnStore, "held on a store, then a private window's hold")
+        mirror.release()
+        precondition(!mirror.isHeldOnStore, "released")
+        mirror.hold(store, isPrivate: true)
+        precondition(!mirror.isHeldOnStore, "held for a private window")
+        mirror.release()
+        mirror.follow(nil, isPrivate: false)
+        spin(1) { false }
     }
 
     // MARK: - A frame the app hosts for a panel

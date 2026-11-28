@@ -102,9 +102,10 @@ final class ExtensionSidePanelHost {
     /// Opens `url` as a panel of the browser window in front, and of the tab selected there when `perTab`. The page is
     /// hosted as the offscreen document is: a tab in no window, announced to its own extension only, so WebKit routes
     /// its messages and ports and no window or tab list shows it. Nil when no window of the set may show it.
-    /// `ready` is asked once the panel is in `panels` and before its page loads: true loads the page, false closes the panel.
-    func open(_ url: URL, context: WKWebExtensionContext, perTab: Bool, manager: ExtensionManager,
-              closed: @escaping () -> Void, ready: (@escaping (Bool) -> Void) -> Void) -> ExtensionCompatSidePanel.Panel? {
+    /// `ready` is asked with the panel's window once the panel is in `panels` and before its page loads: true loads the
+    /// page, false closes the panel; false before `open` returns makes it nil, so the caller never holds a closed panel.
+    func open(_ url: URL, context: WKWebExtensionContext, perTab: Bool, manager: ExtensionManager, closed: @escaping () -> Void,
+              ready: (BrowserWindowState, @escaping (Bool) -> Void) -> Void) -> ExtensionCompatSidePanel.Panel? {
         guard let window = frontWindow(set: manager.setID, context: context),
               let configuration = context.webViewConfiguration else { return nil }
         // Handlers are keyed by name, so the view gets a controller of its own, as an extension tab does.
@@ -156,10 +157,12 @@ final class ExtensionSidePanelHost {
         watchInput()
         // The context's own call, where the controller's would tell every extension of the tab.
         context.didOpenTab(panel.tab)
-        ready { [weak self, weak panel] load in
+        var refused = false
+        ready(window) { [weak self, weak panel] load in
             guard let self, let panel, self.panels.contains(where: { $0 === panel }) else { return }
-            if load { panel.view.load(URLRequest(url: url)) } else { self.close(panel) }
+            if load { panel.view.load(URLRequest(url: url)) } else { refused = true; self.close(panel) }
         }
+        if refused { return nil }
         return ExtensionCompatSidePanel.Panel(
             documentId: panel.documentId,
             focus: { [weak self, weak panel] in if let panel { self?.focus(panel) } },

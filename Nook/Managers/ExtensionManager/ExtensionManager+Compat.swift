@@ -76,15 +76,20 @@ extension ExtensionManager {
         // The panel docks in the browser window in front, as Chrome's does. Its sites' cookies keep its window's profile,
         // and its page loads only once the copy holds them, or none in a private window: a page keeps a session it saw
         // once. A copy not current within 5 s (its cookie stores do not answer) closes the panel; opening it again retries.
+        // A private window's panel is refused while another window's panel holds a profile's session: one copy serves both.
         compatSidePanel.present = { [weak self] url, context, tab, closed in
             guard let self else { return nil }
             let id = context.uniqueIdentifier
             return ExtensionSidePanelHost.shared.open(url, context: context, perTab: tab != nil, manager: self, closed: { [weak self] in
                 closed()
                 self?.followSiteCookieSource()
-            }, ready: { [weak self] load in
+            }, ready: { [weak self] window, load in
                 self?.followSiteCookieSource()
-                guard let mirror = self?.siteCookieMirrors[id] else { return load(true) }
+                guard let self, let mirror = self.siteCookieMirrors[id] else { return load(true) }
+                if self.siteCookieSource(of: window).readsNothing, mirror.isHeldOnStore {
+                    Self.logger.error("\(id, privacy: .public) side panel not opened in a private window: another window's panel holds its site's session")
+                    return load(false)
+                }
                 mirror.whenCurrent(within: .seconds(5)) { current in
                     if !current { Self.logger.error("\(id, privacy: .public) side panel closed: its site cookies were not current after 5 s") }
                     load(current)
@@ -335,20 +340,29 @@ extension ExtensionManager {
     /// panel of the extension is open, the profile of the window the first of them opened in, followed until none is open,
     /// so a panel never sees its session change under it; else the one a sign-in would use now, read once.
     /// ponytail: panels of one extension in windows of two profiles all show the first one's session until every one of
-    /// them is closed; hold a source per panel if an extension ever needs two sessions at once.
+    /// them is closed, and a regular window's panel opened while a private window's is open shows no session; a private
+    /// window's panel is refused while another window's panel holds a profile's session (`compatSidePanel.present`).
+    /// Hold a source per panel if an extension ever needs two sessions at once.
     func followSiteCookieSource() {
         guard !siteCookieMirrors.isEmpty else { return }
         let front = authFlowSpace()?.profile
         let panels = ExtensionSidePanelHost.shared.panels.filter { $0.set == setID }
         for (id, mirror) in siteCookieMirrors where extensionContexts[id]?.isLoaded == true {
             if let window = panels.first(where: { $0.extensionID == id })?.window {
-                let profile = window.spaceID.flatMap { browserManagerRef?.tabs.profile(forSpace: $0) }
-                mirror.hold(profile?.dataStore, isPrivate: window.isIncognito || profile?.isEphemeral != false)
+                let source = siteCookieSource(of: window)
+                mirror.hold(source.store, isPrivate: source.readsNothing)
             } else {
                 mirror.release()
                 mirror.follow(front?.dataStore, isPrivate: front?.isEphemeral ?? false)
             }
         }
+    }
+
+    /// The store a panel in `window` copies its sites' cookies from, and whether it reads none: a private window, or a
+    /// space with no profile or an ephemeral one.
+    private func siteCookieSource(of window: BrowserWindowState) -> (store: WKWebsiteDataStore?, readsNothing: Bool) {
+        let profile = window.spaceID.flatMap { browserManagerRef?.tabs.profile(forSpace: $0) }
+        return (profile?.dataStore, window.isIncognito || profile?.isEphemeral != false)
     }
 }
 

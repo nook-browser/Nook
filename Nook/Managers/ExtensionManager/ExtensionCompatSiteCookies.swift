@@ -164,6 +164,9 @@ enum ExtensionCompatSiteCookies {
             isHeld = false
         }
 
+        /// Whether a hold keeps the copy on a profile's store, so a panel of the extension shows that profile's session.
+        var isHeldOnStore: Bool { isHeld && source != nil }
+
         private func move(to store: WKWebsiteDataStore?, isPrivate: Bool, following: Bool) {
             let store = isPrivate ? nil : store
             let moved = store !== source
