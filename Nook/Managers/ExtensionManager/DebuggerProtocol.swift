@@ -63,7 +63,9 @@ enum DebuggerProtocol {
                 if waits, await waitUntilHandled(view, reading: commands.isEmpty ? "" : "return !!window.nookKeyDown && !nookKeyDown.defaultPrevented") {
                     carryOut(commands, view)
                 }
-            case "Input.insertText": view.insertText(params["text"] as? String ?? "")
+            case "Input.insertText":
+                guard let text = params["text"] as? String else { throw invalidParameters }
+                view.insertText(text)
             case "Page.enable", "Runtime.enable", "Network.enable", "Network.disable", "Network.setBypassServiceWorker",
                  "Page.startScreencast", "Page.stopScreencast", "Input.cancelDragging", "Emulation.setFocusEmulationEnabled":
                 break

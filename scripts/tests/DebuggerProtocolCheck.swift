@@ -858,6 +858,15 @@ struct DebuggerProtocolCheck {
         } catch {
             preconditionFailure("\(error)")
         }
+        // A missing required parameter is Chrome's invalid parameters, not an empty value.
+        do {
+            _ = try await DebuggerProtocol.run("Input.insertText", [:], in: web)
+            preconditionFailure("insertText without text succeeded")
+        } catch let error as DebuggerProtocolError {
+            precondition(error.code == -32602 && error.message == "Invalid parameters", "\(error)")
+        } catch {
+            preconditionFailure("\(error)")
+        }
         for method in ["Page.enable", "Runtime.enable", "Network.enable", "Network.disable", "Network.setBypassServiceWorker",
                        "Page.startScreencast", "Page.stopScreencast", "Input.cancelDragging", "Emulation.setFocusEmulationEnabled"] {
             let answer = await cdp(method, [:], web)
