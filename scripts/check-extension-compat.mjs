@@ -409,7 +409,7 @@ const r63 = load('chrome', 'extension', { permissions: ['scripting'] });
 await assert.rejects(r63.run(`chrome.scripting.registerContentScripts([{ id: 'ok', matches: ['https://example.com/*'], js: ['a.js'] }, { id: 'x', matches: ['https://a.test/*', 'chrome-extension://*/*'], js: ['a.js'] }])`),
                      { message: "Script with ID 'x' has invalid value for matches[1]: Invalid scheme." });
 assert.equal(await r63.run(`new Promise(done => chrome.scripting.registerContentScripts([{ id: 'y', matches: ['https://a.test/*'], excludeMatches: ['CHROME-EXTENSION://abc/*'], js: ['a.js'] }], () => done(chrome.runtime.lastError.message)))`),
-             "Invalid call to runtime.sendNativeMessage(). Script with ID 'y' has invalid value for excludeMatches[0]: Invalid scheme.");
+             "Invalid call to runtime.sendNativeMessage(). Script with ID 'y' has invalid value for exclude_matches[0]: Invalid scheme.");
 assert.equal(r63.run('chrome.scripting.registered'), undefined);
 await r63.run(`chrome.scripting.registerContentScripts([{ id: 'fine', matches: ['https://example.com/*'], js: ['a.js'] }])`);
 assert.equal(r63.run('chrome.scripting.registered[0].id'), 'fine');

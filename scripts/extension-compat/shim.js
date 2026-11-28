@@ -412,12 +412,13 @@
 
   // A content script for an extension's own pages: Chrome refuses that scheme in a pattern, and in Nook a frame host's
   // page is under it, where such a script could speak to a framed site as another extension (Task 19, ruling R63).
-  // Refused here in Chrome's words, before WebKit sees it.
+  // Refused here in Chrome's words (read from Chrome for Testing 157, which names excludeMatches exclude_matches),
+  // before WebKit sees it.
   function refusedScheme(scripts) {
     if (!Array.isArray(scripts)) return null;
     for (var i = 0; i < scripts.length; i++) {
       var script = scripts[i] || {};
-      var lists = [['matches', script.matches], ['excludeMatches', script.excludeMatches]];
+      var lists = [['matches', script.matches], ['exclude_matches', script.excludeMatches]];
       for (var j = 0; j < lists.length; j++) {
         var list = Array.isArray(lists[j][1]) ? lists[j][1] : [];
         for (var k = 0; k < list.length; k++) {
