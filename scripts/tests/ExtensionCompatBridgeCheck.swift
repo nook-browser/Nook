@@ -417,7 +417,8 @@ struct ExtensionCompatBridgeCheck {
     }
 
     /// The offscreen document's timers run although nobody sees it, and the policy that lets them is the
-    /// document's own: the extension's other pages keep WebKit's.
+    /// document's own: the extension's other pages keep WebKit's. A document whose web process ended is gone, as
+    /// `closeDocument` ends one, so that the extension can make it again.
     @MainActor
     static func offscreenTimersRun() {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("nook-offscreen-check-\(UUID().uuidString)")
@@ -461,6 +462,18 @@ struct ExtensionCompatBridgeCheck {
         precondition(view.configuration.preferences.inactiveSchedulingPolicy == .none)
         precondition(context.webViewConfiguration?.preferences.inactiveSchedulingPolicy == .suspend)
         precondition(controller.configuration.webViewConfiguration.preferences.inactiveSchedulingPolicy == .suspend)
+        // WebKit's report that the document's process ended, as it reaches the delegate.
+        (offscreen as WKNavigationDelegate).webViewWebContentProcessDidTerminate?(view)
+        var has: Result<Any?, ExtensionCompatError>?
+        offscreen.call("hasDocument", [], from: context) { has = $0 }
+        guard case .success(let value) = has, value as? Bool == false
+        else { preconditionFailure("a document whose process ended is still there: \(String(describing: has))") }
+        created = nil
+        offscreen.call("createDocument", [["url": "offscreen.html", "reasons": ["DOM_PARSER"], "justification": "check"]],
+                       from: context) { created = $0 }
+        spin(20) { created != nil }
+        guard case .success = created, let again = offscreen.view(for: context), again !== view
+        else { preconditionFailure("no new offscreen document after a crash: \(String(describing: created))") }
         offscreen.call("closeDocument", [], from: context) { _ in }
     }
 

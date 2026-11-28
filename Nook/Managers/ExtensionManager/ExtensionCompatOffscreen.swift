@@ -201,6 +201,11 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
         decisionHandler(url.scheme == document.url.scheme && url.host == document.url.host ? .allow : .cancel)
     }
 
+    /// The document's web process ended: it is closed as `closeDocument` closes it, so the extension can make it again.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        closeDocument(of: webView)
+    }
+
     // MARK: - WKUIDelegate
 
     /// A page nobody can see does not get the camera or the microphone.
@@ -212,6 +217,10 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
 
     /// `window.close()` in the document closes it, as in Chrome.
     func webViewDidClose(_ webView: WKWebView) {
+        closeDocument(of: webView)
+    }
+
+    private func closeDocument(of webView: WKWebView) {
         guard let key = documents.first(where: { $0.value.view === webView })?.key,
               let document = documents.removeValue(forKey: key) else { return }
         close(document)
