@@ -44,6 +44,8 @@ final class ExtensionSidePanelHost {
         fileprivate var typesInFrame = false
         /// When the page last loaded again after its web process went.
         fileprivate var reloadedAt: Date?
+        /// A crash reported and not yet handled: both views of the process report it in one turn.
+        fileprivate var crashPending = false
         /// Where the panel's keys go: the hosted frame when the person is typing there.
         var keyView: NSView {
             if typesInFrame, let hosted, hosted.view.superview != nil, !hosted.view.isHidden { return hosted.view }
@@ -176,16 +178,23 @@ final class ExtensionSidePanelHost {
         panel.hosted = nil
     }
 
-    /// The panel's page, or the frame it hosts, lost its web process; the two share one (measured). The frame goes, and
-    /// the page loads again once rather than stay a dead rectangle; a later crash closes the panel.
+    /// The panel's page, or the frame it hosts, lost its web process; the two share one (measured). The frame goes and
+    /// the page loads again; a second crash within 30 s of that reload closes the panel, and after 30 s the count starts
+    /// again. Every crash ends in a reload or a close: never a dead page.
     private func processGone(_ panel: Panel) {
-        guard panels.contains(where: { $0 === panel }) else { return }
+        guard panels.contains(where: { $0 === panel }), !panel.crashPending else { return }
+        // WebKit tells every view of a process in the same turn: the other view's report is this crash.
+        panel.crashPending = true
         endHosted(panel)
-        // Both views report the same crash.
-        if let at = panel.reloadedAt, Date().timeIntervalSince(at) < 5 { return }
-        guard panel.reloadedAt == nil, let home = panel.delegate.home else { return close(panel) }
-        panel.reloadedAt = Date()
-        panel.view.load(URLRequest(url: home))
+        DispatchQueue.main.async { [weak self, weak panel] in
+            guard let self, let panel, self.panels.contains(where: { $0 === panel }) else { return }
+            panel.crashPending = false
+            let now = Date()
+            if let at = panel.reloadedAt, now.timeIntervalSince(at) < 30 { return self.close(panel) }
+            guard let home = panel.delegate.home else { return self.close(panel) }
+            panel.reloadedAt = now
+            panel.view.load(URLRequest(url: home))
+        }
     }
 
     /// A frame of the panel's page starts to load one of the extension's own sites. The page is asked for that frame; when
