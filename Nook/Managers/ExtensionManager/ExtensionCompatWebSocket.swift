@@ -21,8 +21,8 @@ final class ExtensionCompatWebSocket: ExtensionCompatAPI {
 
     /// Open sockets per extension. The next one fails as a dropped connection does.
     static let limit = 64
-    /// The largest message, either way.
-    static let maximumMessageSize = 64 << 20
+    /// The largest message, either way: a larger one coming in fails the connection, one going out closes it with 1009.
+    var maximumMessageSize = 64 << 20
 
     /// The browser's user agent, sent on each handshake.
     var userAgent: String?
@@ -34,15 +34,20 @@ final class ExtensionCompatWebSocket: ExtensionCompatAPI {
 
     private var sockets: [String: [Socket]] = [:]
     private var byTask: [Int: Socket] = [:]
-    private lazy var session: URLSession = {
+    /// Made for the first socket and invalidated with the last, which lets its delegate go.
+    private(set) var session: URLSession?
+    private func connections() -> URLSession {
+        if let session { return session }
         let configuration = URLSessionConfiguration.ephemeral
         // ponytail: no cookies on the handshake: the Claude extension's bridge authenticates in its first
         // message. Send the profile's cookies when an extension's server needs them.
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
         configuration.urlCache = nil
-        return URLSession(configuration: configuration, delegate: SessionDelegate(owner: self), delegateQueue: .main)
-    }()
+        let session = URLSession(configuration: configuration, delegate: SessionDelegate(owner: self), delegateQueue: .main)
+        self.session = session
+        return session
+    }
 
     private static let dropped: [String: Any] = ["closed": ["code": 1006, "reason": "", "wasClean": false]]
 
@@ -105,8 +110,8 @@ final class ExtensionCompatWebSocket: ExtensionCompatAPI {
         handshake.setValue(origin, forHTTPHeaderField: "Origin")
         if let userAgent { handshake.setValue(userAgent, forHTTPHeaderField: "User-Agent") }
         if !protocols.isEmpty { handshake.setValue(protocols.joined(separator: ", "), forHTTPHeaderField: "Sec-WebSocket-Protocol") }
-        let task = session.webSocketTask(with: handshake)
-        task.maximumMessageSize = Self.maximumMessageSize
+        let task = connections().webSocketTask(with: handshake)
+        task.maximumMessageSize = maximumMessageSize
         socket.task = task
         sockets[id, default: []].append(socket)
         byTask[task.taskIdentifier] = socket
@@ -122,6 +127,10 @@ final class ExtensionCompatWebSocket: ExtensionCompatAPI {
         sockets[socket.contextID]?.removeAll { $0 === socket }
         if sockets[socket.contextID]?.isEmpty == true { sockets[socket.contextID] = nil }
         if let task = socket.task { byTask[task.taskIdentifier] = nil }
+        if sockets.isEmpty {
+            session?.finishTasksAndInvalidate()
+            session = nil
+        }
     }
 
     /// One socket: the worker's port on one side, the connection on the other. Nothing of it outlives the port.
@@ -173,6 +182,7 @@ final class ExtensionCompatWebSocket: ExtensionCompatAPI {
         }
 
         private func send(_ message: URLSessionWebSocketTask.Message, bytes: Int) {
+            guard bytes <= owner?.maximumMessageSize ?? 0 else { return task?.cancel(with: .messageTooBig, reason: nil) ?? () }
             task?.send(message) { [weak self] error in
                 guard error == nil else { return }
                 // In order: the main queue keeps it, and sends complete in the order they were made.

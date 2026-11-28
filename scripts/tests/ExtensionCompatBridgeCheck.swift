@@ -52,6 +52,7 @@ struct ExtensionCompatBridgeCheck {
         socketRefusedConnection()
         socketRefusesRedirect()
         socketLargeMessage()
+        socketTooLargeAndSessionGone()
         socketLimit()
         downloadWritesUniqueFile()
         filenameCannotEscapeFolder()
@@ -1764,6 +1765,29 @@ struct ExtensionCompatBridgeCheck {
         precondition(port.sent == [8 << 20])
         port.socket.receive(["close": ["code": 1000]])
         spin(5) { port.ended }
+    }
+
+    /// A message larger than Nook takes in is not sent either: the connection closes with 1009, as a server closes it for
+    /// one too large. With the last socket gone the URLSession goes too, and the next socket gets a new one.
+    @MainActor
+    static func socketTooLargeAndSessionGone() {
+        let (server, sockets, context) = socketHarness()
+        sockets.maximumMessageSize = 1024
+        let port = openSocket(sockets, "ws://127.0.0.1:\(server.port)/", context: context)
+        spin(5) { port.opened != nil }
+        precondition(sockets.session != nil)
+        port.socket.receive(["data": Data(count: 1024).base64EncodedString()])
+        spin(5) { port.sent.count == 1 }
+        port.socket.receive(["data": Data(count: 1025).base64EncodedString()])
+        spin(5) { port.ended }
+        precondition(port.closed == "1009  clean" && port.sent == [1024], "\(port.posted)")
+        precondition(server.seen.binary == [1024], "\(server.seen.binary)")
+        precondition(sockets.session == nil, "the URLSession outlived the last socket")
+        let again = openSocket(sockets, "ws://127.0.0.1:\(server.port)/", context: context)
+        spin(5) { again.opened != nil }
+        precondition(again.opened != nil && sockets.session != nil)
+        sockets.contextUnloaded(context)
+        precondition(sockets.session == nil)
     }
 
     /// 64 open sockets per extension: the next one fails as a dropped connection does, and one that closes makes room.
