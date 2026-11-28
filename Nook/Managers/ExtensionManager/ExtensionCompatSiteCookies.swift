@@ -103,6 +103,8 @@ enum ExtensionCompatSiteCookies {
         private let log: (String) -> Void
         private var source: WKWebsiteDataStore?
         private var isHeld = false
+        /// Whether changes in the source are read as they come: only while held, as a panel needs its session current.
+        private var isFollowing = false
         /// The source's cookies in scope at the last pass.
         private var seen: [Key: Copy] = [:]
         /// What this mirror wrote. The keys outlive a relaunch, the copies do not (nil).
@@ -135,18 +137,20 @@ enum ExtensionCompatSiteCookies {
             observers.forEach(NotificationCenter.default.removeObserver)
         }
 
-        /// The profile store to follow, or nil to stop: what came from the last source goes, and the new one's comes.
-        /// A private store is never read. Nothing changes while the mirror is held.
+        /// The profile store to copy from, or nil to stop: what came from the last source goes, and the new one's comes.
+        /// A private store is never read. Nothing changes while the mirror is held. The store is read when the mirror
+        /// moves to it, and its later changes wait for a hold: each pass reads the whole profile's cookies, and a busy page
+        /// changes them several times a second (measured), while only a panel needs the copy current.
         func follow(_ store: WKWebsiteDataStore?, isPrivate: Bool) {
             guard !isHeld else { return }
-            move(to: store, isPrivate: isPrivate)
+            move(to: store, isPrivate: isPrivate, following: false)
         }
 
-        /// While a panel of the extension is open its session must not change under it: the first hold follows `store`,
-        /// and until `release` neither `follow` nor another hold moves the mirror.
+        /// While a panel of the extension is open its session must not change under it: the first hold reads `store` at
+        /// once and follows its changes, and until `release` neither `follow` nor another hold moves the mirror.
         func hold(_ store: WKWebsiteDataStore?, isPrivate: Bool) {
             guard !isHeld else { return }
-            move(to: store, isPrivate: isPrivate)
+            move(to: store, isPrivate: isPrivate, following: true)
             isHeld = true
         }
 
@@ -154,27 +158,37 @@ enum ExtensionCompatSiteCookies {
             isHeld = false
         }
 
-        private func move(to store: WKWebsiteDataStore?, isPrivate: Bool) {
+        private func move(to store: WKWebsiteDataStore?, isPrivate: Bool, following: Bool) {
             let store = isPrivate ? nil : store
-            guard store !== source else { return }
-            source?.httpCookieStore.remove(self)
+            let moved = store !== source
+            guard moved || following != isFollowing else { return }
+            if isFollowing { source?.httpCookieStore.remove(self) }
             source = store
-            seen = [:]
-            store?.httpCookieStore.add(self)
-            sync()
+            if moved { seen = [:] }
+            isFollowing = following && store != nil
+            if isFollowing { store?.httpCookieStore.add(self) }
+            // Read now: a panel that opens checks its session at once.
+            if moved || isFollowing { sync(after: .zero) }
         }
 
-        /// A pass after the ones already asked for. A burst of changes, as a page load makes, is one pass.
-        func sync() {
-            guard !waiting else { return }
+        /// A pass after the ones already asked for, `delay` from now. A burst of changes, as a page load makes, is one pass.
+        func sync(after delay: Duration = Mirror.delay) {
+            guard !waiting else {
+                // Asked for now: the pass that waits stops waiting.
+                if delay == .zero { queue?.cancel() }
+                return
+            }
             waiting = true
             let previous = queue
             queue = Task { [weak self] in
                 await previous?.value
-                try? await Task.sleep(for: .milliseconds(200))
+                try? await Task.sleep(for: delay)
                 await self?.pass()
             }
         }
+
+        /// How long a change waits for the ones after it: a busy page made a pass about every 300 ms at 200 ms (measured).
+        static let delay: Duration = .seconds(1)
 
         nonisolated func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
             MainActor.assumeIsolated { sync() }

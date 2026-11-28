@@ -302,8 +302,8 @@ extension ExtensionManager {
 
     /// A store build's pages check the person's session on the sites its `externally_connectable` names, in the set's
     /// store, where nothing signed them in (measured). Those sites' cookies are copied there from the profile a sign-in
-    /// would use, and followed, for as long as the extension is loaded and may reach them. A sideload, even one with a
-    /// store build's key, gets none.
+    /// would use, for as long as the extension is loaded and may reach them, and followed while a panel of it is open. A
+    /// sideload, even one with a store build's key, gets none.
     private func mirrorSiteCookies(of context: WKWebExtensionContext) {
         let id = context.uniqueIdentifier
         guard context.isLoaded, extensionContexts[id] === context, hasStoreVerifiedChromeID(context),
@@ -323,9 +323,9 @@ extension ExtensionManager {
         followSiteCookieSource()
     }
 
-    /// The front space or the open panels may have changed. Each mirror follows a profile, never a private one: while a
-    /// panel of the extension is open, the profile of the window the first of them opened in, until none is open, so a
-    /// panel never sees its session change under it; else the one a sign-in would use now.
+    /// The front space or the open panels may have changed. Each mirror copies a profile, never a private one: while a
+    /// panel of the extension is open, the profile of the window the first of them opened in, followed until none is open,
+    /// so a panel never sees its session change under it; else the one a sign-in would use now, read once.
     /// ponytail: panels of one extension in windows of two profiles all show the first one's session until every one of
     /// them is closed; hold a source per panel if an extension ever needs two sessions at once.
     func followSiteCookieSource() {

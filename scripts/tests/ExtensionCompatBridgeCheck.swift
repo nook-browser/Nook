@@ -67,6 +67,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesMirror()
         siteCookiesNeverFromPrivate()
         siteCookiesHeldWhileAPanelIsOpen()
+        siteCookiesFollowedOnlyWhileHeld()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameOriginIsOneOfTheSites()
@@ -2209,9 +2210,9 @@ struct ExtensionCompatBridgeCheck {
         return mirror
     }
 
-    /// siteCookiesMirror: copied with their attributes, then followed: a change is set, a cookie that went is deleted. A
-    /// cookie of another site is never copied, one the extension's pages set is left alone until the source changes it,
-    /// and a new source replaces what came from the old one, after a relaunch too.
+    /// siteCookiesMirror: copied with their attributes, then followed while held, as while a panel is open: a change is set,
+    /// a cookie that went is deleted. A cookie of another site is never copied, one the extension's pages set is left alone
+    /// until the source changes it, and a new source replaces what came from the old one, after a relaunch too.
     @MainActor
     static func siteCookiesMirror() {
         let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
@@ -2222,7 +2223,7 @@ struct ExtensionCompatBridgeCheck {
         setSiteCookie(siteCookie("tracker", "t1", domain: ".example.com"), in: source)
         setSiteCookie(siteCookie("lookalike", "l1", domain: "notclaude.ai"), in: source)
         let mirror = siteMirror(into: target, defaults: defaults)
-        mirror.follow(source, isPrivate: false)
+        mirror.hold(source, isPrivate: false)
         var values = siteCookieValues(in: target, becoming: ["session": "s1", "active": "a1"])
         precondition(values == ["session": "s1", "active": "a1"], "copy: \(values)")
         let copied = siteCookies(in: target)
@@ -2245,7 +2246,7 @@ struct ExtensionCompatBridgeCheck {
         values = siteCookieValues(in: target, becoming: ["own": "o1", "active": "mine", "fresh": "f1"])
         precondition(values == ["own": "o1", "active": "mine", "fresh": "f1"], "own cookies: \(values)")
         deleteSiteCookie("active", in: source)
-        spin(1) { false }
+        spin(2) { false }
         values = siteCookieValues(in: target, becoming: ["own": "o1", "active": "mine", "fresh": "f1"])
         precondition(values == ["own": "o1", "active": "mine", "fresh": "f1"], "a changed cookie is not the mirror's: \(values)")
         // The source changes that cookie: its value wins.
@@ -2256,6 +2257,7 @@ struct ExtensionCompatBridgeCheck {
         // Another profile comes in front: what came from the first goes, the second's comes, the extension's own stays.
         let second = WKWebsiteDataStore.nonPersistent()
         setSiteCookie(siteCookie("session", "s2", httpOnly: true), in: second)
+        mirror.release()
         mirror.follow(second, isPrivate: false)
         values = siteCookieValues(in: target, becoming: ["own": "o1", "session": "s2"])
         precondition(values == ["own": "o1", "session": "s2"], "switched: \(values)")
@@ -2332,6 +2334,50 @@ struct ExtensionCompatBridgeCheck {
         mirror.follow(nil, isPrivate: false)
         values = siteCookieValues(in: target, becoming: [:])
         precondition(values.isEmpty, "stopped: \(values)")
+    }
+
+    /// siteCookiesFollowedOnlyWhileHeld: with no panel open the source is read when the mirror moves to it, and its later
+    /// changes are not; a hold, as a panel opens, reads it at once and follows it, a busy page making at most about one
+    /// pass a second; released, the mirror stops following.
+    @MainActor
+    static func siteCookiesFollowedOnlyWhileHeld() {
+        let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "s1"), in: source)
+        let mirror = siteMirror(into: target, defaults: UserDefaults(suiteName: "nook-site-cookies-once-\(UUID().uuidString)")!)
+        var passes = 0
+        mirror.passed = { passes += 1 }
+        mirror.follow(source, isPrivate: false)
+        var values = siteCookieValues(in: target, becoming: ["session": "s1"])
+        precondition(values == ["session": "s1"], "read: \(values)")
+        // No panel: a change in the source is not read.
+        spin(1.5) { false }
+        let quiet = passes
+        setSiteCookie(siteCookie("session", "s2"), in: source)
+        spin(2) { false }
+        precondition(passes == quiet && siteCookies(in: target)["session"]?.value == "s1", "followed with no panel: \(passes - quiet) passes")
+        // A panel opens: read at once, then followed.
+        let opened = Date()
+        mirror.hold(source, isPrivate: false)
+        values = siteCookieValues(in: target, becoming: ["session": "s2"])
+        let took = Date().timeIntervalSince(opened)
+        precondition(values == ["session": "s2"] && took < 0.9, "held: \(values) after \(took) s")
+        // A busy page: a change every 100 ms for 3 s.
+        let busy = passes
+        for i in 0..<30 {
+            setSiteCookie(siteCookie("session", "b\(i)"), in: source)
+            spin(0.1) { false }
+        }
+        values = siteCookieValues(in: target, becoming: ["session": "b29"])
+        precondition(values == ["session": "b29"], "followed while held: \(values)")
+        precondition(passes - busy <= 5, "\(passes - busy) passes for 30 changes in 3 s")
+        // The panel closes: the front profile is the same one, read no more.
+        mirror.release()
+        mirror.follow(source, isPrivate: false)
+        spin(1.5) { false }
+        let closed = passes
+        setSiteCookie(siteCookie("session", "s3"), in: source)
+        spin(2) { false }
+        precondition(passes == closed && siteCookies(in: target)["session"]?.value == "b29", "followed after the panel closed")
     }
 
     // MARK: - A frame the app hosts for a panel
