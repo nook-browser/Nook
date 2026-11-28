@@ -240,6 +240,16 @@ struct ExtensionCompatPatcherCheck {
         precondition(read(workerRoot, "nook_compat.js") == "owns:true as:chrome")
         precondition(Set(worker["permissions"] as? [String] ?? []).subtracting(ExtensionCompatPatcher.addedPermissions(packageAt: workerRoot)) == ["storage"])
         precondition(!patch(&worker, workerRoot, shim: channelShim))
+        // A worker named beside background scripts or a page: WebKit runs those instead, and no worker's WebSocket needs
+        // the channel.
+        for (name, extra, files) in [("worker-scripts", ["scripts": ["bg.js"]], ["bg.js": "self.x = 1;"]),
+                                     ("worker-page", ["page": "bg.html"], ["bg.html": "<html><head></head><body></body></html>"])] {
+            var both: [String: Any] = ["background": ["service_worker": "sw.js"].merging(extra) { a, _ in a }, "permissions": ["storage"]]
+            let bothRoot = try package(name, files.merging(["sw.js": "self.x = 1;"]) { a, _ in a })
+            _ = patch(&both, bothRoot, shim: channelShim)
+            precondition(both["permissions"] as? [String] == ["storage"], "\(name): \(both["permissions"] ?? "none")")
+            precondition(ExtensionCompatPatcher.addedPermissions(packageAt: bothRoot).isEmpty, name)
+        }
         // One with no permissions at all, and a worker that asked for nativeMessaging itself, which keeps it as its own.
         var bareWorker: [String: Any] = ["background": ["service_worker": "sw.js"]]
         let bareWorkerRoot = try package("bare-worker", ["sw.js": "self.x = 1;"])

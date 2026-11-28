@@ -189,8 +189,10 @@ enum ExtensionCompatPatcher {
     private static func patchChannel(_ manifest: inout [String: Any]) -> Bool {
         var permissions = manifest["permissions"] as? [Any] ?? []
         let declared = Set(permissions.compactMap { $0 as? String })
-        let shimmedWorker = ((manifest["background"] as? [String: Any])?["service_worker"] as? String)
-            .map { (packagePath($0) as NSString).lastPathComponent == workerFile } ?? false
+        // WebKit runs `scripts` or a `page` named beside a `service_worker`, so then no worker needs the channel.
+        let background = manifest["background"] as? [String: Any]
+        let shimmedWorker = background?["scripts"] == nil && background?["page"] == nil
+            && (background?["service_worker"] as? String).map { (packagePath($0) as NSString).lastPathComponent == workerFile } ?? false
         guard shimmedWorker || !declared.isDisjoint(with: bridgedPermissions), !declared.contains(channelPermission) else { return false }
         permissions.append(channelPermission)
         manifest["permissions"] = permissions
