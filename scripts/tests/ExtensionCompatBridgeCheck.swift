@@ -880,8 +880,9 @@ struct ExtensionCompatBridgeCheck {
         // eventsGatedByDomain: a domain's events flow once the client enabled it, and stop when it disables it.
         let console: [String: Any] = ["type": "log", "args": [["type": "string", "value": "hi"]]]
         events = []
+        let asked = askedBy.count
         debugger.pageEvent(tab, method: "Runtime.consoleAPICalled", params: console)
-        precondition(events.isEmpty)
+        precondition(events.isEmpty && askedBy.count == asked, "the app was asked for the page of an event no client wants")
         precondition(failure(command(handle, "Runtime.enable")) == nil)
         debugger.pageEvent(tab, method: "Runtime.consoleAPICalled", params: console)
         debugger.pageEvent(tab, method: "Network.requestWillBeSent", params: ["requestId": "1"])

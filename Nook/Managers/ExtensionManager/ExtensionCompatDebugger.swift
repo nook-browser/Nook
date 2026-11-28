@@ -29,7 +29,8 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
     let permission: String? = "debugger"
 
     /// The tab with this item id as this extension may drive it; nil when there is none or it may not. The one
-    /// place access is decided: called for every command, event and dialog, so it must stay O(1).
+    /// place access is decided: called for every command but `Page.handleJavaScriptDialog`, which answers the dialog the
+    /// session holds, and for every event of an enabled domain and every dialog, so it must stay O(1).
     var page: (UUID, WKWebExtensionContext) -> DebuggerPage? = { _, _ in nil }
     /// On while a client is attached to the tab: the app keeps its page loaded where input reaches it.
     var setDriven: (UUID, Bool) -> Void = { _, _ in }
@@ -227,7 +228,8 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
     /// An event of the page, for the client that enabled its domain. Dropped while the app refuses it the page;
     /// the session stays.
     func pageEvent(_ itemID: UUID, method: String, params: [String: Any]) {
-        guard let session = sessions[itemID], let context = session.context, page(itemID, context) != nil else { return }
+        guard let session = sessions[itemID], session.domains.contains(String(method.prefix { $0 != "." })),
+              let context = session.context, page(itemID, context) != nil else { return }
         event(method, params, in: session, of: itemID)
     }
 
