@@ -83,7 +83,10 @@ final class ExtensionFrameHost {
             if !current || made == nil {
                 if let made, !current { try? self?.manager?.extensionController?.unload(made) }
                 if current { self?.companions[id] = nil }
-                if !current, let folder = self?.folder(for: id) { try? FileManager.default.removeItem(at: folder) }
+                // Only with no newer companion of the extension, whose files these may be by now.
+                if !current, self?.companions[id] == nil, let folder = self?.folder(for: id) {
+                    try? FileManager.default.removeItem(at: folder)
+                }
             }
             let waiting = entry.waiting
             entry.waiting = []
