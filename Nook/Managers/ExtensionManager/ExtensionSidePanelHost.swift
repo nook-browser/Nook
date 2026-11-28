@@ -384,17 +384,6 @@ final class ExtensionSidePanelHost {
     private func mouseDown(_ event: NSEvent, in window: NSWindow) {
         guard let state = state(of: window) else { return }
         let hit = window.contentView?.hitTest(event.locationInWindow)
-        // A click while WebKit's autocorrection bubble shows is spent by AppKit on accepting the correction: the web view
-        // under the pointer gets neither the keyboard nor the click (measured, Task 21: no first responder change, no
-        // mouseDown). Accepted here first, the click goes through. The bubble is the holder's, or the clicked page's when
-        // that page moved its own focus. Remove when AppKit delivers that click.
-        if let web = hit.flatMap({ sequence(first: $0, next: \.superview).first { $0 is WKWebView } }) {
-            // The view a refused request is about to give the keyboard back to holds it as far as the person knows.
-            let holder = (window.firstResponder as? WKWebView) ?? (keyboard.restoring(in: window) as? WKWebView)
-            if holder !== web {
-                for view in [holder, web].compactMap({ $0 }) { NSSpellChecker.shared.dismissCorrectionIndicator(for: view) }
-            }
-        }
         let clicked = panels.first { $0.view.window === window && hit?.isDescendant(of: $0.view) == true }
         typingInPanel[state.id] = clicked?.documentId
         if let clicked { clicked.typesInFrame = clicked.hosted.map { hit?.isDescendant(of: $0.view) == true } ?? false }

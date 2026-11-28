@@ -310,6 +310,7 @@ struct BackgroundWindowModifier: NSViewRepresentable {
                 // The toolbar makes the title band 66pt tall, most of it over the page.
                 TitlebarDragRegion.letAppKitViewsBlockDrags(in: window)
                 EscapeKey.route(in: window)
+                AutocorrectionClick.install()
 
                 window.minSize = NSSize(width: 470, height: 382)
                 window.contentMinSize = NSSize(width: 470, height: 382)
