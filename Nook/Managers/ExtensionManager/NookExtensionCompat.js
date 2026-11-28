@@ -1356,6 +1356,75 @@
     };
   }
 
+  // webNavigation's details say how a navigation happened, as Chrome's do. WebKit gives neither transitionType nor
+  // transitionQualifiers, and Claude 1.0.109's watcher read transitionQualifiers.includes('forward_back') in onCommitted
+  // and threw (measured). The shim tells what this context knows: its own goBack, goForward and reload of a tab, and the
+  // address the tab set out for. Nothing is asked of Nook, and no event waits.
+  var MARK_LIFETIME = 10000, marks = {}, setOut = {}, commits = {}, navigationParts = [];
+  function navigations(root) {
+    var nav = root.webNavigation, tabs = root.tabs;
+    if (!nav || !tabs) return;
+    keep.push(nav);
+    // Both names of the namespace may share these objects: each is wrapped once.
+    if (navigationParts.indexOf(tabs) < 0) {
+      navigationParts.push(tabs);
+      keep.push(tabs);
+      // shortcut: a call that names no tab marks nothing, and one WebKit refuses still marks its tab for 10 s.
+      [['goBack', 'forward_back'], ['goForward', 'forward_back'], ['reload', 'reload']].forEach(function (pair) {
+        var original = tabs[pair[0]];
+        if (typeof original !== 'function') return;
+        tabs[pair[0]] = function (tabId) {
+          if (typeof tabId === 'number') marks[tabId] = { how: pair[1], at: Date.now() };
+          return original.apply(tabs, arguments);
+        };
+      });
+    }
+    ['onCommitted', 'onHistoryStateUpdated', 'onReferenceFragmentUpdated'].forEach(function (name) {
+      var event = nav[name];
+      if (!event || navigationParts.indexOf(event) >= 0) return;
+      navigationParts.push(event);
+      rewire(event, function (f, args) { args[0] = described(name, args[0]); return f.apply(this, args); });
+      if (name === 'onCommitted' && nav.onBeforeNavigate) settingOut(event, nav.onBeforeNavigate);
+    });
+  }
+  // The details as Chrome gives them, keeping what WebKit gave.
+  function described(name, details) {
+    if (!details || typeof details !== 'object') return details;
+    var how = name === 'onCommitted' && details.frameId === 0 ? commitOf(details) : { qualifiers: [] };
+    var given = Array.isArray(details.transitionQualifiers) ? details.transitionQualifiers : [];
+    return Object.assign({}, details, {
+      transitionType: typeof details.transitionType === 'string' ? details.transitionType : how.type || 'link',
+      transitionQualifiers: given.concat(how.qualifiers.filter(function (q) { return given.indexOf(q) < 0; }))
+    });
+  }
+  // What a main-frame commit says of itself, decided once for every listener of it: each may get its own copy of the
+  // details, and a mark serves one commit. A mark lasts 10 s; an address set out for is compared with one commit.
+  function commitOf(d) {
+    var key = d.url + ' ' + d.timeStamp, last = commits[d.tabId];
+    if (last && last.key === key) return last;
+    var mark = marks[d.tabId], asked = setOut[d.tabId], how = { key: key, qualifiers: [] };
+    delete marks[d.tabId];
+    delete setOut[d.tabId];
+    if (mark && Date.now() - mark.at < MARK_LIFETIME) {
+      if (mark.how === 'reload') how.type = 'reload'; else how.qualifiers.push(mark.how);
+    }
+    if (asked !== undefined && String(asked).split('#')[0] !== String(d.url).split('#')[0]) how.qualifiers.push('server_redirect');
+    return commits[d.tabId] = how;
+  }
+  // Where each tab's main frame set out for, heard only while the extension listens for commits: a listener of the
+  // shim's own would wake the worker for nothing.
+  function settingOut(committed, before) {
+    var watching = false, add = committed.addListener, remove = committed.removeListener;
+    var watch = function (d) { if (d && d.frameId === 0) setOut[d.tabId] = d.url; };
+    function follow() {
+      if (committed.hasListeners() === watching) return;
+      watching = !watching;
+      (watching ? before.addListener : before.removeListener).call(before, watch);
+    }
+    committed.addListener = function () { var out = add.apply(committed, arguments); follow(); return out; };
+    committed.removeListener = function () { var out = remove.apply(committed, arguments); follow(); return out; };
+  }
+
   // WebKit routes runtime messages to the offscreen document and to a side panel only as a tab, so Nook announces each as
   // one that sits in no window. The extension must not see that tab: its tab events are dropped, and its messages carry
   // no sender.tab.
@@ -2123,8 +2192,9 @@
   var roots = g.browser && g.browser !== g.chrome ? [g.chrome, g.browser] : [g.chrome];
   roots.forEach(function (root) {
     // newTabs after surface: tabGroups keeps WebKit's own tabs.get, from before the per-tab pass newTabs adds. external
-    // after surface too, which gives onMessageExternal where WebKit has none.
-    [channel, startup, installed, answers, extensionPages, ownChannel, surface, external, alarms, newTabs].forEach(function (part) { try { part(root); } catch (e) {} });
+    // after surface too, which gives onMessageExternal where WebKit has none, and navigations, which gives the
+    // webNavigation events WebKit lacks.
+    [channel, startup, installed, answers, extensionPages, ownChannel, surface, external, alarms, newTabs, navigations].forEach(function (part) { try { part(root); } catch (e) {} });
   });
   // After the channel, which it rides on.
   try { webSockets(); } catch (e) {}

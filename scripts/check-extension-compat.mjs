@@ -517,6 +517,125 @@ navigating.run(`chrome.webNavigation.onReferenceFragmentUpdated.removeListener(o
 await pause(5);
 assert.equal(navigating.run('nook.ports[0].posted.pop().subscribe.join()'), 'webNavigation.onHistoryStateUpdated');
 
+// webNavigation's details say how a navigation happened, as Chrome's do. WebKit's commits say nothing of it, and Claude
+// 1.0.109's watcher, reading details.transitionQualifiers.includes('forward_back'), threw. WebKit here hands each listener
+// its own copy of the details, and keeps a clock the check moves.
+const navWebKit = `
+  function copyingEvent() {
+    const listeners = [];
+    return { addListener: f => { listeners.push(f); }, removeListener: f => { const i = listeners.indexOf(f); if (i >= 0) listeners.splice(i, 1); },
+             hasListener: f => listeners.includes(f), hasListeners: () => listeners.length > 0, count: () => listeners.length,
+             fire: d => listeners.slice().forEach(f => f(JSON.parse(JSON.stringify(d)))) };
+  }
+  chrome.webNavigation.onBeforeNavigate = copyingEvent();
+  chrome.webNavigation.onCommitted = copyingEvent();
+  globalThis.moved = [];
+  for (const name of ['goBack', 'goForward', 'reload']) chrome.tabs[name] = function () {
+    const cb = arguments[arguments.length - 1];
+    moved.push(name);
+    return typeof cb === 'function' ? void cb() : Promise.resolve();
+  };
+  const realNow = Date.now;
+  globalThis.CLOCK = 0;
+  Date.now = () => realNow() + CLOCK;
+`;
+const navigation = before => load('chrome', 'extension', { permissions: ['webNavigation', 'tabs'], before: navWebKit + before });
+const nav = navigation('');
+const commit = (shim, tabId, url, extra = '') =>
+    shim.run(`chrome.webNavigation.onCommitted.fire({ tabId: ${tabId}, frameId: 0, url: '${url}', timeStamp: Date.now() + Math.random()${extra} })`);
+const setOut = (shim, tabId, url, frameId = 0) =>
+    shim.run(`chrome.webNavigation.onBeforeNavigate.fire({ tabId: ${tabId}, frameId: ${frameId}, url: '${url}', timeStamp: Date.now() })`);
+const told = shim => shim.run('seen.splice(0).join("|")');
+nav.run(`globalThis.seen = [];
+  globalThis.heard = name => d => seen.push(name + ' ' + d.tabId + ' ' + d.transitionType + ' ' + JSON.stringify(d.transitionQualifiers));
+  globalThis.first = heard('commit');
+  chrome.webNavigation.onCommitted.addListener(first);
+  chrome.webNavigation.onHistoryStateUpdated.addListener(heard('history'));
+  chrome.webNavigation.onReferenceFragmentUpdated.addListener(heard('fragment'));`);
+await pause(5);
+// navigationDetailsAlwaysPresent: a commit WebKit tells, of the main frame or another, and the two same-document events
+// Nook tells, carry both keys; what was given stays.
+commit(nav, 5, 'https://a.test/');
+nav.run(`chrome.webNavigation.onCommitted.fire({ tabId: 5, frameId: 3, url: 'https://f.test/', timeStamp: 1 })`);
+commit(nav, 5, 'https://a.test/2', `, transitionType: 'typed', transitionQualifiers: ['from_address_bar']`);
+assert.equal(told(nav), 'commit 5 link []|commit 5 link []|commit 5 typed ["from_address_bar"]');
+nav.run(`chrome.tabs.onUpdated.fire(7, { url: 'https://b.test/x' }, {}); nook.post({ event: 'webNavigation.onHistoryStateUpdated', args: [{ url: 'https://b.test/x', tabIndex: 0, frameId: 0 }] })`);
+nav.run(`chrome.tabs.onUpdated.fire(7, { url: 'https://b.test/x#y' }, {});
+  nook.post({ event: 'webNavigation.onReferenceFragmentUpdated', args: [{ url: 'https://b.test/x#y', tabIndex: 0, frameId: 0, transitionType: 'auto_bookmark', transitionQualifiers: ['client_redirect'] }] })`);
+await pause(5);
+assert.equal(told(nav), 'history 7 link []|fragment 7 auto_bookmark ["client_redirect"]');
+// historyNavigationIsMarked: the next main-frame commit of a tab this context sent back or forward says so, to every
+// listener of that commit, once. Another tab's commit and a frame's leave the mark alone.
+nav.run(`chrome.webNavigation.onCommitted.addListener(heard('again'))`);
+assert.equal(await nav.run(`chrome.tabs.goBack(5).then(() => moved.join())`), 'goBack');
+commit(nav, 6, 'https://c.test/');
+nav.run(`chrome.webNavigation.onCommitted.fire({ tabId: 5, frameId: 2, url: 'https://f.test/', timeStamp: 2 })`);
+commit(nav, 5, 'https://a.test/');
+commit(nav, 5, 'https://a.test/3');
+assert.equal(told(nav), 'commit 6 link []|again 6 link []|commit 5 link []|again 5 link []|commit 5 link ["forward_back"]|again 5 link ["forward_back"]|commit 5 link []|again 5 link []');
+await new Promise(done => nav.run('chrome.tabs.goForward')(5, done));
+commit(nav, 5, 'https://a.test/2');
+assert.equal(told(nav), 'commit 5 link ["forward_back"]|again 5 link ["forward_back"]');
+// A listener removed hears nothing more.
+nav.run(`chrome.webNavigation.onCommitted.removeListener(first)`);
+// reloadIsMarked: a reload this context made is the commit's type; one that names no tab marks none.
+nav.run(`chrome.tabs.reload(5, { bypassCache: true })`);
+commit(nav, 5, 'https://a.test/2');
+nav.run(`chrome.tabs.reload()`);
+commit(nav, 5, 'https://a.test/2');
+assert.equal(told(nav), 'again 5 reload []|again 5 link []');
+// redirectIsMarked: a commit at another address than the tab set out for, apart from the fragment. A frame setting out
+// is not the tab, and an address is compared with one commit only.
+setOut(nav, 5, 'https://a.test/start');
+commit(nav, 5, 'https://b.test/end');
+setOut(nav, 5, 'https://a.test/p#x');
+commit(nav, 5, 'https://a.test/p#y');
+commit(nav, 5, 'https://d.test/');
+setOut(nav, 5, 'https://c.test/', 4);
+commit(nav, 5, 'https://e.test/');
+nav.run('chrome.tabs.goBack(5)');
+setOut(nav, 5, 'https://a.test/old');
+commit(nav, 5, 'https://a.test/new');
+assert.equal(told(nav), 'again 5 link ["server_redirect"]|again 5 link []|again 5 link []|again 5 link []|again 5 link ["forward_back","server_redirect"]');
+// marksExpire: a mark lasts 10 s.
+nav.run('chrome.tabs.goBack(5); CLOCK += 10001');
+commit(nav, 5, 'https://a.test/');
+nav.run('chrome.tabs.goBack(5); CLOCK += 9000');
+commit(nav, 5, 'https://a.test/');
+assert.equal(told(nav), 'again 5 link []|again 5 link ["forward_back"]');
+// A worker restarted between the call and the commit knows of no mark, and its listeners still get both keys.
+nav.run('chrome.tabs.goBack(5)');
+const navRestarted = navigation('');
+navRestarted.run(`globalThis.seen = []; chrome.webNavigation.onCommitted.addListener(d => seen.push(d.transitionType + ' ' + JSON.stringify(d.transitionQualifiers)))`);
+commit(navRestarted, 5, 'https://a.test/');
+assert.equal(told(navRestarted), 'link []');
+// bothRoots: `browser` shares the events and has a tabs object of its own; its calls mark the same tabs.
+const navRoots = navigation(`globalThis.browser = Object.assign({}, chrome, { tabs: Object.assign({}, chrome.tabs), webNavigation: Object.assign({}, chrome.webNavigation) });`);
+navRoots.run(`globalThis.seen = [];
+  chrome.webNavigation.onCommitted.addListener(d => seen.push('chrome ' + JSON.stringify(d.transitionQualifiers)));
+  browser.webNavigation.onCommitted.addListener(d => seen.push('browser ' + JSON.stringify(d.transitionQualifiers)));
+  browser.tabs.goBack(5);`);
+setOut(navRoots, 5, 'https://a.test/');
+commit(navRoots, 5, 'https://b.test/');
+assert.equal(told(navRoots), 'chrome ["forward_back","server_redirect"]|browser ["forward_back","server_redirect"]');
+assert.equal(navRoots.run('chrome.webNavigation.onBeforeNavigate.count()'), 1);
+// noWebNavigationListenerAddedForNothing: the shim listens for where a tab sets out only while the extension listens for
+// commits, and adds nothing else; Nook is told of no event the extension does not listen for.
+const navQuiet = navigation('');
+const counts = () => navQuiet.run('chrome.webNavigation.onBeforeNavigate.count() + " " + chrome.webNavigation.onCommitted.count()');
+navQuiet.run('chrome.tabs.goBack(5); chrome.tabs.goForward(5); chrome.tabs.reload(5)');
+assert.equal(counts(), '0 0');
+navQuiet.run(`chrome.webNavigation.onHistoryStateUpdated.addListener(() => {})`);
+assert.equal(counts(), '0 0');
+navQuiet.run(`globalThis.one = () => {}; globalThis.two = () => {}; chrome.webNavigation.onCommitted.addListener(one); chrome.webNavigation.onCommitted.addListener(two)`);
+assert.equal(counts(), '1 2');
+navQuiet.run(`chrome.webNavigation.onCommitted.removeListener(one)`);
+assert.equal(counts(), '1 1');
+navQuiet.run(`chrome.webNavigation.onCommitted.removeListener(two)`);
+assert.equal(counts(), '0 0');
+await pause(5);
+assert.equal(navQuiet.run('nook.ports[0].posted.at(-1).subscribe.join()'), 'webNavigation.onHistoryStateUpdated');
+
 // idle: asked of Nook, and told by Nook. An extension that did not ask for it has no such namespace.
 assert.equal(navigating.run('chrome.idle'), undefined);
 const idling = load('chrome', 'extension', { permissions: ['idle'] });
