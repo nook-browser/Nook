@@ -83,8 +83,9 @@ enum DevCaptureScript {
         if (queue.length >= QUEUE_MAX) { lost++; return; }
         queue.push(e);
         // The first event after a quiet spell goes on the next task, so a debugger client hears it at once (measured: 250
-        // to 400 ms late before); the ones that follow within 250 ms of a post wait for the batch.
-        if (timer === null) timer = setTimeout(flush, now() - posted < 250 ? 250 : 0);
+        // to 400 ms late before); one within 250 ms of a post waits until 250 ms after it, so posts stay that far apart
+        // (measured: a fetch every 350 ms reached the client 254 ms late when each waited a whole 250 ms).
+        if (timer === null) timer = setTimeout(flush, Math.max(0, 250 - (now() - posted)));
       }
 
       function fmt(v) {
