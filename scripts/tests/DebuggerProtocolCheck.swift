@@ -681,6 +681,8 @@ struct DebuggerProtocolCheck {
             ("await 1; calls.length = 0; f(); async /* c */ function f() { g(1) }", "calls", "g1", "undefined"),
             ("await 1; calls.length = 0; let /* c */ [a] = [g(1)]", "calls", "g1", "undefined"),
             ("await 1; calls.length = 0; f(); function\u{a0}f() { g(1) }", "calls", "g1", "undefined"),
+            // Behind a `;` the tokens take for a comment's text, the next statement's `function` is hidden from them too.
+            ("await 1; calls.length = 0; f0(); window.x = ++/\\//.lastIndex;function\nf0() { g(1) }", "calls", "g1", "undefined"),
             // A name written with an escape (P2): `return` after the space cannot join it.
             ("await 1; calls.length = 0; var abc = 5, abreturn = v => 7, c = 1; window.x = g(a\\u{62}c)", "calls", "g5", "5"),
             // The join's control: the gap the tokens skip after `--/` holds code, so `;` in the break fails too.
