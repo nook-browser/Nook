@@ -136,6 +136,8 @@ enum DebuggerProtocol {
 
     /// Screenshots are encoded here, one at a time, so they answer in the order their snapshots came, and off the main
     /// thread, which a 1280 x 800 page at 2x held 19 ms for a JPEG and 35 for a PNG, a TIFF made first (measured).
+    /// ponytail: the queue holds every snapshot waiting to be encoded, 16 MB each at 1280 x 800 at 2x and about 59 MB at
+    /// 5K; the Claude extension awaits each shot, so one waits at a time. Bound it if a client ever sends many at once.
     private static let encoder = DispatchQueue(label: "DebuggerProtocol.screenshot", qos: .userInitiated)
 
     /// `image` in base64 as a JPEG of `quality` (0 to 1) or, with none, a PNG; nil when it cannot be encoded.
