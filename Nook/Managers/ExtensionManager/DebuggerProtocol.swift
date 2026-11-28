@@ -470,7 +470,8 @@ enum DebuggerProtocol {
     /// Null when the code is no async function body at all.
     private static let rewrite = #"""
         const AsyncFunction = (async () => {}).constructor;
-        const parses = body => { try { new AsyncFunction(body); return true; } catch { return false; } };
+        let made = 0;
+        const parses = body => { made++; try { new AsyncFunction(body); return true; } catch { return false; } };
         if (!parses(code)) return null;
         // The tokens, enough to pair braces: comments, and what strings, templates and regular expressions hold, are
         // skipped. A block is bare when its `{` starts a statement (first, or after `;`, `{` or `}`) or follows a label.
@@ -594,10 +595,10 @@ enum DebuggerProtocol {
         blocks.forEach((b, n) => { labelled += `${code.slice(at, b)} ${mark}${n}:`; at = b; });
         labelled += code.slice(at, end) + blocks.map((_, n) => `;break ${mark}${n}`).join('') + code.slice(end);
         if (probe(end, '\x01') || (blocks.length && !parses(labelled))) return code;
-        // shortcut: about 300 parses at most (298 counted here, the last candidate may run 4 over, 3 more above); past
-        // that, long code returns undefined instead of its last value.
-        let tries = 298, best = null, j = tokens.length - 1;
-        for (let s = end; s >= 0 && tries > 0; s--) {
+        // shortcut: the search stops once 300 parses are made, those above included (its last candidate may add 4), so a
+        // last statement over some 290 lines answers undefined (some 70 when each line is a statement of a callback's body).
+        let best = null, j = tokens.length - 1;
+        for (let s = end; s >= 0 && made < 300; s--) {
           if (s > 0 && !';{}\n'.includes(code[s - 1])) continue;
           while (j >= 0 && tokens[j].end > s) j--;
           const next = tokens[j + 1], after = tokens[j + 2];
@@ -611,11 +612,9 @@ enum DebuggerProtocol {
           // inside a template's text or a comment, the first two texts differ only in that text, so both parse or neither.
           // A refusal ends the search if it has kept a candidate, so a break the code runs across is never crossed.
           if (code[s - 1] === '\n' && j >= 0) {
-            tries -= 3;
             const above = code.slice(0, tokens[j].end), below = code.slice(next ? next.start : s);
             if (parses(above + ' ' + below) || !parses(above + ';' + below) || !parses(above + '\n;' + below)) { if (best) break; continue; }
           }
-          tries--;
           // A declaration in `return (` still parses but loses its hoisting or its binding, so no parse vouches for this
           // test: it reads the first tokens at the candidate, so no comment between them can hide a declaration.
           const declares = next && (/^(\{|@|function|class)$/.test(next.text)
@@ -624,7 +623,7 @@ enum DebuggerProtocol {
           const body = `${code.slice(0, s)} return (${code.slice(s, end)}\n)${code.slice(end)}`;
           // `break;` parses at the candidate only inside a loop or a `switch`, or inside text or a comment: where it parses,
           // the candidate is refused, so it never lies in text and its `return` never cuts a loop short.
-          if (!declares && parses(body) && (tries--, !probe(s, 'break;'))) best = body; else if (best) break;
+          if (!declares && parses(body) && !probe(s, 'break;')) best = body; else if (best) break;
         }
         return best ?? code;
         """#
