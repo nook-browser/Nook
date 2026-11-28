@@ -588,9 +588,11 @@ enum DebuggerProtocol {
         // The labelled text puts a label before each bare block of the tail and a `break` to it at the end: it parses only
         // where each of those braces opens a block statement that holds the end.
         const probe = (at, text) => parses(code.slice(0, at) + text + code.slice(at));
-        let labelled = '', at = 0;
-        blocks.forEach((b, n) => { labelled += `${code.slice(at, b)} $${n}:`; at = b; });
-        labelled += code.slice(at, end) + blocks.map((_, n) => `;break $${n}`).join('') + code.slice(end);
+        // Its labels are names the code does not hold, so each `break` can reach only the label written here.
+        let mark = '$', labelled = '', at = 0;
+        while (code.includes(mark)) mark += '$';
+        blocks.forEach((b, n) => { labelled += `${code.slice(at, b)} ${mark}${n}:`; at = b; });
+        labelled += code.slice(at, end) + blocks.map((_, n) => `;break ${mark}${n}`).join('') + code.slice(end);
         if (probe(end, '\x01') || (blocks.length && !parses(labelled))) return code;
         // shortcut: about 300 parses at most (298 counted here, the last candidate may run 4 over, 3 more above); past
         // that, long code returns undefined instead of its last value.
