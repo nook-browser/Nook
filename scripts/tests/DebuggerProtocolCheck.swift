@@ -606,6 +606,41 @@ struct DebuggerProtocolCheck {
             r = await evaluate(code)
             precondition(r["type"] as? String == "undefined", "\(code) reached into its block: \(r)")
         }
+        // Ruling R54: a line break ends a statement only where the code no longer parses with it joined to the line above.
+        // What the code does must be what it does unrewritten: a continuation line, a call or a tagged template on the next
+        // line, a body without braces on the head's line or the next. The loop that never ends on a regression comes last.
+        await js("window.calls = []; window.y = (...a) => { calls.push('y' + a.join('')); return 3 }; window.g = (...a) => { calls.push('g' + a.join('')); return 5 }", web)
+        for (code, did, expected) in [
+            ("await 1; window.m = 0; for (const i of [1,2])\n  m = m\n  + i", "m", "3"),
+            ("await 1; calls.length = 0; if (true)\n  y\n  (4)", "calls", "y4"),
+            ("await 1; calls.length = 0; for (const i of [1,2])\n  g\n  `t`", "calls", "gt,gt"),
+            ("await 1; calls.length = 0; if (true) y\n(4)", "calls", "y4"),
+            ("await 1; window.m = 0; if (false) m = 1\nelse m = 2\n  - 1", "m", "1"),
+            ("await 1; window.n = 0; window.x = function (a) { n = a }\n(4)", "n", "4"),
+            // Ten that try the rule.
+            ("await 1; window.m = 2 // note\n+ 1", "m", "3"),
+            ("await 1; calls.length = 0; window.x = `a\n${g(1)}\nb`; 7", "calls", "g1"),
+            ("await 1; window.x = 1\n/2/g.length", "x", "Infinity"),
+            ("await 1; window.n = 0; window.m = 0\n++n", "n", "1"),
+            ("await 1; calls.length = 0; window.x = [g]\n[0]\nx(9)", "calls", "g9"),
+            ("await 1; window.f = a =>\n  a + 1\nwindow.m = f(2)", "m", "3"),
+            ("await 1; here:\n  window.m = 6", "m", "6"),
+            ("await 1; window.x = Promise.resolve(2)\n  .then(v => v * 3)\nwindow.m = await x", "m", "6"),
+            ("await 1; window.x = { a: 1 }\n?.a\nwindow.m = x", "m", "1"),
+            ("await 1; window.x = 'a\\\nb'; window.m = x.length; 7", "m", "2"),
+            ("await 1; window.w = 0; while (w < 3)\n  w = w\n  + 1", "w", "3"),
+        ] {
+            _ = await evaluate(code)
+            let done = await js("return String(\(did))", web) as? String
+            precondition(done == expected, "\(code) did \(did) = \(done ?? "nil"), not \(expected)")
+        }
+        // Still answered: the next line's statement after a block, and after a name that is a keyword elsewhere.
+        for (code, expected) in [("await 1; window.x = {do: 1}; x.do\n7", 7), ("await 1; window.x = {for(a){ return a }}; x.for(1)\n7", 7),
+                                 ("await 1; if (true) /\\)/.test('x')\n7", 7), ("await 1; function f8() { return 8 }\nf8()", 8),
+                                 ("await 1; for (;;) { break }\n6", 6)] {
+            r = await evaluate(code)
+            precondition(r["value"] as? Int == expected, "\(code): \(r)")
+        }
         // A function's body, an arrow's, a method's and a getter's keep answering undefined after a trailing declaration.
         _ = await evaluate("await 1; window.f = () => { 3 }")
         _ = await evaluate("await 1; window.g = function () { 3 }")

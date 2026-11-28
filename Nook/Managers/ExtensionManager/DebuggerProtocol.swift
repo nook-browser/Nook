@@ -471,15 +471,14 @@ enum DebuggerProtocol {
         const AsyncFunction = (async () => {}).constructor;
         const parses = body => { try { new AsyncFunction(body); return true; } catch { return false; } };
         if (!parses(code)) return null;
-        // The tokens, enough to pair braces and parentheses: comments, and what strings, templates and regular expressions
-        // hold, are skipped. A block is bare when its `{` starts a statement (first, or after `;`, `{` or `}`) or follows a
-        // label. A `)` closing the head of a `for`, `while`, `if` or `with` is marked: a body without braces follows it.
+        // The tokens, enough to pair braces: comments, and what strings, templates and regular expressions hold, are
+        // skipped. A block is bare when its `{` starts a statement (first, or after `;`, `{` or `}`) or follows a label.
         // shortcut: a `/` after `)` or `}` is read as division; a regular expression there may leave the code unrewritten.
-        const tokens = [], open = [], parens = [], word = /[\w$\u0080-\uffff]/;
+        const tokens = [], open = [], word = /[\w$\u0080-\uffff]/;
         const regexAfter = /^(return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await)$/;
         const starts = t => !t || t.text === ';' || t.text === '{' || t.text === '}';
-        let i = 0;
-        const push = (text, kind, bare, head) => tokens.push({ text, kind, bare, head, end: i });
+        let i = 0, from = 0;
+        const push = (text, kind, bare) => tokens.push({ text, kind, bare, start: from, end: i });
         // A template's text up to its end or its next `${`.
         const template = () => {
           for (; i < code.length; i++) {
@@ -491,6 +490,7 @@ enum DebuggerProtocol {
         };
         while (i < code.length) {
           const c = code[i], t = tokens[tokens.length - 1];
+          from = i;
           if (/\s/.test(c)) i++;
           else if (c === '/' && code[i + 1] === '/') { const n = code.indexOf('\n', i); i = n < 0 ? code.length : n; }
           else if (c === '/' && code[i + 1] === '*') { const n = code.indexOf('*/', i + 2); if (n < 0) return code; i = n + 2; }
@@ -522,19 +522,10 @@ enum DebuggerProtocol {
             const bare = open.pop();
             i++;
             if (bare === null) { if (!template()) return code; } else push('}', 'punct', bare);
-          } else if (c === '(') {
-            const before = tokens[tokens.length - 2];
-            parens.push(!!t && t.kind === 'word' && (/^(for|while|if|with)$/.test(t.text) || (t.text === 'await' && !!before && before.text === 'for')));
-            i++;
-            push('(', 'punct');
-          } else if (c === ')') {
-            if (!parens.length) return code;
-            i++;
-            push(')', 'punct', undefined, parens.pop());
           } else if ((c === '+' || c === '-') && code[i + 1] === c) { i += 2; push(c + c, 'punct'); }
           else { i++; push(c, 'punct'); }
         }
-        if (open.length || parens.length) return code;
+        if (open.length) return code;
         // The tail: `;`, `break label` and the braces of bare blocks. The last expression statement ends before it.
         let k = tokens.length;
         for (;;) {
@@ -550,9 +541,17 @@ enum DebuggerProtocol {
         let tries = 300, best = null, j = tokens.length - 1;
         for (let s = end; s >= 0 && tries > 0; s--) {
           if (s > 0 && !';{}\n'.includes(code[s - 1])) continue;
-          // No statement starts in a body without braces: after a loop's or a condition's head, `else` or `do`.
           while (j >= 0 && tokens[j].end > s) j--;
-          if (j >= 0 && (tokens[j].head || tokens[j].text === 'else' || tokens[j].text === 'do')) continue;
+          const next = tokens[j + 1];
+          // Inside a token, as a template's text: no statement starts there.
+          if (next && next.start < s) continue;
+          // Ruling R54: a line break ends a statement only where JavaScript inserted a semicolon, that is, where the code no
+          // longer parses with the break joined to the line above. Otherwise the statement goes on across it (a continuation
+          // line, a call on the next line, a body without braces): the candidate is refused, and the search ends there.
+          if (code[s - 1] === '\n' && j >= 0) {
+            tries--;
+            if (parses(code.slice(0, tokens[j].end) + ' ' + code.slice(next ? next.start : s))) { if (best) break; continue; }
+          }
           tries--;
           const statement = code.slice(s, end);
           const body = `${code.slice(0, s)}return (${statement}\n)${code.slice(end)}`;
