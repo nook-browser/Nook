@@ -208,12 +208,16 @@ struct DevCaptureCheck {
         feed.posts = 0
         feed.lines = 0
         // From here: a hidden page's own interval timers are throttled to a few a second (measured).
+        let streamed = Date()
         for i in 0..<120 {
             _ = try? await view.evaluateJavaScript("console.log('tick \(i)'); 1")
             try? await Task.sleep(for: .milliseconds(5))
         }
+        // One post at once, then one per 250 ms while the lines keep coming: a loaded machine streams them more slowly.
+        let batches = Int(Date().timeIntervalSince(streamed) / 0.25) + 2
         let ticks = await arrived(120)
-        precondition(ticks && feed.lost == 0 && feed.posts <= 6, "a line every 5 ms: \(feed.lines) lines in \(feed.posts) posts")
+        precondition(ticks && feed.lost == 0 && feed.posts <= batches,
+                     "a line every 5 ms: \(feed.lines) lines in \(feed.posts) posts, \(batches) at most")
     }
 
     @MainActor static func buffersAndParsing() {
