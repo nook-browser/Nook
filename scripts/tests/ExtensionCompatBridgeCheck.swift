@@ -2244,7 +2244,7 @@ struct ExtensionCompatBridgeCheck {
     // MARK: - A frame the app hosts for a panel
 
     /// hostedFrameBoxRefusesWhatIsNoRectangle: a box from the panel's page reaches AppKit only as a finite rectangle of a
-    /// sane size. A NaN frame traps AppKit (measured by the review), so a wrong type, a missing field, a non-finite or
+    /// sane size. A NaN frame traps AppKit (measured), so a wrong type, a missing field, a non-finite or
     /// negative number, an absurd size or place, or an unknown state is refused; a box partly outside keeps its size.
     @MainActor
     static func hostedFrameBoxRefusesWhatIsNoRectangle() {
