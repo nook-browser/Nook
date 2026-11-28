@@ -29,6 +29,7 @@ struct DevCaptureCheck {
         await forcedCaptureReadsNoBodies()
         await captureSurvivesHandlerReAdded()
         await firstEventIsPrompt()
+        await nextLineWaitsOnlyTheRest()
         await burstIsStillBatched()
         print("DevCaptureCheck passed")
         exit(0)
@@ -219,6 +220,26 @@ struct DevCaptureCheck {
         let sorted = took.sorted(), median = (sorted[9] + sorted[10]) / 2
         print("console.log after a quiet second to onEntry, ms: \(took.map { Int($0.rounded()) }), median \(Int(median.rounded()))")
         precondition(median <= 50, "the first line after a quiet second took \(median) ms (median of 20)")
+    }
+
+    /// A line logged 150 ms after one that was posted at once waits only for the rest of those 250 ms: it arrives about
+    /// 100 ms after it was logged, where waiting a whole 250 ms made it about 250 ms. Median of 5, from the gap between
+    /// the two arrivals.
+    @MainActor static func nextLineWaitsOnlyTheRest() async {
+        let (view, capture, _) = await capturing()
+        var heard: [String: Date] = [:]
+        capture.onEntry = { if case .console(let line) = $0, heard[line.message] == nil { heard[line.message] = Date() } }
+        var late: [Double] = []
+        for i in 0..<5 {
+            try? await Task.sleep(for: .seconds(1))
+            let first = "posted \(i)", next = "next \(i)", sent = Date()
+            _ = try? await view.evaluateJavaScript("console.log('\(first)'); setTimeout(() => console.log('\(next)'), 150); 1")
+            while heard[next] == nil, Date() < sent + 2 { try? await Task.sleep(for: .milliseconds(1)) }
+            late.append(((heard[next] ?? sent + 2).timeIntervalSince(heard[first] ?? sent)) * 1000 - 150)
+        }
+        let median = late.sorted()[2]
+        print("a line 150 ms after a post, from its log to onEntry, ms: \(late.map { Int($0.rounded()) }), median \(Int(median.rounded()))")
+        precondition(median < 200, "a line 150 ms after a post arrived \(median) ms after it was logged (median of 5)")
     }
 
     /// Lines that follow within the batch window still go together: a loop of 200 in one or two posts, a line every 5 ms
