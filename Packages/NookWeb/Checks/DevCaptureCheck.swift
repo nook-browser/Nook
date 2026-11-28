@@ -26,6 +26,7 @@ struct DevCaptureCheck {
         buffersAndParsing()
         onEntryFires()
         await forcedCaptureWithoutDeveloperMode()
+        await forcedCaptureReadsNoBodies()
         await captureSurvivesHandlerReAdded()
         await firstEventIsPrompt()
         await burstIsStillBatched()
@@ -115,6 +116,37 @@ struct DevCaptureCheck {
         await loaded.load("<script>console.log('after')</script>", in: view)
         let after = await wait(for: "after", seconds: 1)
         precondition(!after, "the next document is not captured")
+    }
+
+    /// A debugger client's capture reads no bodies, Developer Mode's does: the same fetch has none in the one and its body
+    /// in the other, and Developer Mode turned on while a client is attached brings bodies to the next document.
+    @MainActor static func forcedCaptureReadsNoBodies() async {
+        _ = NSApplication.shared
+        let capture = DevCapture()
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let controller = view.configuration.userContentController
+        let feed = Feed(capture)
+        controller.add(feed, name: DevCaptureScript.handlerName)
+        let loaded = Loaded()
+        view.navigationDelegate = loaded
+        // The row once the fetch has ended, and a body had time to follow in a later batch.
+        func fetched(_ text: String) async -> DevNetworkEntry? {
+            await loaded.load("<script>fetch('data:text/plain,\(text)').then(r => r.text())</script>", in: view)
+            let deadline = Date() + 3
+            while Date() < deadline, capture.network.items.last(where: { $0.url.hasSuffix(text) })?.state != .done {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            try? await Task.sleep(for: .milliseconds(600))
+            return capture.network.items.last { $0.url.hasSuffix(text) && $0.state == .done }
+        }
+        DevCaptureScript.setForced(true, in: view)
+        let quiet = await fetched("quiet")
+        precondition(quiet != nil && quiet?.responseBody == nil, "a client's capture: \(String(describing: quiet?.responseBody))")
+        // What Developer Mode turned on does.
+        DevCaptureScript.setInstalled(true, in: controller)
+        precondition(controller.userScripts.filter { $0.source.hasPrefix(DevCaptureScript.marker) }.count == 1, "one capture script")
+        let shown = await fetched("shown")
+        precondition(shown?.responseBody == "shown", "Developer Mode's capture: \(String(describing: shown?.responseBody))")
     }
 
     /// A page Developer Mode captures already, or one a client detached from, still has the script when a client

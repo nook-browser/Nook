@@ -21,11 +21,12 @@ extension PageSession {
     }
 
     /// Developer Mode changed: script and handler on or off for every view, capture made or dropped. A capture a
-    /// debugger client forced stays.
+    /// debugger client forced stays, with bodies only while Developer Mode shows them.
     func setDeveloperMode(_ on: Bool) {
+        let bodies = on
         let on = on || captureForced
         for view in allViews {
-            DevCaptureScript.setInstalled(on, in: view.configuration.userContentController)
+            DevCaptureScript.setInstalled(on, bodies: bodies, in: view.configuration.userContentController)
             on ? attachDevCaptureHandler(to: view) : detachDevCaptureHandler(from: view)
         }
         if on, devCapture == nil, primaryWebView != nil { devCapture = DevCapture() }
@@ -39,7 +40,7 @@ extension PageSession {
         guard on || !developerModeOn else { return }
         for view in allViews {
             on ? attachDevCaptureHandler(to: view) : detachDevCaptureHandler(from: view)
-            DevCaptureScript.setForced(on, in: view)
+            DevCaptureScript.setForced(on, bodies: developerModeOn, in: view)
         }
         if !on { devCapture = nil }
     }
