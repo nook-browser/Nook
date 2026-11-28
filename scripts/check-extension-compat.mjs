@@ -42,9 +42,8 @@ const webkit = `
         nook.document = { url: 'webkit-extension://abc/' + request.args[0].url, documentId: 'doc-1' };
         return Promise.resolve({ result: null });
       }
-      if (key === 'offscreen.document') return Promise.resolve(nook.failDocument ? { error: 'offscreen.document failed' } : { result: nook.document });
+      if (key === 'offscreen.document') return Promise.resolve({ result: nook.document });
       if (key === 'offscreen.hasDocument') return Promise.resolve({ result: !!nook.document });
-      if (key === 'offscreen.closeDocument') { nook.document = null; return Promise.resolve({ result: null }); }
       if (key === 'offscreen.link') return Promise.resolve({ result: false });
       // Every open side panel of the extension. With panels set to null Nook fails the call.
       if (key === 'sidePanel.contexts' && nook.panels) return Promise.resolve({ result: nook.panels });
@@ -318,79 +317,57 @@ const own = load('chrome', 'extension', { permissions: ['offscreen', 'nativeMess
 assert.equal(JSON.stringify((await own.run('chrome.permissions.getAll()')).permissions), '["tabs","nativeMessaging"]');
 assert.ok(own.run('nook.requests.length === 0'));
 
-// windowlessSenderUnderChromeScheme (rulings R52, R58): a side panel's own address reaches a Chrome build under Chrome's
-// scheme, on a message and on a port; the offscreen document keeps WebKit's address in every sender; another address,
-// and a page in a window, keep theirs. The first event is decided without a round trip: before Nook has answered for an
-// address, only the page the manifest names for the side panel is renamed.
-const R52_SIDE = 'webkit-extension://abc/sidepanel.html?tabId=3', R52_OFF = 'webkit-extension://abc/off.html', R52_OTHER = 'webkit-extension://abc/other-panel.html';
-const r52Realm = (permissions, before = '') => {
-    const realm = load('chrome', 'extension', { permissions, globals: { EventTarget, MessageEvent, MessageChannel }, before: `
-      chrome.runtime.getManifest = () => ({ name: 'N', version: '1.2', permissions: PERMISSIONS, side_panel: { default_path: 'sidepanel.html' } });
-      ${before}` });
-    realm.run(`globalThis.urls = []; chrome.runtime.onMessage.addListener((m, sender) => { urls.push(sender.url + ' ' + sender.origin); });
-      chrome.runtime.onConnect.addListener(port => urls.push('port ' + port.sender.url + ' ' + port.sender.tab));`);
+// windowlessSenderUnderChromeScheme (rulings R52, R62): a side panel's own address reaches a Chrome build under Chrome's
+// scheme, on a message and on a port, from the first event: Nook marks the offscreen document's hidden tab pinned, and a
+// panel's not. The offscreen document keeps WebKit's address; another address, and a page in a window, keep theirs.
+// The realms have Claude's manifest shape: no side_panel key, the panel opened with a per-tab path.
+const R62_SIDE = 'webkit-extension://abc/sidepanel.html?tabId=3', R62_OFF = 'webkit-extension://abc/offscreen.html';
+const r62Realm = (permissions, before = '') => {
+    const realm = load('chrome', 'extension', { permissions, globals: { EventTarget, MessageEvent, MessageChannel }, before });
+    realm.run(`globalThis.urls = []; chrome.runtime.onMessage.addListener((m, sender) => { urls.push(sender.url + ' ' + sender.origin + ' tab:' + sender.tab); });
+      chrome.runtime.onConnect.addListener(port => urls.push('port ' + port.sender.url + ' tab:' + port.sender.tab));`);
     return realm;
 };
-// One windowless sender of each kind; answers what the listeners heard, one line each.
-const r52Senders = (realm, ...urls) => {
-    // With addresses given, one message from each and nothing else.
-    realm.context.SENDERS = urls.length ? urls : [R52_SIDE, R52_OFF + '#x', 'https://site.test/'];
-    realm.context.FULL = !urls.length;
-    realm.run(`{ const hidden = { id: 2, windowId: -1 };
-      for (const url of SENDERS) chrome.runtime.onMessage.fire('m', { url, origin: url.split('/').slice(0, 3).join('/'), tab: hidden }, () => {});
-      if (FULL) {
-        chrome.runtime.onMessage.fire('d', { url: 'webkit-extension://abc/popup.html', tab: { id: 1, windowId: 7 } }, () => {});
-        chrome.runtime.onConnect.fire({ name: 'cic-panel', sender: { url: '${R52_SIDE}', tab: hidden } });
-        chrome.runtime.onConnect.fire({ name: 'own', sender: { url: '${R52_OFF}', tab: hidden } });
-      } }`);
+// The tab WebKit gives a sender of each kind, as Nook's hidden tabs describe themselves.
+const r62Tab = pinned => `{ id: ${pinned ? 5 : 6}, windowId: -1, pinned: ${pinned} }`;
+const r62Send = (realm, kind) => {
+    const [url, tab] = kind === 'panel' ? [R62_SIDE, r62Tab(false)] : [R62_OFF, r62Tab(true)];
+    // As WebKit's port: its sender is a fresh copy on each read, and nothing assigned, deleted or defined replaces it.
+    realm.run(`{ const port = { name: '${kind}', closed: 0, disconnect() { if (this !== port) throw new TypeError('Illegal invocation'); this.closed++; } };
+        Object.defineProperty(port, 'sender', { get() { return { url: '${url}', origin: 'webkit-extension://abc', tab: ${tab} }; }, enumerable: true });
+        globalThis.lastPort = port;
+        chrome.runtime.onConnect.fire(port); }
+      chrome.runtime.onMessage.fire('m', { url: '${url}', origin: 'webkit-extension://abc', tab: ${tab} }, () => {});`);
     return realm.run('urls.splice(0)').join('\n');
 };
-const r52Renamed = ['chrome-extension://abc/sidepanel.html?tabId=3 chrome-extension://abc', R52_OFF + '#x webkit-extension://abc', 'https://site.test/ https://site.test',
-                    'webkit-extension://abc/popup.html undefined', 'port chrome-extension://abc/sidepanel.html?tabId=3 undefined', 'port ' + R52_OFF + ' undefined'].join('\n');
-const r52Settle = () => new Promise(done => setTimeout(done, 5));
-const r52Worker = `globalThis.registration = {}; globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };`;
-// A worker that starts on its panel's message: renamed at once. One that starts on the offscreen document's: kept, before
-// Nook's answer and after it.
-const r52Woken = r52Realm(['offscreen', 'sidePanel'], `${r52Worker} nook.document = { url: '${R52_OFF}', documentId: 'doc-1' };`);
-assert.equal(r52Senders(r52Woken), r52Renamed);
-await r52Settle();
-assert.equal(r52Senders(r52Woken), r52Renamed);
-// A panel on a page that is not the manifest's: kept until Nook has answered for it, renamed after.
-const r52Other = r52Realm(['offscreen', 'sidePanel'], `nook.document = { url: '${R52_OFF}', documentId: 'doc-1' };`);
-assert.equal(r52Senders(r52Other, R52_OTHER), R52_OTHER + ' webkit-extension://abc');
-await r52Settle();
-assert.equal(r52Senders(r52Other, R52_OTHER), 'chrome-extension://abc/other-panel.html chrome-extension://abc');
-// This realm's own create wins over an answer asked for before it: the document stays the offscreen one.
-const r52Creating = r52Realm(['offscreen', 'sidePanel'], r52Worker);
-r52Senders(r52Creating, R52_OTHER, R52_OFF);
-r52Creating.run(`chrome.offscreen.createDocument({ url: 'off.html', reasons: ['BLOBS'], justification: 'x' })`);
-await r52Settle();
-assert.equal(r52Senders(r52Creating), r52Renamed);
-// Its own close too: every windowless page is a side panel then.
-await r52Creating.run('chrome.offscreen.closeDocument()');
-assert.equal(r52Senders(r52Creating, R52_OFF), 'chrome-extension://abc/off.html chrome-extension://abc');
-// A document another realm made is learnt from Nook the first time its address comes.
-const r52Learning = r52Realm(['offscreen', 'sidePanel'], r52Worker);
-r52Senders(r52Learning, R52_SIDE);
-await r52Settle();
-r52Learning.run(`nook.document = { url: 'webkit-extension://abc/off2.html', documentId: 'doc-2' };`);
-assert.equal(r52Senders(r52Learning, 'webkit-extension://abc/off2.html'), 'webkit-extension://abc/off2.html webkit-extension://abc');
-await r52Settle();
-assert.equal(r52Senders(r52Learning, 'webkit-extension://abc/off2.html'), 'webkit-extension://abc/off2.html webkit-extension://abc');
-// A failed answer is no answer: the offscreen document is not renamed, and its address is asked about again.
-const r52Failing = r52Realm(['offscreen', 'sidePanel'], `${r52Worker} nook.failDocument = true; nook.document = { url: '${R52_OFF}', documentId: 'doc-1' };`);
-const r52Asks = () => r52Failing.run(`nook.requests.filter(r => r.endsWith('offscreen.document')).length`);
-assert.equal(r52Senders(r52Failing, R52_OFF), R52_OFF + ' webkit-extension://abc');
-await r52Settle();
-assert.equal(r52Senders(r52Failing, R52_OFF), R52_OFF + ' webkit-extension://abc');
-await r52Settle();
-assert.equal(r52Asks(), 2);
-r52Failing.run('nook.failDocument = false');
-r52Senders(r52Failing, R52_OFF, R52_OTHER);
-await r52Settle();
-assert.equal(r52Senders(r52Failing, R52_OFF, R52_OTHER), R52_OFF + ' webkit-extension://abc\nchrome-extension://abc/other-panel.html chrome-extension://abc');
-// Without the offscreen API every windowless page is a side panel, from the start.
-assert.equal(r52Senders(r52Realm(['sidePanel']), R52_OTHER), 'chrome-extension://abc/other-panel.html chrome-extension://abc');
+const r62Panel = 'port chrome-extension://abc/sidepanel.html?tabId=3 tab:undefined\nchrome-extension://abc/sidepanel.html?tabId=3 chrome-extension://abc tab:undefined';
+// The listener's port is the same object for every listener, and its methods act on WebKit's port.
+const r62Ports = r62Realm(['offscreen', 'sidePanel']);
+r62Ports.run(`globalThis.heardPorts = []; chrome.runtime.onConnect.addListener(p => heardPorts.push(p)); chrome.runtime.onConnect.addListener(p => heardPorts.push(p));`);
+r62Send(r62Ports, 'panel');
+assert.equal(r62Ports.run(`heardPorts[0] === heardPorts[1] && heardPorts[0].name === 'panel' && heardPorts[0].sender === heardPorts[0].sender`), true);
+r62Ports.run('heardPorts[0].disconnect()');
+assert.equal(r62Ports.run('lastPort.closed'), 1);
+const r62Off = `port ${R62_OFF} tab:undefined\n${R62_OFF} webkit-extension://abc tab:undefined`;
+const r62Worker = `globalThis.registration = {}; globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };`;
+// A worker that starts on its panel's port and message: renamed at once, and no question to Nook.
+const r62WokenByPanel = r62Realm(['offscreen', 'sidePanel'], r62Worker);
+assert.equal(r62Send(r62WokenByPanel, 'panel'), r62Panel);
+assert.equal(r62WokenByPanel.run(`nook.requests.filter(r => r.endsWith('offscreen.document')).length`), 0);
+// One that starts on the offscreen document's: kept.
+const r62WokenByOffscreen = r62Realm(['offscreen', 'sidePanel'], r62Worker);
+assert.equal(r62Send(r62WokenByOffscreen, 'offscreen'), r62Off);
+// Both kinds in one extension, in either order, and in a page of it.
+assert.equal(r62Send(r62WokenByOffscreen, 'panel'), r62Panel);
+assert.equal(r62Send(r62WokenByPanel, 'offscreen'), r62Off);
+const r62Page = r62Realm(['offscreen', 'sidePanel']);
+assert.equal(r62Send(r62Page, 'offscreen') + '\n' + r62Send(r62Page, 'panel'), r62Off + '\n' + r62Panel);
+// Another address and a page in a window keep theirs.
+r62Page.run(`chrome.runtime.onMessage.fire('m', { url: 'https://site.test/', origin: 'https://site.test', tab: ${r62Tab(false)} }, () => {});
+  chrome.runtime.onMessage.fire('m', { url: 'webkit-extension://abc/popup.html', tab: { id: 1, windowId: 7, pinned: false } }, () => {});`);
+assert.equal(r62Page.run(`urls.splice(0).join('\\n')`), 'https://site.test/ https://site.test tab:undefined\nwebkit-extension://abc/popup.html undefined tab:[object Object]');
+// An extension without the offscreen API has only panels among its windowless pages.
+assert.equal(r62Send(r62Realm(['sidePanel'], r62Worker), 'panel'), r62Panel);
 
 // webNavigation's two same-document events. Nook names the tab by address and place; the id comes from
 // WebKit's own tabs.onUpdated for the same change, whichever of the two arrives first.

@@ -622,7 +622,7 @@
       if (declared.indexOf(T.bridgedEvents[path]) >= 0) add(root, path, function () { return tabEvent(root, path); });
     });
     if (offscreen || panels) {
-      windowlessTabs(root, offscreen);
+      windowlessTabs(root);
       if (offscreen) { workerClients(root); workerLink(root); }
       add(root, 'runtime.getContexts', function () { return getContexts(root, offscreen, panels); });
     }
@@ -1273,22 +1273,24 @@
       return getCurrent.apply(tabs, args.concat(function (tab) { return cb.call(this, current(tab)); }));
     };
   }
-  // Which windowless page of the extension is its offscreen document (rulings R52, R58): `offscreenAt` is its address
-  // without the fragment, null for none, undefined while unknown. Nook's answer settles the address that asked for it;
-  // what this realm itself created or closed wins over an answer asked for before (`changes` counts those). A failed
-  // answer is no answer: that address is asked about again the next time it comes.
-  var withOffscreen = false, offscreenAt, settled = {}, asked = {}, changes = 0;
-  function withoutHash(url) { return String(url).split('#')[0]; }
-  function askOffscreen(address) {
-    if (asked[address]) return;
-    asked[address] = true;
-    var before = changes;
-    native('offscreen', 'document').then(function (doc) {
-      if (changes === before) offscreenAt = doc && doc.url ? withoutHash(doc.url) : null;
-      settled[address] = true;
-    }, function () { asked[address] = false; });
+  // One proxy per port, so that every listener gets the same object; its methods run on the port itself.
+  var proxies = typeof WeakMap === 'function' ? new WeakMap() : null;
+  function senderProxy(port, sender) {
+    var made = proxies && proxies.get(port);
+    if (made) return made;
+    var bound = {};
+    made = new Proxy(port, {
+      get: function (target, key) {
+        if (key === 'sender') return sender;
+        var value = target[key];
+        if (typeof value !== 'function') return value;
+        return bound[key] || (bound[key] = value.bind(target));
+      }
+    });
+    if (proxies) proxies.set(port, made);
+    return made;
   }
-  function windowlessTabs(root, offscreen) {
+  function windowlessTabs(root) {
     function dropping(position) {
       return function (f, args) { return windowless(args[position]) ? undefined : f.apply(this, args); };
     }
@@ -1301,40 +1303,11 @@
     // Chrome names those pages under its own scheme, and a build for Chrome may check that: Claude's worker takes its side
     // panel's ports and tool relay only from a sender with no tab under `chrome-extension://<id>/` (measured, Task 19).
     // Only a side panel's sender is renamed (ruling R52): the offscreen document keeps WebKit's address, as the worker's
-    // clients list it. The first event must be right without a round trip (ruling R58): before Nook has answered for an
-    // address, the page the manifest names for the side panel is one, and any other page keeps its address.
-    var own = g.location.protocol + '//' + g.location.host, chromeOwn = 'chrome-extension://' + root.runtime.id, panelPage = null;
-    try {
-      var declared = (root.runtime.getManifest().side_panel || {}).default_path;
-      if (typeof declared === 'string') panelPage = withoutHash(new URL(declared, own + '/').href).split('?')[0];
-    } catch (e) {}
-    if (offscreen) withOffscreen = true;
-    if (offscreen && root.offscreen && keep.indexOf(root.offscreen) < 0) {
-      var made = root.offscreen.createDocument, closed = root.offscreen.closeDocument;
-      keep.push(root.offscreen);
-      // Known from the call on: the document may message the worker while it loads, before the call resolves. A call
-      // that fails leaves nothing known.
-      root.offscreen.createDocument = function (parameters) {
-        try {
-          offscreenAt = withoutHash(new URL(parameters.url, g.location.href).href);
-          settled[offscreenAt] = true;
-          changes++;
-        } catch (e) {}
-        var out = made.apply(this, arguments);
-        if (out && typeof out.then === 'function') out.then(null, function () { offscreenAt = undefined; settled = {}; asked = {}; changes++; });
-        return out;
-      };
-      root.offscreen.closeDocument = function () { offscreenAt = null; changes++; return closed.apply(this, arguments); };
-    }
-    function sidePanel(url) {
-      if (!withOffscreen) return true;
-      var address = withoutHash(url);
-      if (settled[address] && offscreenAt !== undefined) return address !== offscreenAt;
-      askOffscreen(address);
-      return panelPage !== null && address.split('?')[0] === panelPage;
-    }
-    function asChrome(sender) {
-      if (IDENTITY === 'firefox' || typeof sender.url !== 'string' || sender.url.indexOf(own + '/') !== 0 || !sidePanel(sender.url)) return;
+    // clients list it. Nook marks the offscreen document's tab pinned and no side panel's, so the first event is decided
+    // from the tab it comes with (ruling R62).
+    var own = g.location.protocol + '//' + g.location.host, chromeOwn = 'chrome-extension://' + root.runtime.id;
+    function asChrome(sender, tab) {
+      if (IDENTITY === 'firefox' || tab.pinned === true || typeof sender.url !== 'string' || sender.url.indexOf(own + '/') !== 0) return;
       sender.url = chromeOwn + sender.url.slice(own.length);
       if (sender.origin === own) sender.origin = chromeOwn;
     }
@@ -1342,7 +1315,7 @@
       if (!sender || !windowless(sender.tab)) return sender;
       var plain = Object.assign({}, sender);
       delete plain.tab;
-      asChrome(plain);
+      asChrome(plain, sender.tab);
       return plain;
     }
     rewire(root.runtime.onMessage, function (f, args) { args[1] = withoutTab(args[1]); return f.apply(this, args); });
@@ -1351,7 +1324,12 @@
       // The link to the worker is the shim's own port.
       if (isLink(port)) return f.nookLink ? f.apply(this, args) : undefined;
       if (f.nookLink) return void closeUnheard(port);
-      try { if (port && windowless(port.sender && port.sender.tab)) { delete port.sender.tab; asChrome(port.sender); } } catch (e) {}
+      // WebKit's port gives a fresh `sender` on each read and keeps it whatever is assigned, deleted or defined
+      // (measured), so the extension's listener gets the port through a proxy whose `sender` has no tab.
+      try {
+        var sender = port && port.sender;
+        if (windowless(sender && sender.tab)) args[0] = senderProxy(port, withoutTab(sender));
+      } catch (e) {}
       return f.apply(this, args);
     });
   }

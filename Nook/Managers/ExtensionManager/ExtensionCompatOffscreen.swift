@@ -23,9 +23,14 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
         /// Names no page, so the debugger's probe never takes this tab for another.
         let id = UUID()
         let sawTab: (UUID, WKWebExtensionContext) -> Void
-        init(view: WKWebView, owner: String, sawTab: @escaping (UUID, WKWebExtensionContext) -> Void) {
+        /// The offscreen document's tab reports itself pinned, a side panel's does not: the shim tells the two apart by
+        /// `sender.tab.pinned`, which comes with each message and port and which no extension sees, since the shim
+        /// removes a windowless sender's tab (ruling R62).
+        let isOffscreenDocument: Bool
+        init(view: WKWebView, owner: String, isOffscreenDocument: Bool = false, sawTab: @escaping (UUID, WKWebExtensionContext) -> Void) {
             self.view = view
             self.owner = owner
+            self.isOffscreenDocument = isOffscreenDocument
             self.sawTab = sawTab
         }
         private func mine(_ context: WKWebExtensionContext) -> WKWebView? { context.uniqueIdentifier == owner ? view : nil }
@@ -34,6 +39,7 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
         func url(for context: WKWebExtensionContext) -> URL? { mine(context)?.url }
         func isLoadingComplete(for context: WKWebExtensionContext) -> Bool { view?.isLoading == false }
         func isSelected(for context: WKWebExtensionContext) -> Bool { false }
+        func isPinned(for context: WKWebExtensionContext) -> Bool { isOffscreenDocument }
         func zoomFactor(for context: WKWebExtensionContext) -> Double {
             sawTab(id, context)
             return Double(view?.pageZoom ?? 1)
@@ -52,7 +58,7 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
         init(view: WKWebView, url: URL, context: WKWebExtensionContext, sawTab: @escaping (UUID, WKWebExtensionContext) -> Void) {
             self.view = view
             self.url = url
-            self.tab = HiddenTab(view: view, owner: context.uniqueIdentifier, sawTab: sawTab)
+            self.tab = HiddenTab(view: view, owner: context.uniqueIdentifier, isOffscreenDocument: true, sawTab: sawTab)
             self.context = context
         }
     }
