@@ -639,6 +639,46 @@ struct DebuggerProtocolCheck {
             let done = await js("return String(\(did))", web) as? String
             precondition(done == expected, "\(code) did \(did) = \(done ?? "nil"), not \(expected)")
         }
+        // Ruling R55: where the tokens cannot know what JavaScript reads, the code stays unrewritten, so a token read wrong
+        // costs the answer and never changes what the code does. The reviewer's six inputs first, the endless one last.
+        for (code, did, expected) in [
+            ("await 1; window.w = 0; while (w < 3) <!-- c\n  w++", "w", "3"),
+            ("await 1; window.w = 0; while (w < 3)\n--> c\n  w++", "w", "3"),
+            ("await 1; calls.length = 0; for (const i of [1,2]) <!-- c\n  g(i)", "calls", "g1,g2"),
+            ("await 1; calls.length = 0; for (const i of [1,2])\n-->\n  g(i)", "calls", "g1,g2"),
+            ("await 1; calls.length = 0; if (false) /[//]/\n+ g(1)", "calls", ""),
+            // A lone \r ends a `//` comment, and the tokens would not know it: unrewritten (rule 7).
+            ("await 1; calls.length = 0; debugger // n\r y\n(4)", "calls", "y4"),
+            ("await 1; window.m = 1 // n\r m = 2\nm", "m", "2"),
+            ("await 1; window.w = 0; while (w < 3) /[//]/\n- w++", "w", "3"),
+        ] {
+            r = await evaluate(code)
+            let done = await js("return String(\(did))", web) as? String
+            precondition(done == expected && r["value"] == nil, "\(code) did \(did) = \(done ?? "nil"), not \(expected); answered \(r)")
+        }
+        // The join's control: after `...` the tokens read the regular expression as division and its `<!--` as a comment,
+        // so the join fails for the wrong reason. The `;` text fails too, and the statement is not split at that break.
+        r = await evaluate("await 1; window.x = [.../<!--/.source]\n/* c\n */\n+ g(3)")
+        let joined = await js("return typeof x", web) as? String
+        precondition(joined == "string", "a statement was split where its tokens were wrong: x is \(joined ?? "nil"), answered \(r)")
+        // One case per rule: what each answers, through or not at all.
+        for (code, expected) in [
+            ("await 1; window.m = 1 <!-- m = 2\nm", "1"),                    // `<!--` anywhere: a comment
+            ("await 1; window.m = 3\n--> m = 4\nm", "3"),                  // `-->` first on its line: a comment
+            ("await 1; window.m = 0\n/* c */ --> m = 5\nm + 1", "undefined"), // `-->` after a comment: unrewritten
+            ("await 1; window.m = 0; if (true) /\\)/.test(')') && (m = 8)\nm", "8"), // `/` after a head's `)`: a regular expression
+            ("await 1; window.x = {a: 1}\n/ 2\nx", "undefined"),            // `/` after `}`: unrewritten
+            ("await 1; window.o = {in: 4, return: 6}; o.in / 2 + 1. / 2 + o.return / 3", "4.5"), // after `.` and after a name: division
+            ("await 1; window.of = 4; of / 2", "undefined"),                 // `/` after `of`, a name here: unrewritten
+            ("await 1; window.x = 'a\\\nb'; x.length", "2"),               // a string's line continuation is no line break
+            // Plausible code keeps its answer: coordinates arithmetic, and a comment after the closing brace.
+            ("await 1; window.r = {left: 10, right: 30, top: 4, bottom: 8}; (r.left + r.right) / 2 + ',' + (r.top + r.bottom) / 2", "20,6"),
+            ("await 1; { 9 } // done", "9"),
+        ] {
+            r = await evaluate(code)
+            let answer = r["value"].map { "\($0)" } ?? "undefined"
+            precondition(answer == expected, "\(code) answered \(answer), not \(expected)")
+        }
         // Still answered: the next line's statement after a block, and after a name that is a keyword elsewhere.
         for (code, expected) in [("await 1; window.x = {do: 1}; x.do\n7", 7), ("await 1; window.x = {for(a){ return a }}; x.for(1)\n7", 7),
                                  ("await 1; if (true) /\\)/.test('x')\n7", 7), ("await 1; function f8() { return 8 }\nf8()", 8),

@@ -474,12 +474,20 @@ enum DebuggerProtocol {
         if (!parses(code)) return null;
         // The tokens, enough to pair braces: comments, and what strings, templates and regular expressions hold, are
         // skipped. A block is bare when its `{` starts a statement (first, or after `;`, `{` or `}`) or follows a label.
-        // shortcut: a `/` after `)` or `}` is read as division; a regular expression there may leave the code unrewritten.
-        const tokens = [], open = [], word = /[\w$\u0080-\uffff]/;
-        const regexAfter = /^(return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await)$/;
+        // Ruling R55: the rewrite fails closed. A token read wrong may cost the answer, never change what the code does,
+        // so wherever the tokens cannot know what JavaScript reads, the code stays unrewritten: a lone `\r`, U+2028 or
+        // U+2029 (they end a `//` comment); a `-->` after a comment on its line; a `/` after `}` (block or object), or after
+        // `of`, `yield` or `await` (each a name somewhere: `await` in a nested function that is not async); a string or
+        // regular expression that meets a line break. A `/` after `)` opens a regular expression only after the head of
+        // `if`, `while`, `for` or `with`; after `.` it divides. shortcut: after the spread `...` a `/` opens a regular
+        // expression and is read as division; the join test's control below keeps such code doing what it does.
+        if (/\r(?!\n)|[\u2028\u2029]/.test(code)) return code;
+        const tokens = [], open = [], parens = [], word = /[\w$\u0080-\uffff]/;
+        const regexAfter = /^(return|typeof|instanceof|in|new|delete|void|throw|case|do|else|extends)$/;
         const starts = t => !t || t.text === ';' || t.text === '{' || t.text === '}';
         let i = 0, from = 0;
-        const push = (text, kind, bare) => tokens.push({ text, kind, bare, start: from, end: i });
+        const push = (text, kind, bare, extra) => tokens.push({ text, kind, bare, start: from, end: i, ...extra });
+        const lineEnd = () => { const n = code.indexOf('\n', i); i = n < 0 ? code.length : n; };
         // A template's text up to its end or its next `${`.
         const template = () => {
           for (; i < code.length; i++) {
@@ -493,18 +501,29 @@ enum DebuggerProtocol {
           const c = code[i], t = tokens[tokens.length - 1];
           from = i;
           if (/\s/.test(c)) i++;
-          else if (c === '/' && code[i + 1] === '/') { const n = code.indexOf('\n', i); i = n < 0 ? code.length : n; }
+          // Annex B's HTML-like comments: `<!--` anywhere a token starts, `-->` first on its line.
+          else if ((c === '/' && code[i + 1] === '/') || code.startsWith('<!--', i)) lineEnd();
+          else if (code.startsWith('-->', i) && (!t || t.end <= code.lastIndexOf('\n', i - 1) + 1)) {
+            if (!/^\s*$/.test(code.slice(code.lastIndexOf('\n', i - 1) + 1, i))) return code;
+            lineEnd();
+          }
           else if (c === '/' && code[i + 1] === '*') { const n = code.indexOf('*/', i + 2); if (n < 0) return code; i = n + 2; }
           else if (c === '"' || c === "'") {
-            for (i++; i < code.length && code[i] !== c; i++) if (code[i] === '\\') i++;
+            for (i++; i < code.length && code[i] !== c; i++) {
+              if (code[i] === '\n') return code;
+              if (code[i] === '\\') { i++; if (code[i] === '\r' && code[i + 1] === '\n') i++; }
+            }
             if (i++ >= code.length) return code;
             push(c, 'value');
           } else if (c === '`') { i++; if (!template()) return code; }
-          else if (c === '/' && (!t || (t.kind === 'punct' && !')]}'.includes(t.text) && t.text !== '++' && t.text !== '--')
-                                 || (t.kind === 'word' && regexAfter.test(t.text)))) {
+          else if (c === '/' && t && (t.text === '}' || (t.kind === 'word' && !t.name && /^(of|yield|await)$/.test(t.text)))) return code;
+          else if (c === '/' && (!t || (t.kind === 'punct' && !']}.'.includes(t.text) && t.text !== '++' && t.text !== '--' && (t.text !== ')' || t.head))
+                                 || (t.kind === 'word' && !t.name && regexAfter.test(t.text)))) {
             let inClass = false;
             for (i++; i < code.length && (inClass || code[i] !== '/'); i++) {
-              if (code[i] === '\\') i++; else if (code[i] === '[') inClass = true; else if (code[i] === ']') inClass = false;
+              if (code[i] === '\n') return code;
+              if (code[i] === '\\') { i++; if (code[i] === '\n') return code; }
+              else if (code[i] === '[') inClass = true; else if (code[i] === ']') inClass = false;
             }
             if (i++ >= code.length) return code;
             while (i < code.length && word.test(code[i])) i++;
@@ -512,7 +531,19 @@ enum DebuggerProtocol {
           } else if (word.test(c)) {
             const start = i;
             while (i < code.length && word.test(code[i])) i++;
-            push(code.slice(start, i), 'word');
+            // After `.` or `?.` a word is a property name, never a keyword.
+            push(code.slice(start, i), 'word', undefined, { name: !!t && t.text === '.' });
+          } else if (c === '(') {
+            // A head's `(`: of `if`, `while`, `for`, `for await` or `with`, each a keyword here.
+            const before = tokens[tokens.length - 2];
+            parens.push(!!t && t.kind === 'word' && !t.name && (/^(if|while|for|with)$/.test(t.text)
+                        || (t.text === 'await' && !!before && before.text === 'for' && !before.name)));
+            i++;
+            push('(', 'punct');
+          } else if (c === ')') {
+            if (!parens.length) return code;
+            i++;
+            push(')', 'punct', undefined, { head: parens.pop() });
           } else if (c === '{') {
             const before = tokens[tokens.length - 2], third = tokens[tokens.length - 3];
             open.push(starts(t) || (t.text === ':' && !!before && before.kind === 'word' && starts(third)));
@@ -523,10 +554,10 @@ enum DebuggerProtocol {
             const bare = open.pop();
             i++;
             if (bare === null) { if (!template()) return code; } else push('}', 'punct', bare);
-          } else if ((c === '+' || c === '-') && code[i + 1] === c) { i += 2; push(c + c, 'punct'); }
+          } else if ((c === '+' || c === '-' || c === '<') && code[i + 1] === c) { i += 2; push(c + c, 'punct'); }
           else { i++; push(c, 'punct'); }
         }
-        if (open.length) return code;
+        if (open.length || parens.length) return code;
         // The tail: `;`, `break label` and the braces of bare blocks. The last expression statement ends before it.
         let k = tokens.length;
         for (;;) {
@@ -548,10 +579,13 @@ enum DebuggerProtocol {
           if (next && next.start < s) continue;
           // Ruling R54: a line break ends a statement only where JavaScript inserted a semicolon, that is, where the code no
           // longer parses with the break joined to the line above. Otherwise the statement goes on across it (a continuation
-          // line, a call on the next line, a body without braces): the candidate is refused, and the search ends there.
+          // line, a call on the next line, a body without braces): the candidate is refused, and the search ends there if
+          // it has kept one. R55's control: an explicit `;` there must parse. Tokens that end inside a comment or a regular
+          // expression they did not see swallow either character alike, and such a candidate never passes.
           if (code[s - 1] === '\n' && j >= 0) {
-            tries--;
-            if (parses(code.slice(0, tokens[j].end) + ' ' + code.slice(next ? next.start : s))) { if (best) break; continue; }
+            tries -= 2;
+            const above = code.slice(0, tokens[j].end), below = code.slice(next ? next.start : s);
+            if (parses(above + ' ' + below) || !parses(above + ';' + below)) { if (best) break; continue; }
           }
           tries--;
           const statement = code.slice(s, end);
