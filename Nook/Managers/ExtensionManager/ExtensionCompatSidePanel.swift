@@ -91,6 +91,17 @@ final class ExtensionCompatSidePanel: ExtensionCompatAPI {
         return (state, inside.isNull ? CGRect(origin: bounds.origin, size: .zero) : inside)
     }
 
+    /// The query of the frame host's wrapper page: the address and the frame's attributes, each a parameter. A `+` is
+    /// encoded, since the page reads its query with `URLSearchParams`, which takes a bare `+` for a space.
+    nonisolated static func hostedFrameQuery(_ address: URL, attributes: [String: Any]) -> String? {
+        var components = URLComponents()
+        components.queryItems = [URLQueryItem(name: "src", value: address.absoluteString)]
+            + ["allow", "sandbox", "referrerpolicy", "name"].compactMap { key in
+                (attributes[key] as? String).flatMap { $0.utf16.count <= 4096 ? URLQueryItem(name: key, value: $0) : nil }
+            }
+        return components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+    }
+
     // MARK: - ExtensionCompatAPI
 
     func call(_ method: String, _ arguments: [Any], from context: WKWebExtensionContext,

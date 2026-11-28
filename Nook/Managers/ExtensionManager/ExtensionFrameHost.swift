@@ -224,10 +224,7 @@ final class ExtensionFrameHost {
                   var components = URLComponents(url: companion.baseURL.appendingPathComponent(ExtensionFrameHost.wrapperFile),
                                                  resolvingAgainstBaseURL: false)
             else { return nil }
-            components.queryItems = [URLQueryItem(name: "src", value: address.absoluteString)]
-                + ["allow", "sandbox", "referrerpolicy", "name"].compactMap { key in
-                    (attributes[key] as? String).map { URLQueryItem(name: key, value: $0) }
-                }
+            components.percentEncodedQuery = ExtensionCompatSidePanel.hostedFrameQuery(address, attributes: attributes)
             guard let wrapper = components.url else { return nil }
             // Handlers are keyed by name, so the view gets a controller of its own, as the panel's does.
             configuration.userContentController = WKUserContentController()

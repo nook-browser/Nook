@@ -62,6 +62,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesMirror()
         siteCookiesNeverFromPrivate()
         hostedFrameBoxRefusesWhatIsNoRectangle()
+        hostedFrameQueryEncodesPlus()
         print("ExtensionCompatBridgeCheck passed")
     }
 
@@ -1984,5 +1985,23 @@ struct ExtensionCompatBridgeCheck {
         precondition(P.hostedFrameBox(good, in: bounds, scale: .nan, flipped: true) == nil)
         // Gone needs no box.
         precondition(box(["state": "gone"])?.state == "gone")
+    }
+
+    /// hostedFrameQueryEncodesPlus: the wrapper page reads its query with URLSearchParams, where a bare `+` is a space; each
+    /// value comes back as given, `+`, `&`, `=` and `#` included, and an attribute of another kind or too long is left out.
+    @MainActor
+    static func hostedFrameQueryEncodesPlus() {
+        let address = URL(string: "https://claude.ai/cic/new?q=a+b&x=1#top")!
+        guard let query = ExtensionCompatSidePanel.hostedFrameQuery(address, attributes: [
+            "allow": "clipboard-read; microphone", "name": "a+b=c&d", "sandbox": 42, "referrerpolicy": String(repeating: "x", count: 5000),
+        ]) else { preconditionFailure("no query") }
+        precondition(!query.contains("+"), query)
+        // As URLSearchParams reads it: '+' is a space, then percent-decoding.
+        var read: [String: String] = [:]
+        for pair in query.split(separator: "&") {
+            let parts = pair.split(separator: "=", maxSplits: 1).map { $0.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? "" }
+            read[parts[0]] = parts.count > 1 ? parts[1] : ""
+        }
+        precondition(read == ["src": address.absoluteString, "allow": "clipboard-read; microphone", "name": "a+b=c&d"], "\(read)")
     }
 }
