@@ -59,10 +59,11 @@ enum ExtensionCompatSiteCookies {
         return hosts.contains { name == $0.host || ($0.subdomains && name.hasSuffix("." + $0.host)) }
     }
 
-    /// Whether `origin` is one a page of `hosts` has: https, as the patterns they come from, with no path, query, fragment
-    /// or user.
+    /// Whether `origin` is one a page of `hosts` has: https on its own port, as the patterns they come from, with no path,
+    /// query, fragment or user. Another port is another origin, which may be another server.
     nonisolated static func isSiteOrigin(_ origin: String, _ hosts: [(host: String, subdomains: Bool)]) -> Bool {
-        guard let url = URL(string: origin), url.scheme?.lowercased() == "https", let host = url.host else { return false }
+        guard let url = URL(string: origin), url.scheme?.lowercased() == "https", let host = url.host, (url.port ?? 443) == 443
+        else { return false }
         return covers(host, hosts) && url.path.isEmpty && url.query == nil && url.fragment == nil && url.user == nil
     }
 

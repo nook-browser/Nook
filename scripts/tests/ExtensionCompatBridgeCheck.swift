@@ -2413,6 +2413,7 @@ struct ExtensionCompatBridgeCheck {
         }
         for origin in ["http://claude.ai", "http://a.example.com", "https://evil.ai", "https://claude.ai.evil.com", "https://claude.ai/x",
                        "https://claude.ai?q", "https://claude.ai#x", "https://u@claude.ai", "https://u:p@claude.ai", "webkit-extension://claude.ai",
+                       "https://claude.ai:8443", "https://a.example.com:444",
                        "chrome-extension://abc", "null", ""] {
             precondition(!ExtensionCompatSiteCookies.isSiteOrigin(origin, hosts), origin)
         }
