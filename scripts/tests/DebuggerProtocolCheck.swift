@@ -726,7 +726,7 @@ struct DebuggerProtocolCheck {
             ("await 1; calls.length = 0; for (const i of [1,2]) <!-- c\n  g(i)", "calls", "g1,g2"),
             ("await 1; calls.length = 0; for (const i of [1,2])\n-->\n  g(i)", "calls", "g1,g2"),
             ("await 1; calls.length = 0; if (false) /[//]/\n+ g(1)", "calls", ""),
-            // A lone \r ends a `//` comment, and the tokens would not know it: unrewritten (rule 7).
+            // A lone \r ends a `//` comment, and the tokens would not know it: unrewritten.
             ("await 1; calls.length = 0; debugger // n\r y\n(4)", "calls", "y4"),
             ("await 1; window.m = 1 // n\r m = 2\nm", "m", "2"),
             ("await 1; window.w = 0; while (w < 3) /[//]/\n- w++", "w", "3"),
@@ -745,7 +745,7 @@ struct DebuggerProtocolCheck {
         // A `/` after a prefix `++` or `--` opens a regular expression the tokens read as division, and the `/` after
         // `1.5.in` divides where they read a regular expression: either way they run out of step there.
         for (code, did, expected, value) in [
-            // Template text the tokens take for code (N1, N2, P1): the parses refuse a candidate inside it.
+            // Template text the tokens take for code: the parses refuse a candidate inside it.
             ("await 1; calls.length = 0; window.x = ++/`/.lastIndex; window.s = `a;g(1) // `", "calls + '|' + s", "|a;g(1) // ", "a;g(1) // "),
             ("await 1; calls.length = 0; window.x = 1. in /`/; window.s = `a;g(1) // `", "calls + '|' + s", "|a;g(1) // ", "=a;g(1) // "), // `.` ends `1.`
             ("await 1; calls.length = 0; window.x = typeof\u{a0}/`/; window.s = `a;g(1) // `", "calls + '|' + s", "|a;g(1) // ", "=a;g(1) // "), // U+00A0 parts words
@@ -753,14 +753,14 @@ struct DebuggerProtocolCheck {
              "|a;g(1) } } // ", "a;g(1) } } // "),
             ("await 1; calls.length = 0; class C { #if(a) { return a } v() { return this.#if(4) / 2 } }; new C().v()", "calls", "", "=2"), // `#if` no head
             ("await 1; calls.length = 0; window.w = 0; window.x = ++/`/.lastIndex; while (w++ < 3) // `;\n{ g(w) }", "calls", "g1,g2,g3", "5"), // `break;`
-            // A declaration behind or holding a comment (N3, P3), or behind U+00A0: never wrapped, it stays hoisted or bound.
+            // A declaration behind or holding a comment, or behind U+00A0: never wrapped, it stays hoisted or bound.
             ("await 1; calls.length = 0; f(); <!-- c\nfunction f() { g(1) }", "calls", "g1", "undefined"),
             ("await 1; calls.length = 0; f(); async /* c */ function f() { g(1) }", "calls", "g1", "undefined"),
             ("await 1; calls.length = 0; let /* c */ [a] = [g(1)]", "calls", "g1", "undefined"),
             ("await 1; calls.length = 0; f(); function\u{a0}f() { g(1) }", "calls", "g1", "undefined"),
             // Behind a `;` the tokens take for a comment's text, the next statement's `function` is hidden from them too.
             ("await 1; calls.length = 0; f0(); window.x = ++/\\//.lastIndex;function\nf0() { g(1) }", "calls", "g1", "undefined"),
-            // A name written with an escape (P2): `return` after the space cannot join it.
+            // A name written with an escape: `return` after the space cannot join it.
             ("await 1; calls.length = 0; var abc = 5, abreturn = v => 7, c = 1; window.x = g(a\\u{62}c)", "calls", "g5", "5"),
             // The join's control: the gap the tokens skip after `--/` holds code, so `;` in the break fails too.
             ("await 1; calls.length = 0; window.x = --/\\//.lastIndex; g\n\n(4)", "calls", "g4", "5"),

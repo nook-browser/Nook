@@ -338,143 +338,143 @@ assert.ok(own.run('nook.requests.length === 0'));
 // scheme, on a message and on a port, from the first event: Nook marks the offscreen document's hidden tab pinned, and a
 // panel's not. The offscreen document keeps WebKit's address; another address, and a page in a window, keep theirs.
 // The realms have Claude's manifest shape: no side_panel key, the panel opened with a per-tab path.
-const R62_SIDE = 'webkit-extension://abc/sidepanel.html?tabId=3', R62_OFF = 'webkit-extension://abc/offscreen.html';
-const r62Realm = (permissions, before = '') => {
+const PANEL_URL = 'webkit-extension://abc/sidepanel.html?tabId=3', OFFSCREEN_URL = 'webkit-extension://abc/offscreen.html';
+const windowlessRealm = (permissions, before = '') => {
     const realm = load('chrome', 'extension', { permissions, globals: { EventTarget, MessageEvent, MessageChannel }, before });
     realm.run(`globalThis.urls = []; chrome.runtime.onMessage.addListener((m, sender) => { urls.push(sender.url + ' ' + sender.origin + ' tab:' + sender.tab); });
       chrome.runtime.onConnect.addListener(port => urls.push('port ' + port.sender.url + ' tab:' + port.sender.tab));`);
     return realm;
 };
 // The tab WebKit gives a sender of each kind, as Nook's hidden tabs describe themselves.
-const r62Tab = pinned => `{ id: ${pinned ? 5 : 6}, windowId: -1, pinned: ${pinned} }`;
-const r62Send = (realm, kind) => {
-    const [url, tab] = kind === 'panel' ? [R62_SIDE, r62Tab(false)] : [R62_OFF, r62Tab(true)];
+const windowlessTab = pinned => `{ id: ${pinned ? 5 : 6}, windowId: -1, pinned: ${pinned} }`;
+const windowlessSend = (realm, kind) => {
+    const [url, tab] = kind === 'panel' ? [PANEL_URL, windowlessTab(false)] : [OFFSCREEN_URL, windowlessTab(true)];
     realm.run(`chrome.runtime.onConnect.fireEach(() => webkitPort('${kind}', '${url}', ${tab}));
       chrome.runtime.onMessage.fire('m', { url: '${url}', origin: 'webkit-extension://abc', tab: ${tab} }, () => {});`);
     return realm.run('urls.splice(0)').join('\n');
 };
-const r62Panel = 'port chrome-extension://abc/sidepanel.html?tabId=3 tab:undefined\nchrome-extension://abc/sidepanel.html?tabId=3 chrome-extension://abc tab:undefined';
+const panelSenders = 'port chrome-extension://abc/sidepanel.html?tabId=3 tab:undefined\nchrome-extension://abc/sidepanel.html?tabId=3 chrome-extension://abc tab:undefined';
 // WebKit gives each listener a port of its own, so each gets a proxy of its own, whose methods act on its own port.
-const r62Ports = r62Realm(['offscreen', 'sidePanel']);
-r62Ports.run(`globalThis.heardPorts = []; chrome.runtime.onConnect.addListener(p => heardPorts.push(p)); chrome.runtime.onConnect.addListener(p => heardPorts.push(p));`);
-r62Send(r62Ports, 'panel');
-assert.equal(r62Ports.run(`heardPorts[0] !== heardPorts[1] && heardPorts.every(p => p.name === 'panel' && p.sender === p.sender && p.sender.tab === undefined)`), true);
-r62Ports.run('heardPorts[0].disconnect()');
-assert.equal(r62Ports.run('webkitPorts.slice(-2).map(p => p.closed).join()'), '1,0');
+const portsRealm = windowlessRealm(['offscreen', 'sidePanel']);
+portsRealm.run(`globalThis.heardPorts = []; chrome.runtime.onConnect.addListener(p => heardPorts.push(p)); chrome.runtime.onConnect.addListener(p => heardPorts.push(p));`);
+windowlessSend(portsRealm, 'panel');
+assert.equal(portsRealm.run(`heardPorts[0] !== heardPorts[1] && heardPorts.every(p => p.name === 'panel' && p.sender === p.sender && p.sender.tab === undefined)`), true);
+portsRealm.run('heardPorts[0].disconnect()');
+assert.equal(portsRealm.run('webkitPorts.slice(-2).map(p => p.closed).join()'), '1,0');
 // sidePanelPortIsOneObject: through the port onConnect gave, onMessage and onDisconnect listeners get that
 // same port, whose sender is renamed and has no tab; removeListener and hasListener find the functions the extension
 // passed; a listener added twice reaches WebKit's event as the same function twice; a set keyed by the port empties when
 // it disconnects. WebKit passes its own port to these listeners (lastPort here).
-const r65 = r62Realm(['offscreen', 'sidePanel']);
-r65.run(`globalThis.r65 = { got: [], ports: new Set() };
+const onePort = windowlessRealm(['offscreen', 'sidePanel']);
+onePort.run(`globalThis.onePort = { got: [], ports: new Set() };
   chrome.runtime.onConnect.addListener(p => {
-    r65.port = p; r65.ports.add(p);
-    r65.a = (m, q) => r65.got.push('a ' + m + ' ' + (q === p) + ' ' + q.sender.url + ' ' + q.sender.tab);
-    r65.b = (m, q) => r65.got.push('b ' + m + ' ' + (q === p));
-    p.onMessage.addListener(r65.a);
-    p.onMessage.addListener(r65.b);
-    p.onDisconnect.addListener(q => { r65.got.push('gone ' + (q === p) + ' ' + q.sender.url); r65.ports.delete(q); });
+    onePort.port = p; onePort.ports.add(p);
+    onePort.a = (m, q) => onePort.got.push('a ' + m + ' ' + (q === p) + ' ' + q.sender.url + ' ' + q.sender.tab);
+    onePort.b = (m, q) => onePort.got.push('b ' + m + ' ' + (q === p));
+    p.onMessage.addListener(onePort.a);
+    p.onMessage.addListener(onePort.b);
+    p.onDisconnect.addListener(q => { onePort.got.push('gone ' + (q === p) + ' ' + q.sender.url); onePort.ports.delete(q); });
   });`);
-r62Send(r65, 'panel');
-r65.run(`lastPort.onMessage.fire('one', lastPort)`);
-assert.equal(r65.run(`r65.got.splice(0).join('|')`), 'a one true chrome-extension://abc/sidepanel.html?tabId=3 undefined|b one true');
-assert.equal(r65.run(`r65.port.onMessage.hasListener(r65.a) + ' ' + r65.port.onMessage.hasListener(() => {})`), 'true false');
-r65.run(`r65.port.onMessage.removeListener(r65.a)`);
-assert.equal(r65.run(`r65.port.onMessage.hasListener(r65.a) + ' ' + r65.port.onMessage.hasListener(r65.b)`), 'false true');
-r65.run(`lastPort.onMessage.fire('two', lastPort)`);
-assert.equal(r65.run(`r65.got.splice(0).join('|')`), 'b two true');
+windowlessSend(onePort, 'panel');
+onePort.run(`lastPort.onMessage.fire('one', lastPort)`);
+assert.equal(onePort.run(`onePort.got.splice(0).join('|')`), 'a one true chrome-extension://abc/sidepanel.html?tabId=3 undefined|b one true');
+assert.equal(onePort.run(`onePort.port.onMessage.hasListener(onePort.a) + ' ' + onePort.port.onMessage.hasListener(() => {})`), 'true false');
+onePort.run(`onePort.port.onMessage.removeListener(onePort.a)`);
+assert.equal(onePort.run(`onePort.port.onMessage.hasListener(onePort.a) + ' ' + onePort.port.onMessage.hasListener(onePort.b)`), 'false true');
+onePort.run(`lastPort.onMessage.fire('two', lastPort)`);
+assert.equal(onePort.run(`onePort.got.splice(0).join('|')`), 'b two true');
 // Added again, it reaches WebKit's event as the same function, which keeps it once.
-r65.run(`r65.port.onMessage.addListener(r65.b)`);
-assert.equal(r65.run(`lastPort.onMessage.count()`), 1);
-r65.run(`lastPort.onDisconnect.fire(lastPort)`);
-assert.equal(r65.run(`r65.got.splice(0).join('|') + ' ' + r65.ports.size`), 'gone true chrome-extension://abc/sidepanel.html?tabId=3 0');
+onePort.run(`onePort.port.onMessage.addListener(onePort.b)`);
+assert.equal(onePort.run(`lastPort.onMessage.count()`), 1);
+onePort.run(`lastPort.onDisconnect.fire(lastPort)`);
+assert.equal(onePort.run(`onePort.got.splice(0).join('|') + ' ' + onePort.ports.size`), 'gone true chrome-extension://abc/sidepanel.html?tabId=3 0');
 // Anything but a function reaches WebKit's event as given, for WebKit to refuse; members read through.
-r65.run(`r65.port.onMessage.addListener('not a function')`);
-assert.equal(r65.run(`lastPort.onMessage.count() + ' ' + lastPort.onMessage.hasListener('not a function')`), '2 true');
+onePort.run(`onePort.port.onMessage.addListener('not a function')`);
+assert.equal(onePort.run(`lastPort.onMessage.count() + ' ' + lastPort.onMessage.hasListener('not a function')`), '2 true');
 // The port's events have WebKit's members and no other, and reflection reads what the port answers.
-assert.equal(r65.run(`r65.port.name + ' ' + ['onMessage', 'onDisconnect'].map(e => ['addListener', 'hasListener', 'removeListener', 'hasListeners'].map(k => typeof r65.port[e][k])).join()`),
+assert.equal(onePort.run(`onePort.port.name + ' ' + ['onMessage', 'onDisconnect'].map(e => ['addListener', 'hasListener', 'removeListener', 'hasListeners'].map(k => typeof onePort.port[e][k])).join()`),
              'panel function,function,function,undefined,function,function,function,undefined');
-assert.equal(r65.run(`['sender', 'onMessage', 'onDisconnect'].map(k => Object.getOwnPropertyDescriptor(r65.port, k).value === r65.port[k]).join()`), 'true,true,true');
-assert.equal(r65.run(`Object.getOwnPropertyDescriptor(r65.port, 'sender').value.url + ' ' + Object.getOwnPropertyDescriptor(r65.port, 'name').value`),
+assert.equal(onePort.run(`['sender', 'onMessage', 'onDisconnect'].map(k => Object.getOwnPropertyDescriptor(onePort.port, k).value === onePort.port[k]).join()`), 'true,true,true');
+assert.equal(onePort.run(`Object.getOwnPropertyDescriptor(onePort.port, 'sender').value.url + ' ' + Object.getOwnPropertyDescriptor(onePort.port, 'name').value`),
              'chrome-extension://abc/sidepanel.html?tabId=3 panel');
-// sidePanelPortsEndWithTheirTab (finding E29): WebKit tells neither end of a port that the other went. When Nook ends a
+// sidePanelPortsEndWithTheirTab: WebKit tells neither end of a port that the other went. When Nook ends a
 // side panel's or the offscreen document's tab, every port that came from it disconnects at this end: its onDisconnect
 // listeners fire once, with the port, and its postMessage then throws as a disconnected port's does. A port the extension
 // disconnected itself fires nothing, there as in Chrome; WebKit's own event, should it come, fires nothing twice; a port
 // of another tab, or of a tab in a window, is left as it is. The extension never hears of the windowless tab itself.
-const e29 = r62Realm(['offscreen', 'sidePanel']);
-e29.run(`globalThis.e29 = { got: [], ports: {} };
-  chrome.tabs.onRemoved.addListener(id => e29.got.push('extension heard tab ' + id));
+const tabPorts = windowlessRealm(['offscreen', 'sidePanel']);
+tabPorts.run(`globalThis.tabPorts = { got: [], ports: {} };
+  chrome.tabs.onRemoved.addListener(id => tabPorts.got.push('extension heard tab ' + id));
   chrome.runtime.onConnect.addListener(p => {
-    e29.ports[p.name] = p;
-    p.onDisconnect.addListener(q => e29.got.push('gone ' + p.name + ' ' + (q === p)));
-    p.onDisconnect.addListener(q => e29.got.push('also ' + p.name));
+    tabPorts.ports[p.name] = p;
+    p.onDisconnect.addListener(q => tabPorts.got.push('gone ' + p.name + ' ' + (q === p)));
+    p.onDisconnect.addListener(q => tabPorts.got.push('also ' + p.name));
   });`);
-const e29Open = (name, tab, url = R62_SIDE) => e29.run(`chrome.runtime.onConnect.fireEach(() => webkitPort('${name}', '${url}', ${tab})); webkitPorts.slice(-1)[0]`);
-const e29Gone = (id, windowId = -1) => { e29.run(`chrome.tabs.onRemoved.fire(${id}, { windowId: ${windowId}, isWindowClosing: false })`); return e29.run(`e29.got.splice(0).join('|')`); };
+const openPort = (name, tab, url = PANEL_URL) => tabPorts.run(`chrome.runtime.onConnect.fireEach(() => webkitPort('${name}', '${url}', ${tab})); webkitPorts.slice(-1)[0]`);
+const removeTab = (id, windowId = -1) => { tabPorts.run(`chrome.tabs.onRemoved.fire(${id}, { windowId: ${windowId}, isWindowClosing: false })`); return tabPorts.run(`tabPorts.got.splice(0).join('|')`); };
 // The shim listens for tabs only once such a port came: an extension that never has one is not woken by every tab.
-assert.equal(e29.run('chrome.tabs.onRemoved.count()'), 1);
-e29Open('panel', r62Tab(false));
-assert.equal(e29.run('chrome.tabs.onRemoved.count()'), 2);
-e29Open('self', r62Tab(false));
-e29Open('offscreen', r62Tab(true), R62_OFF);
-e29Open('other', '{ id: 8, windowId: -1, pinned: false }');
-const e29Window = e29Open('window', '{ id: 1, windowId: 7, pinned: false }', 'webkit-extension://abc/tab.html');
-e29.run(`e29.ports.self.disconnect()`);
-assert.equal(e29.run(`e29.got.splice(0).join('|')`), '');
-assert.equal(e29Gone(6), 'gone panel true|also panel');
-assert.match(e29.run(`try { e29.ports.panel.postMessage('x'); 'posted'; } catch (e) { e.message; }`), /The port is disconnected\.$/);
-e29.run(`e29.ports.other.postMessage('still')`);
-assert.equal(e29Gone(6) + e29.run(`webkitPorts.filter(p => p.name === 'panel').map(p => (p.onDisconnect.fire(p), p.closed)).join()`) + e29.run(`e29.got.join('|')`), '1,1');
-assert.equal(e29Gone(5), 'gone offscreen true|also offscreen');
-assert.equal(e29Gone(1, 7) + ' ' + e29Window.closed, 'extension heard tab 1 0');
-assert.equal(e29Gone(8), 'gone other true|also other');
-const r62Off = `port ${R62_OFF} tab:undefined\n${R62_OFF} webkit-extension://abc tab:undefined`;
-const r62Worker = `globalThis.registration = {}; globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };`;
+assert.equal(tabPorts.run('chrome.tabs.onRemoved.count()'), 1);
+openPort('panel', windowlessTab(false));
+assert.equal(tabPorts.run('chrome.tabs.onRemoved.count()'), 2);
+openPort('self', windowlessTab(false));
+openPort('offscreen', windowlessTab(true), OFFSCREEN_URL);
+openPort('other', '{ id: 8, windowId: -1, pinned: false }');
+const windowPort = openPort('window', '{ id: 1, windowId: 7, pinned: false }', 'webkit-extension://abc/tab.html');
+tabPorts.run(`tabPorts.ports.self.disconnect()`);
+assert.equal(tabPorts.run(`tabPorts.got.splice(0).join('|')`), '');
+assert.equal(removeTab(6), 'gone panel true|also panel');
+assert.match(tabPorts.run(`try { tabPorts.ports.panel.postMessage('x'); 'posted'; } catch (e) { e.message; }`), /The port is disconnected\.$/);
+tabPorts.run(`tabPorts.ports.other.postMessage('still')`);
+assert.equal(removeTab(6) + tabPorts.run(`webkitPorts.filter(p => p.name === 'panel').map(p => (p.onDisconnect.fire(p), p.closed)).join()`) + tabPorts.run(`tabPorts.got.join('|')`), '1,1');
+assert.equal(removeTab(5), 'gone offscreen true|also offscreen');
+assert.equal(removeTab(1, 7) + ' ' + windowPort.closed, 'extension heard tab 1 0');
+assert.equal(removeTab(8), 'gone other true|also other');
+const offscreenSenders = `port ${OFFSCREEN_URL} tab:undefined\n${OFFSCREEN_URL} webkit-extension://abc tab:undefined`;
+const workerGlobals = `globalThis.registration = {}; globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };`;
 // A worker that starts on its panel's port and message: renamed at once, and no question to Nook.
-const r62WokenByPanel = r62Realm(['offscreen', 'sidePanel'], r62Worker);
-assert.equal(r62Send(r62WokenByPanel, 'panel'), r62Panel);
-assert.equal(r62WokenByPanel.run(`nook.requests.filter(r => r.endsWith('offscreen.document')).length`), 0);
+const wokenByPanel = windowlessRealm(['offscreen', 'sidePanel'], workerGlobals);
+assert.equal(windowlessSend(wokenByPanel, 'panel'), panelSenders);
+assert.equal(wokenByPanel.run(`nook.requests.filter(r => r.endsWith('offscreen.document')).length`), 0);
 // One that starts on the offscreen document's: kept.
-const r62WokenByOffscreen = r62Realm(['offscreen', 'sidePanel'], r62Worker);
-assert.equal(r62Send(r62WokenByOffscreen, 'offscreen'), r62Off);
+const wokenByOffscreen = windowlessRealm(['offscreen', 'sidePanel'], workerGlobals);
+assert.equal(windowlessSend(wokenByOffscreen, 'offscreen'), offscreenSenders);
 // Both kinds in one extension, in either order, and in a page of it.
-assert.equal(r62Send(r62WokenByOffscreen, 'panel'), r62Panel);
-assert.equal(r62Send(r62WokenByPanel, 'offscreen'), r62Off);
-const r62Page = r62Realm(['offscreen', 'sidePanel']);
-assert.equal(r62Send(r62Page, 'offscreen') + '\n' + r62Send(r62Page, 'panel'), r62Off + '\n' + r62Panel);
+assert.equal(windowlessSend(wokenByOffscreen, 'panel'), panelSenders);
+assert.equal(windowlessSend(wokenByPanel, 'offscreen'), offscreenSenders);
+const pageRealm = windowlessRealm(['offscreen', 'sidePanel']);
+assert.equal(windowlessSend(pageRealm, 'offscreen') + '\n' + windowlessSend(pageRealm, 'panel'), offscreenSenders + '\n' + panelSenders);
 // Another address and a page in a window keep theirs.
-r62Page.run(`chrome.runtime.onMessage.fire('m', { url: 'https://site.test/', origin: 'https://site.test', tab: ${r62Tab(false)} }, () => {});
+pageRealm.run(`chrome.runtime.onMessage.fire('m', { url: 'https://site.test/', origin: 'https://site.test', tab: ${windowlessTab(false)} }, () => {});
   chrome.runtime.onMessage.fire('m', { url: 'webkit-extension://abc/popup.html', tab: { id: 1, windowId: 7, pinned: false } }, () => {});`);
-assert.equal(r62Page.run(`urls.splice(0).join('\\n')`), 'https://site.test/ https://site.test tab:undefined\nwebkit-extension://abc/popup.html undefined tab:[object Object]');
+assert.equal(pageRealm.run(`urls.splice(0).join('\\n')`), 'https://site.test/ https://site.test tab:undefined\nwebkit-extension://abc/popup.html undefined tab:[object Object]');
 // An extension without the offscreen API has only panels among its windowless pages.
-assert.equal(r62Send(r62Realm(['sidePanel'], r62Worker), 'panel'), r62Panel);
+assert.equal(windowlessSend(windowlessRealm(['sidePanel'], workerGlobals), 'panel'), panelSenders);
 
 // contentScriptForExtensionPagesRefused: a script registered for extension pages, under either
 // scheme WebKit's patterns take for them, is refused in Chrome's words, in either form of the call, and WebKit never sees
 // it; any other script goes through.
-const r63 = load('chrome', 'extension', { permissions: ['scripting'] });
-await assert.rejects(r63.run(`chrome.scripting.registerContentScripts([{ id: 'ok', matches: ['https://example.com/*'], js: ['a.js'] }, { id: 'x', matches: ['https://a.test/*', 'chrome-extension://*/*'], js: ['a.js'] }])`),
+const scriptRealm = load('chrome', 'extension', { permissions: ['scripting'] });
+await assert.rejects(scriptRealm.run(`chrome.scripting.registerContentScripts([{ id: 'ok', matches: ['https://example.com/*'], js: ['a.js'] }, { id: 'x', matches: ['https://a.test/*', 'chrome-extension://*/*'], js: ['a.js'] }])`),
                      { message: "Script with ID 'x' has invalid value for matches[1]: Invalid scheme." });
-await assert.rejects(r63.run(`chrome.scripting.registerContentScripts([{ id: 'w', matches: ['webkit-extension://*/*'], js: ['a.js'], world: 'MAIN' }])`),
+await assert.rejects(scriptRealm.run(`chrome.scripting.registerContentScripts([{ id: 'w', matches: ['webkit-extension://*/*'], js: ['a.js'], world: 'MAIN' }])`),
                      { message: "Script with ID 'w' has invalid value for matches[0]: Invalid scheme." });
-await assert.rejects(r63.run(`chrome.scripting.registerContentScripts([{ id: 'v', matches: ['https://a.test/*'], excludeMatches: ['https://b.test/*', 'Webkit-Extension://abc/*'], js: ['a.js'] }])`),
+await assert.rejects(scriptRealm.run(`chrome.scripting.registerContentScripts([{ id: 'v', matches: ['https://a.test/*'], excludeMatches: ['https://b.test/*', 'Webkit-Extension://abc/*'], js: ['a.js'] }])`),
                      { message: "Script with ID 'v' has invalid value for exclude_matches[1]: Invalid scheme." });
-assert.equal(await r63.run(`new Promise(done => chrome.scripting.registerContentScripts([{ id: 'y', matches: ['https://a.test/*'], excludeMatches: ['CHROME-EXTENSION://abc/*'], js: ['a.js'] }], () => done(chrome.runtime.lastError.message)))`),
+assert.equal(await scriptRealm.run(`new Promise(done => chrome.scripting.registerContentScripts([{ id: 'y', matches: ['https://a.test/*'], excludeMatches: ['CHROME-EXTENSION://abc/*'], js: ['a.js'] }], () => done(chrome.runtime.lastError.message)))`),
              "Invalid call to runtime.sendNativeMessage(). Script with ID 'y' has invalid value for exclude_matches[0]: Invalid scheme.");
-assert.equal(r63.run('chrome.scripting.registered'), undefined);
+assert.equal(scriptRealm.run('chrome.scripting.registered'), undefined);
 // Only a pattern that starts with such a scheme names one.
-await r63.run(`chrome.scripting.registerContentScripts([{ id: 'fine', matches: ['https://example.com/*', 'https://a.test/webkit-extension:x'], js: ['a.js'] }])`);
-assert.equal(r63.run('chrome.scripting.registered[0].id'), 'fine');
+await scriptRealm.run(`chrome.scripting.registerContentScripts([{ id: 'fine', matches: ['https://example.com/*', 'https://a.test/webkit-extension:x'], js: ['a.js'] }])`);
+assert.equal(scriptRealm.run('chrome.scripting.registered[0].id'), 'fine');
 // Such an origin is refused as Chrome refuses it (read in Chrome for Testing 157, where request says so once it has a
 // gesture), naming the first one, in either form of the call; any other origin is WebKit's to answer.
 for (const [call, origins, named] of [['contains', ['https://a.test/*', 'chrome-extension://*/*'], 'chrome-extension://*/*'],
     ['request', ['Chrome-Extension://abc/*'], 'Chrome-Extension://abc/*'], ['remove', ['webkit-extension://*/*', 'chrome-extension://*/*'], 'webkit-extension://*/*']]) {
-  await assert.rejects(r63.run(`chrome.permissions.${call}({ origins: ${JSON.stringify(origins)} })`), { message: `Invalid value for origin pattern ${named}: Invalid scheme.` });
+  await assert.rejects(scriptRealm.run(`chrome.permissions.${call}({ origins: ${JSON.stringify(origins)} })`), { message: `Invalid value for origin pattern ${named}: Invalid scheme.` });
 }
-assert.equal(await r63.run(`new Promise(done => chrome.permissions.contains({ origins: ['webkit-extension://abc/*'] }, v => done(v + ' ' + chrome.runtime.lastError.message)))`),
+assert.equal(await scriptRealm.run(`new Promise(done => chrome.permissions.contains({ origins: ['webkit-extension://abc/*'] }, v => done(v + ' ' + chrome.runtime.lastError.message)))`),
              'undefined Invalid call to runtime.sendNativeMessage(). Invalid value for origin pattern webkit-extension://abc/*: Invalid scheme.');
-assert.equal(await r63.run(`chrome.permissions.contains({ origins: ['https://a.test/*', 'https://a.test/chrome-extension:x'] })`), true);
+assert.equal(await scriptRealm.run(`chrome.permissions.contains({ origins: ['https://a.test/*', 'https://a.test/chrome-extension:x'] })`), true);
 
 // webNavigation's two same-document events. Nook names the tab by address and place; the id comes from
 // WebKit's own tabs.onUpdated for the same change, whichever of the two arrives first.
