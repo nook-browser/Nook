@@ -76,6 +76,8 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesStartCleanOnAMove()
         siteCookiesHoldDuringARunningPass()
         siteCookiesPrivateHoldStartsEmpty()
+        siteCookiesHoldReleasedBeforeItsPass()
+        siteCookiesPrivateHoldDuringARunningPass()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameQueueIsBounded()
@@ -2711,6 +2713,65 @@ struct ExtensionCompatBridgeCheck {
         precondition(P.hostedFrameBox(good, in: bounds, scale: .nan, flipped: true) == nil)
         // Gone needs no box.
         precondition(box(["state": "gone"])?.state == "gone")
+    }
+
+    /// siteCookiesHoldReleasedBeforeItsPass: a private window's hold released before its pass ran asks for no clean start:
+    /// back on the store the copy last read, what the site changed or added in the copy stays.
+    @MainActor
+    static func siteCookiesHoldReleasedBeforeItsPass() {
+        let a = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "a"), in: a)
+        setSiteCookie(siteCookie("elsewhere", "x", domain: ".example.com"), in: target)
+        let mirror = siteMirror(into: target, defaults: UserDefaults(suiteName: "nook-site-cookies-released-\(UUID().uuidString)")!)
+        func settled() -> [String: String] {
+            var current: Bool?
+            mirror.whenCurrent(within: .seconds(10)) { current = $0 }
+            spin(10) { current != nil }
+            precondition(current == true, "the copy was not current within 10 s")
+            return siteCookies(in: target).mapValues(\.value)
+        }
+        mirror.follow(a, isPrivate: false)
+        var values = settled()
+        precondition(values == ["elsewhere": "x", "session": "a"], "A: \(values)")
+        setSiteCookie(siteCookie("session", "mine"), in: target)
+        setSiteCookie(siteCookie("framed", "f"), in: target)
+        // A private window's panel opens and closes, and A is in front again, all before the hold's pass starts.
+        mirror.hold(nil, isPrivate: true)
+        mirror.release()
+        mirror.follow(a, isPrivate: false)
+        values = settled()
+        precondition(values == ["elsewhere": "x", "session": "mine", "framed": "f"], "a released hold cleaned: \(values)")
+        mirror.follow(nil, isPrivate: false)
+        spin(1) { false }
+    }
+
+    /// siteCookiesPrivateHoldDuringARunningPass: a private window's hold that comes while a pass runs, with no move (the
+    /// mirror read no store before either), still empties the copy: the running pass decided before the hold, so the next
+    /// one cleans, and `whenCurrent` answers after it. Here the hold comes as the running pass logs what it took out.
+    @MainActor
+    static func siteCookiesPrivateHoldDuringARunningPass() {
+        let target = WKWebsiteDataStore.nonPersistent()
+        let defaults = UserDefaults(suiteName: "nook-site-cookies-running-private-\(UUID().uuidString)")!
+        // What a last launch wrote and is still in the copy: the first pass, with no source, takes it out and logs that.
+        setSiteCookie(siteCookie("old", "o"), in: target)
+        defaults.set(["old\t.claude.ai\t/"], forKey: "mirror")
+        setSiteCookie(siteCookie("framed", "f"), in: target)
+        setSiteCookie(siteCookie("elsewhere", "x", domain: ".example.com"), in: target)
+        var hook: (() -> Void)?
+        let mirror = ExtensionCompatSiteCookies.Mirror(into: target.httpCookieStore, defaults: defaults, key: "mirror", log: { _ in hook?() })
+        mirror.hosts = [("claude.ai", true)]
+        mirror.hasAccess = { _ in true }
+        var seen: [String]?
+        hook = { [weak mirror] in
+            hook = nil
+            mirror?.hold(nil, isPrivate: true)
+            mirror?.whenCurrent(within: .seconds(5)) { _ in target.httpCookieStore.getAllCookies { seen = $0.map(\.name) } }
+        }
+        mirror.sync(after: .zero)
+        spin(10) { seen != nil }
+        precondition(hook == nil && seen == ["elsewhere"], "a private window's page would load with \(seen ?? [])")
+        mirror.release()
+        spin(1) { false }
     }
 
     /// hostedFrameQueueIsBounded: before the wrapper page is ready, at most 16 messages wait for the hosted frame, and at

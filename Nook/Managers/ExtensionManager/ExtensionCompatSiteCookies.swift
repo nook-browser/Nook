@@ -173,8 +173,10 @@ enum ExtensionCompatSiteCookies {
             }
         }
 
+        /// A hold's clean start that no pass has made yet goes with it: the copy stays what it was for whatever comes next.
         func release() {
             isHeld = false
+            cleanNext = false
         }
 
         /// Whether a hold keeps the copy on a profile's store, so a panel of the extension shows that profile's session.
