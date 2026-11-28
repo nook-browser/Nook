@@ -598,7 +598,8 @@ enum DebuggerProtocol {
           while (j >= 0 && tokens[j].end > s) j--;
           const next = tokens[j + 1], after = tokens[j + 2];
           // Inside a token (a template's text, a string's line continuation), or behind a `;`, `{` or `}` the tokens take
-          // for a comment's text: not tried (where that is right, the `break;` probe below refuses it too).
+          // for a comment's text: not tried. Where that is right, the `break;` probe below refuses it too; where the tokens
+          // are wrong and the `;` is code, the statement after it may open with a declaration they cannot see.
           if ((next && next.start < s) || (s > 0 && code[s - 1] !== '\n' && (j < 0 || tokens[j].end !== s))) continue;
           // After a line break, joined with a space the code must no longer parse: the statement above ends at the break
           // (Ruling R54). With `;` in the break it must parse: the gap the tokens skipped held no code (R55's control).
