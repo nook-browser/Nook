@@ -62,12 +62,14 @@ extension ExtensionManager {
             let panels = ExtensionSidePanelHost.shared.panels.filter { $0.set == self?.setID && $0.extensionID == context.uniqueIdentifier }
             return (offscreen?.view(for: context).map { [$0] } ?? []) + panels.map(\.view)
         }
-        // The file joins Nook's own downloads, quarantined as they are.
+        // The file joins Nook's own downloads, quarantined as they are, under the profile a sign-in would use and with its
+        // privacy: the bridge knows the extension, not which of its pages asked. No profile known is private, as for a page.
         downloads.saved = { [weak self] file, source, size in
             DownloadManager.setQuarantineAttribute(on: file)
+            let profile = self?.authFlowSpace()?.profile
             DownloadManager.shared.listCompletedFile(
                 file, size: size, originalURL: source ?? file, from: nil,
-                origin: DownloadOrigin(isPrivate: false, profileID: self?.authFlowSpace()?.profile.id, pageTitle: nil))
+                origin: DownloadOrigin(isPrivate: profile?.isEphemeral != false, profileID: profile?.id, pageTitle: nil))
         }
         compatBridge.register(downloads)
 
