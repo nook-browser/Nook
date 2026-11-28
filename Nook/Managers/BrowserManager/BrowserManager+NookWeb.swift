@@ -358,6 +358,8 @@ extension BrowserManager: AlertPresenter {
         openPanel.title = "Choose File"
         openPanel.prompt = "Choose"
         DispatchQueue.main.async {
+            // Asked again: the view may have moved to a driven page's panel since.
+            guard webView.canShowDialogs else { return completion(nil) }
             let finish: (NSApplication.ModalResponse) -> Void = { response in
                 completion(response == .OK ? openPanel.urls : nil)
             }
