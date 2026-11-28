@@ -248,13 +248,11 @@ extension ExtensionManager {
         let front = browserManager.windowRegistry?.mostRecentRegularWindow
         let window = ((front.map { [$0] } ?? []) + browserManager.tabs.regularWindows)
             .first { $0.spaceID != nil && registry.setID(for: $0) == setID }
-        // Read only when no window answers: the saved records are the launch's, before any window exists.
-        let saved = {
-            browserManager.tabs.device.windows.compactMap(\.spaceID)
+        // `??` reads the saved records only when no window answers: they are the launch's, before any window exists.
+        let space = window?.spaceID
+            ?? browserManager.tabs.device.windows.compactMap(\.spaceID)
                 .first { browserManager.tabs.tree.space($0) != nil && registry.setID(forSpace: $0) == setID }
-        }
-        let space = window?.spaceID ?? saved() ?? browserManager.tabs.orderedSpaces
-            .first { !$0.isAgent && registry.setID(forSpace: $0.id) == setID }?.id
+            ?? browserManager.tabs.orderedSpaces.first { !$0.isAgent && registry.setID(forSpace: $0.id) == setID }?.id
         return space.flatMap { browserManager.tabs.profile(forSpace: $0) }.map { ($0, window) }
     }
 
