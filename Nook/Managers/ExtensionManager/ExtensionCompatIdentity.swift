@@ -20,7 +20,7 @@ final class ExtensionCompatIdentity: ExtensionCompatAPI {
     var present: ((_ url: URL, _ redirected: @escaping (URL) -> Bool, _ closed: @escaping () -> Void) -> (() -> Void)?)?
     /// A web view in no window, with the cookies of the space in front, for a flow without the person.
     var hiddenView: (() -> WKWebView?)?
-    /// Told, for the debug log, what a flow without the person did: addresses without their query, cookie names only.
+    /// Told, for the debug log, what a flow without the person did: addresses without their query, cookie counts only.
     var log: ((String) -> Void)?
 
     private final class Flow {
