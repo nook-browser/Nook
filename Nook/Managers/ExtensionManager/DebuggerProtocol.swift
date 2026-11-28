@@ -119,7 +119,10 @@ enum DebuggerProtocol {
             configuration.rect = rect
             // In points; the image comes back at the backing scale, as Chrome's at devicePixelRatio,
             // which pinch magnification leaves alone.
-            configuration.snapshotWidth = NSNumber(value: rect.width / view.magnification * number(clip["scale"] ?? 1))
+            // ponytail: clip.scale is held to 0.1...2, so no capture is more than twice the view's pixels each way; widen the
+            // top if a client needs a larger image.
+            let clipScale = min(max(number(clip["scale"] ?? 1), 0.1), 2)
+            configuration.snapshotWidth = NSNumber(value: rect.width / view.magnification * clipScale)
         }
         let image = try await view.takeSnapshot(configuration: configuration)
         let jpeg = params["format"] as? String == "jpeg"

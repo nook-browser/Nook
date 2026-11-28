@@ -545,6 +545,13 @@ struct DebuggerProtocolCheck {
         let edge = image(await cdp("Page.captureScreenshot", [
             "format": "png", "clip": ["x": 640 - 50, "y": 420, "width": 100, "height": 50, "scale": 1]], web))
         precondition(abs(Double(edge.pixelsWide) - 50 * ratio) <= 1, "edge clip is \(edge.pixelsWide) px wide")
+        // clip.scale is held to a sane range: a negative one is the least, a huge one the most.
+        for (scale, kept) in [(-1.0, 0.1), (50.0, 2.0)] {
+            let scaled = image(await cdp("Page.captureScreenshot", [
+                "format": "png", "clip": ["x": 320, "y": 470, "width": 100, "height": 50, "scale": scale]], web))
+            precondition(abs(Double(scaled.pixelsWide) - 100 * ratio * kept) <= 1,
+                         "clip.scale \(scale) gave \(scaled.pixelsWide) px, expected \(100 * ratio * kept)")
+        }
 
         let jpeg = await cdp("Page.captureScreenshot", ["format": "jpeg", "quality": 50], web)
         precondition(Data(base64Encoded: jpeg["data"] as! String)!.starts(with: [0xFF, 0xD8]), "not a JPEG")
