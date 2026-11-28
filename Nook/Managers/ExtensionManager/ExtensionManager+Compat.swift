@@ -75,7 +75,9 @@ extension ExtensionManager {
 
         // The panel docks in the browser window in front, as Chrome's does. Its sites' cookies keep its window's profile,
         // and its page loads only once the copy holds them, or none in a private window: a page keeps a session it saw
-        // once. A copy not current within 5 s (its cookie stores do not answer) closes the panel; opening it again retries.
+        // once. A copy not current within 5 s (its cookie stores do not answer) closes a panel whose window reads nothing,
+        // which may still hold a profile's session, and opening it again retries; any other panel loads its page anyway,
+        // its copy that profile's at worst a moment old: a panel that closes by itself is worse than a late page.
         // A private window's panel is refused while another window's panel holds a profile's session: one copy serves both.
         compatSidePanel.present = { [weak self] url, context, tab, closed in
             guard let self else { return nil }
@@ -85,14 +87,21 @@ extension ExtensionManager {
                 self?.followSiteCookieSource()
             }, ready: { [weak self] window, load in
                 self?.followSiteCookieSource()
-                guard let self, let mirror = self.siteCookieMirrors[id] else { return load(true) }
-                if self.siteCookieSource(of: window).readsNothing, mirror.isHeldOnStore {
+                guard let self, let mirror = self.siteCookieMirrors[id] else { _ = load(true); return }
+                let readsNothing = self.siteCookieSource(of: window).readsNothing
+                if readsNothing, mirror.isHeldOnStore {
                     Self.logger.error("\(id, privacy: .public) side panel not opened in a private window: another window's panel holds its site's session")
-                    return load(false)
+                    _ = load(false)
+                    return
                 }
                 mirror.whenCurrent(within: .seconds(5)) { current in
-                    if !current { Self.logger.error("\(id, privacy: .public) side panel closed: its site cookies were not current after 5 s") }
-                    load(current)
+                    // A panel already gone: nothing to do, nothing to say.
+                    guard load(current || !readsNothing), !current else { return }
+                    if readsNothing {
+                        Self.logger.error("\(id, privacy: .public) side panel closed: its site cookie copy was not emptied within 5 s")
+                    } else {
+                        Self.logger.error("\(id, privacy: .public) side panel loaded with its site cookie copy not yet current after 5 s")
+                    }
                 }
             })
         }
