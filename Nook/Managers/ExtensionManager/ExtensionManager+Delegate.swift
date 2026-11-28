@@ -356,9 +356,11 @@ extension ExtensionManager {
     }
 
     /// A tab opened behind the one in front loads now, as in Chrome: until it does, it reports itself loaded while
-    /// scripts and frames cannot reach it.
+    /// scripts and frames cannot reach it. It loads as background warming does, so it counts as just used within the
+    /// loaded-tab budget.
     private func loadAtOnce(_ itemID: UUID) {
-        browserManagerRef?.tabs.ensureSession(for: itemID)?.loadWebViewIfNeeded()
+        guard let bm = browserManagerRef, let session = bm.tabs.ensureSession(for: itemID) else { return }
+        bm.compositorManager.load(session)
     }
 
     /// Opens one tab for an extension. When the URL is one of its own pages, `PageSession` builds
