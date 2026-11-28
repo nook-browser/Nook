@@ -136,8 +136,12 @@ final class AuthenticationManager: NSObject {
         let known = (isPrivate ? privateCertificateExceptions[key] : nil) ?? persisted?[key]
         if known == fingerprint { return completion(true) }
 
-        // Same rule as credential prompts: no alert over a page for another host's resource, nor over one nobody sees.
-        guard Self.isPageHost(space.host, of: tab), tab.activeWebView.canShowDialogs else { return completion(false) }
+        // Same rule as credential prompts: no alert over a page for another host's resource, nor over one nobody sees: a
+        // driven page's off-screen panel, or a view in no window whose tab no window shows, as an extension's background
+        // tab. A tab a window shows asks even while its view is not in that window yet.
+        guard Self.isPageHost(space.host, of: tab), tab.activeWebView.canShowDialogs,
+              tab.activeWebView.window != nil || browserManager?.tabs.isVisibleInAnyWindow(tab.itemID) == true
+        else { return completion(false) }
 
         let pendingKey = "\(key) \(fingerprint) \(isPrivate)"
         if pendingCertificateDecisions[pendingKey] != nil {
