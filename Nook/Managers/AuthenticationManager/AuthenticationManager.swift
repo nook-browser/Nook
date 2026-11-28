@@ -136,8 +136,8 @@ final class AuthenticationManager: NSObject {
         let known = (isPrivate ? privateCertificateExceptions[key] : nil) ?? persisted?[key]
         if known == fingerprint { return completion(true) }
 
-        // Same rule as credential prompts: no alert over a page for another host's resource.
-        guard Self.isPageHost(space.host, of: tab) else { return completion(false) }
+        // Same rule as credential prompts: no alert over a page for another host's resource, nor over one nobody sees.
+        guard Self.isPageHost(space.host, of: tab), tab.activeWebView.canShowDialogs else { return completion(false) }
 
         let pendingKey = "\(key) \(fingerprint) \(isPrivate)"
         if pendingCertificateDecisions[pendingKey] != nil {

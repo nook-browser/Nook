@@ -294,7 +294,7 @@ extension BrowserManager: AlertPresenter {
     ) {
         let alert = pageDialog(
             host: host, fallbackTitle: "JavaScript Alert", message: message, suppressible: onSuppress != nil)
-        guard let window = webView.window else { return completion() }
+        guard webView.canShowDialogs, let window = webView.window else { return completion() }
         alert.beginSheetModal(for: window) { _ in
             if alert.suppressionButton?.state == .on { onSuppress?() }
             completion()
@@ -308,7 +308,7 @@ extension BrowserManager: AlertPresenter {
         let alert = pageDialog(
             host: host, fallbackTitle: "JavaScript Confirm", message: message, suppressible: onSuppress != nil)
         alert.addButton(withTitle: "Cancel")
-        guard let window = webView.window else { return completion(false) }
+        guard webView.canShowDialogs, let window = webView.window else { return completion(false) }
         alert.beginSheetModal(for: window) {
             if alert.suppressionButton?.state == .on { onSuppress?() }
             completion($0 == .alertFirstButtonReturn)
@@ -324,7 +324,7 @@ extension BrowserManager: AlertPresenter {
         alert.informativeText = detail
         alert.addButton(withTitle: allowTitle)
         alert.addButton(withTitle: denyTitle)
-        guard let window = webView.window else { return completion(false) }
+        guard webView.canShowDialogs, let window = webView.window else { return completion(false) }
         alert.beginSheetModal(for: window) { completion($0 == .alertFirstButtonReturn) }
     }
 
@@ -338,7 +338,7 @@ extension BrowserManager: AlertPresenter {
         let textField = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
         textField.stringValue = defaultText ?? ""
         alert.accessoryView = textField
-        guard let window = webView.window else { return completion(nil) }
+        guard webView.canShowDialogs, let window = webView.window else { return completion(nil) }
         alert.beginSheetModal(for: window) {
             if alert.suppressionButton?.state == .on { onSuppress?() }
             completion($0 == .alertFirstButtonReturn ? textField.stringValue : nil)
@@ -349,6 +349,7 @@ extension BrowserManager: AlertPresenter {
         allowsMultipleSelection: Bool, allowsDirectories: Bool, over webView: WKWebView,
         completion: @escaping ([URL]?) -> Void
     ) {
+        guard webView.canShowDialogs else { return completion(nil) }
         let openPanel = NSOpenPanel()
         openPanel.allowsMultipleSelection = allowsMultipleSelection
         openPanel.canChooseDirectories = allowsDirectories

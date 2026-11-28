@@ -40,6 +40,12 @@ extension BrowserManager {
     }
 }
 
+extension NSView {
+    /// False in a driven page's panel: that window is off screen and never key, so a sheet or panel begun there could
+    /// never be answered. Every presenter then answers at once, as it does for an agent page.
+    var canShowDialogs: Bool { !(window is DrivenPagePanel) }
+}
+
 /// A driven page's window while no browser window shows it: off screen, borderless, non-activating, never key or
 /// main, with the page its first responder. The panel DebuggerProtocolCheck measures. One per driven tab.
 final class DrivenPagePanel: NSPanel {
