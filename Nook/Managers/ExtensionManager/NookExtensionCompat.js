@@ -1332,22 +1332,31 @@
   }
   // One proxy per port object WebKit hands out, which is one per onConnect listener (measured): the same proxy in that
   // port's onMessage and onDisconnect (ruling R65). Its methods run on the port itself, and reflection reads what `get`
-  // answers.
-  var proxies = typeof WeakMap === 'function' ? new WeakMap() : null;
+  // answers. `ended` says how the port ended: 'self' when the extension disconnected it, which in Chrome fires nothing at
+  // that end and in WebKit fires its onDisconnect (measured, Task 20), so the shim keeps it quiet.
+  var proxies = new WeakMap();
   function senderProxy(port, sender) {
-    var made = proxies && proxies.get(port);
-    if (made) return made;
-    var bound = {}, events = {};
+    var known = proxies.get(port);
+    if (known) return known.proxy;
+    var bound = {}, events = {}, state = { ended: null };
+    function heard(through) {
+      if (state.ended === 'self' || through.heard) return false;
+      through.heard = true;
+      state.ended = state.ended || 'heard';
+      return true;
+    }
     function member(target, key) {
       if (key === 'sender') return sender;
-      if (key === 'onMessage' || key === 'onDisconnect') {
-        return events[key] || (events[key] = portEvent(target[key], key === 'onMessage' ? 1 : 0, function () { return made; }));
+      if (key === 'onMessage') return events[key] || (events[key] = portEvent(target[key], 1, function () { return made; }));
+      if (key === 'onDisconnect') return events[key] || (events[key] = portEvent(target[key], 0, function () { return made; }, heard));
+      if (key === 'disconnect') {
+        return bound[key] || (bound[key] = function () { state.ended = state.ended || 'self'; return target.disconnect.apply(target, arguments); });
       }
       var value = target[key];
       if (typeof value !== 'function') return value;
       return bound[key] || (bound[key] = value.bind(target));
     }
-    made = new Proxy(port, {
+    var made = new Proxy(port, {
       get: member,
       // WebKit's are configurable (measured), so another value may be reported.
       getOwnPropertyDescriptor: function (target, key) {
@@ -1356,13 +1365,13 @@
         return { value: member(target, key), writable: false, enumerable: d.enumerable, configurable: true };
       }
     });
-    if (proxies) proxies.set(port, made);
+    proxies.set(port, { proxy: made, state: state });
     return made;
   }
-  // WebKit's port event, whose listeners get `proxy()` at argument `position`. Each function the extension passes keeps
-  // one stand-in, so adding it twice reaches WebKit as adding it twice, and removeListener and hasListener find it. Its
-  // members are WebKit's: no hasListeners (measured).
-  function portEvent(event, position, proxy) {
+  // WebKit's port event, whose listeners get `proxy()` at argument `position`, and only when `gate`, if given, lets them.
+  // Each function the extension passes keeps one stand-in, so adding it twice reaches WebKit as adding it twice, and
+  // removeListener and hasListener find it. Its members are WebKit's: no hasListeners (measured).
+  function portEvent(event, position, proxy, gate) {
     var pairs = [];
     function standIn(f) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === f) return pairs[i][1]; return null; }
     return {
@@ -1371,6 +1380,7 @@
         var through = standIn(f);
         if (!through) {
           through = function () {
+            if (gate && !gate(through)) return undefined;
             var args = Array.prototype.slice.call(arguments);
             if (args.length > position) args[position] = proxy();
             return f.apply(this, args);
@@ -1389,10 +1399,34 @@
       hasListener: function (f) { var through = standIn(f); return through ? event.hasListener(through) : event.hasListener.apply(event, arguments); }
     };
   }
+  // WebKit tells neither end of a port that the other went: not on disconnect(), not when the page that opened it closes,
+  // however Nook closes it, nor when it loads another page (measured, Task 20). When a side panel or the offscreen
+  // document goes, Nook ends its tab and WebKit fires tabs.onRemoved in the extension's realms. Each port that came from
+  // that tab is then disconnected here, which fires its onDisconnect at this end once, as in Chrome, and leaves its
+  // postMessage throwing as a disconnected port's does. Remove when WebKit delivers onDisconnect to the other end.
+  var fromTabs = {}, hearsRemoved = [];
+  function heldFrom(tabs, tab, port) {
+    fromTabs[tab] = (fromTabs[tab] || []).filter(function (p) { return !proxies.get(p).state.ended; }).concat([port]);
+    // Added with the first such port, beneath the layer that hides these tabs from the extension: an extension that
+    // never has one is not woken for every tab that closes.
+    if (hearsRemoved.indexOf(tabs.event) >= 0) return;
+    hearsRemoved.push(tabs.event);
+    tabs.add.call(tabs.event, function (id) {
+      var ports = fromTabs[id] || [];
+      delete fromTabs[id];
+      ports.forEach(function (p) {
+        var state = proxies.get(p).state;
+        if (state.ended) return;
+        state.ended = 'gone';
+        try { p.disconnect(); } catch (e) {}
+      });
+    });
+  }
   function windowlessTabs(root) {
     function dropping(position) {
       return function (f, args) { return windowless(args[position]) ? undefined : f.apply(this, args); };
     }
+    var removed = root.tabs && root.tabs.onRemoved && { event: root.tabs.onRemoved, add: root.tabs.onRemoved.addListener };
     if (root.tabs) {
       keep.push(root.tabs);
       rewire(root.tabs.onCreated, dropping(0));
@@ -1427,7 +1461,10 @@
       // (measured), so the extension's listener gets the port through a proxy whose `sender` has no tab.
       try {
         var sender = port && port.sender;
-        if (windowless(sender && sender.tab)) args[0] = senderProxy(port, withoutTab(sender));
+        if (windowless(sender && sender.tab)) {
+          args[0] = senderProxy(port, withoutTab(sender));
+          if (removed) heldFrom(removed, sender.tab.id, port);
+        }
       } catch (e) {}
       return f.apply(this, args);
     });

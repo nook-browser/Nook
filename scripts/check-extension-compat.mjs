@@ -395,6 +395,38 @@ assert.equal(r65.run(`r65.port.name + ' ' + Object.keys(r65.port.onMessage).sort
 assert.equal(r65.run(`['sender', 'onMessage', 'onDisconnect'].map(k => Object.getOwnPropertyDescriptor(r65.port, k).value === r65.port[k]).join()`), 'true,true,true');
 assert.equal(r65.run(`Object.getOwnPropertyDescriptor(r65.port, 'sender').value.url + ' ' + Object.getOwnPropertyDescriptor(r65.port, 'name').value`),
              'chrome-extension://abc/sidepanel.html?tabId=3 panel');
+// sidePanelPortsEndWithTheirTab (finding E29): WebKit tells neither end of a port that the other went. When Nook ends a
+// side panel's or the offscreen document's tab, every port that came from it disconnects at this end: its onDisconnect
+// listeners fire once, with the port, and its postMessage then throws as a disconnected port's does. A port the extension
+// disconnected itself fires nothing, there as in Chrome; WebKit's own event, should it come, fires nothing twice; a port
+// of another tab, or of a tab in a window, is left as it is. The extension never hears of the windowless tab itself.
+const e29 = r62Realm(['offscreen', 'sidePanel']);
+e29.run(`globalThis.e29 = { got: [], ports: {} };
+  chrome.tabs.onRemoved.addListener(id => e29.got.push('extension heard tab ' + id));
+  chrome.runtime.onConnect.addListener(p => {
+    e29.ports[p.name] = p;
+    p.onDisconnect.addListener(q => e29.got.push('gone ' + p.name + ' ' + (q === p)));
+    p.onDisconnect.addListener(q => e29.got.push('also ' + p.name));
+  });`);
+const e29Open = (name, tab, url = R62_SIDE) => e29.run(`chrome.runtime.onConnect.fireEach(() => webkitPort('${name}', '${url}', ${tab})); webkitPorts.slice(-1)[0]`);
+const e29Gone = (id, windowId = -1) => { e29.run(`chrome.tabs.onRemoved.fire(${id}, { windowId: ${windowId}, isWindowClosing: false })`); return e29.run(`e29.got.splice(0).join('|')`); };
+// The shim listens for tabs only once such a port came: an extension that never has one is not woken by every tab.
+assert.equal(e29.run('chrome.tabs.onRemoved.count()'), 1);
+e29Open('panel', r62Tab(false));
+assert.equal(e29.run('chrome.tabs.onRemoved.count()'), 2);
+e29Open('self', r62Tab(false));
+e29Open('offscreen', r62Tab(true), R62_OFF);
+e29Open('other', '{ id: 8, windowId: -1, pinned: false }');
+const e29Window = e29Open('window', '{ id: 1, windowId: 7, pinned: false }', 'webkit-extension://abc/tab.html');
+e29.run(`e29.ports.self.disconnect()`);
+assert.equal(e29.run(`e29.got.splice(0).join('|')`), '');
+assert.equal(e29Gone(6), 'gone panel true|also panel');
+assert.match(e29.run(`try { e29.ports.panel.postMessage('x'); 'posted'; } catch (e) { e.message; }`), /The port is disconnected\.$/);
+e29.run(`e29.ports.other.postMessage('still')`);
+assert.equal(e29Gone(6) + e29.run(`webkitPorts.filter(p => p.name === 'panel').map(p => (p.onDisconnect.fire(p), p.closed)).join()`) + e29.run(`e29.got.join('|')`), '1,1');
+assert.equal(e29Gone(5), 'gone offscreen true|also offscreen');
+assert.equal(e29Gone(1, 7) + ' ' + e29Window.closed, 'extension heard tab 1 0');
+assert.equal(e29Gone(8), 'gone other true|also other');
 const r62Off = `port ${R62_OFF} tab:undefined\n${R62_OFF} webkit-extension://abc tab:undefined`;
 const r62Worker = `globalThis.registration = {}; globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };`;
 // A worker that starts on its panel's port and message: renamed at once, and no question to Nook.
