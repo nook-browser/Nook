@@ -2017,14 +2017,16 @@ struct ExtensionCompatBridgeCheck {
     }
 
     /// hostedFrameOriginIsOneOfTheSites: a message from the framed page is passed on only with an origin that page can
-    /// have, an https origin of one of the extension's sites (their hosts come from https patterns only).
+    /// have, an https origin of one of the extension's sites (their hosts come from https patterns only), with no path,
+    /// query, fragment or user.
     static func hostedFrameOriginIsOneOfTheSites() {
         let hosts: [(host: String, subdomains: Bool)] = [("claude.ai", false), ("example.com", true)]
         for origin in ["https://claude.ai", "HTTPS://claude.ai", "https://a.example.com", "https://claude.ai:443"] {
             precondition(ExtensionCompatSiteCookies.isSiteOrigin(origin, hosts), origin)
         }
         for origin in ["http://claude.ai", "http://a.example.com", "https://evil.ai", "https://claude.ai.evil.com", "https://claude.ai/x",
-                       "https://claude.ai?q", "webkit-extension://claude.ai", "chrome-extension://abc", "null", ""] {
+                       "https://claude.ai?q", "https://claude.ai#x", "https://u@claude.ai", "https://u:p@claude.ai", "webkit-extension://claude.ai",
+                       "chrome-extension://abc", "null", ""] {
             precondition(!ExtensionCompatSiteCookies.isSiteOrigin(origin, hosts), origin)
         }
     }
