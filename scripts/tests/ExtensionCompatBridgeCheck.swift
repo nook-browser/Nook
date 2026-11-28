@@ -2499,10 +2499,10 @@ struct ExtensionCompatBridgeCheck {
     }
 
     /// siteCookiesStartCleanOnAMove: when the source changes, nothing of the sites stays in the copy but the new source's
-    /// cookies: not one the site re-set here with another expiry, not one the mirror never wrote. Another site's cookie in
+    /// cookies: not one the site re-set here with another value, not one the mirror never wrote. Another site's cookie in
     /// the copy stays. A pass that was waiting its second when the move came is the one that cleans; two moves in a row
-    /// clean for the last; a move away and back before any pass ran is no change. Within one source the rule is as before:
-    /// a cookie gone from the source stays when it was changed here.
+    /// clean for the last; a move away and back before any pass ran is no change, and the value the site set stays. Within
+    /// one source the rule is as before: a cookie gone from the source stays when it was changed here.
     @MainActor
     static func siteCookiesStartCleanOnAMove() {
         let a = WKWebsiteDataStore.nonPersistent(), b = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
@@ -2518,12 +2518,12 @@ struct ExtensionCompatBridgeCheck {
             spin(10) { done }
             return siteCookies(in: target).mapValues(\.value)
         }
-        // A's session copied, then the site re-sets one of its cookies here with another expiry and sets one of its own.
+        // A's session copied, then the site re-sets one of its cookies here with another value and sets one of its own.
         func dirtyA() {
             mirror.follow(a, isPrivate: false)
             let values = settled()
             precondition(values == ["elsewhere": "x", "session": "a", "keep": "a"], "A: \(values)")
-            setSiteCookie(siteCookie("session", "a", expires: Date() + 7200), in: target)
+            setSiteCookie(siteCookie("session", "mine", expires: Date() + 7200), in: target)
             setSiteCookie(siteCookie("framed", "f"), in: target)
         }
         dirtyA()
@@ -2541,7 +2541,7 @@ struct ExtensionCompatBridgeCheck {
         mirror.follow(b, isPrivate: false)
         mirror.follow(a, isPrivate: false)
         values = settled()
-        precondition(values == ["elsewhere": "x", "session": "a", "keep": "a", "framed": "f"], "away and back: \(values.keys.sorted())")
+        precondition(values == ["elsewhere": "x", "session": "mine", "keep": "a", "framed": "f"], "away and back: \(values)")
         // Two moves in a row: clean for the last.
         mirror.follow(b, isPrivate: false)
         mirror.follow(nil, isPrivate: false)

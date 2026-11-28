@@ -111,7 +111,7 @@ enum ExtensionCompatSiteCookies {
         private var cleanNext = false
         /// Whether changes in the source are read as they come: only while held, as a panel needs its session current.
         private var isFollowing = false
-        /// The source's cookies in scope at the last pass.
+        /// The cookies in scope of the store the last pass read (`copied`), as it read them.
         private var seen: [Key: Copy] = [:]
         /// What this mirror wrote. The keys outlive a relaunch, the copies do not (nil).
         private var written: [Key: Copy?] = [:]
@@ -186,7 +186,6 @@ enum ExtensionCompatSiteCookies {
             guard moved || following != isFollowing else { return }
             if isFollowing { source?.httpCookieStore.remove(self) }
             source = store
-            if moved { seen = [:] }
             isFollowing = following && store != nil
             if isFollowing { store?.httpCookieStore.add(self) }
             // Read now: a panel that opens checks its session at once.
