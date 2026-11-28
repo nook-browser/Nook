@@ -6,8 +6,10 @@
 //  chrome.debugger's CDP commands on real web views: where clicks, wheels and keys land, what a
 //  screenshot and Runtime.evaluate return, and that driving a background page never takes the
 //  person's key window, first responder or typing. Also measures the input routing recorded at
-//  the top of DebuggerProtocol.swift. Activates itself for a few seconds, so the person's window
-//  is truly key. Compiles the shipped source:
+//  the top of DebuggerProtocol.swift. By default it activates nothing and opens no menu, and skips
+//  the cases that need the person's window truly key or a native menu; with NOOK_CHECKS_KEYBOARD=1
+//  in the environment it runs them too, activating itself for a few seconds, which takes this
+//  Mac's keyboard meanwhile. Compiles the shipped source:
 //
 //    swiftc Nook/Managers/ExtensionManager/DebuggerProtocol.swift scripts/tests/DebuggerProtocolCheck.swift \
 //           -o /tmp/debugger-protocol-check && /tmp/debugger-protocol-check
@@ -83,14 +85,25 @@ struct DebuggerProtocolCheck {
         NSApplication.shared.setActivationPolicy(.accessory)
         Task { @MainActor in
             await run()
-            print("DebuggerProtocolCheck passed")
+            print("DebuggerProtocolCheck passed" + (skipped.isEmpty ? "" : "; without NOOK_CHECKS_KEYBOARD=1 it skipped "
+                                                    + "\(skipped.count) cases that need a key window or a native menu: " + skipped.joined(separator: ", ")))
             exit(0)
         }
         NSApp.run()
     }
 
+    /// NOOK_CHECKS_KEYBOARD=1: the cases that need the person's window truly key, or open a native menu, run too.
+    static let takesKeyboard = ProcessInfo.processInfo.environment["NOOK_CHECKS_KEYBOARD"] == "1"
+    @MainActor static var skipped: [String] = []
+
+    /// A case that activates this program or opens a native menu, which takes this Mac's keyboard: run on request only.
+    @MainActor static func withKeyboard(_ name: String, _ body: () async -> Void) async {
+        guard takesKeyboard else { return skipped.append(name) }
+        await body()
+    }
+
     @MainActor static func run() async {
-        // The person: a key window whose text view has the focus, and a menu item on Cmd-J.
+        // The person: a window whose text view has the focus, key when the keyboard cases run, and a menu item on Cmd-J.
         let probe = MenuProbe()
         let appItem = NSMenuItem()
         appItem.submenu = NSMenu()
@@ -103,13 +116,17 @@ struct DebuggerProtocolCheck {
         let text = NSTextView(frame: NSRect(x: 0, y: 500, width: 800, height: 100))
         person.contentView!.addSubview(text)
         person.makeFirstResponder(text)
-        person.makeKeyAndOrderFront(nil)
-        let deadline = Date() + 5
-        while !person.isKeyWindow && Date() < deadline {
-            NSApp.activate(ignoringOtherApps: true)
-            await pause(0.2)
+        if takesKeyboard {
+            person.makeKeyAndOrderFront(nil)
+            let deadline = Date() + 5
+            while !person.isKeyWindow && Date() < deadline {
+                NSApp.activate(ignoringOtherApps: true)
+                await pause(0.2)
+            }
+            precondition(person.isKeyWindow, "could not make the person's window key, so focus is not measured")
+        } else {
+            person.orderBack(nil)
         }
-        precondition(person.isKeyWindow, "could not make the person's window key, so focus is not measured")
 
         // The driven page, hosted as DebuggerProtocol.swift's decision says: first responder of
         // its own off-screen panel that cannot become key.
@@ -138,7 +155,8 @@ struct DebuggerProtocolCheck {
 
         await routing(panel: web, hidden: hidden, person: person, text: text)
         await clickLandsAtCSSPoint(web)
-        await personsMenuStaysOpen(web, text: text)
+        await withKeyboard("contextMenuPressesReachPage") { await contextMenuPressesReachPage(web) }
+        await withKeyboard("personsMenuStaysOpen") { await personsMenuStaysOpen(web, text: text) }
         await typesIntoFocusedInput(web)
         await insertTextFillsValue(web)
         await keysThenTextKeepOrder(web)
@@ -153,7 +171,9 @@ struct DebuggerProtocolCheck {
         await evaluateReturnsByValue(web)
         await replModeThroughBlocks(web)
         await unknownMethod(web)
-        await backgroundTabKeepsUserFocus(web, person: person, text: text, panel: panel, probe: probe)
+        await withKeyboard("backgroundTabKeepsUserFocus") {
+            await backgroundTabKeepsUserFocus(web, person: person, text: text, panel: panel, probe: probe)
+        }
         await sentKeysAreKnown()
         await frameTreeFollowsDocument(web, loaded: loaded)
     }
@@ -221,8 +241,12 @@ struct DebuggerProtocolCheck {
         await pause(0.2)
         let clicked = await js("return log.some(e => e[0] == 'click')", web) as? Bool
         precondition(clicked == false, "a press counted 0 clicked")
+    }
 
-        // A right press and a Control-click reach the page; the menu WebKit then opens must not stay up.
+    /// A right press and a Control-click reach the page; the menu WebKit then opens must not stay up.
+    @MainActor static func contextMenuPressesReachPage(_ web: WKWebView) async {
+        await js("document.activeElement.blur(); scrollTo(0, 400); log.length = 0", web)
+        await expect("scrollY == 400", web, "scroll")
         await click(100, 130, button: "right", web)
         await expect("log.some(e => e[0] == 'contextmenu' && e[1] == 'target' && e[2])", web, "no trusted contextmenu")
         await js("log.length = 0", web)
