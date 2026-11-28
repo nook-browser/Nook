@@ -18,4 +18,12 @@ enum CommittedAddress {
               new.host?.lowercased() == committed.host?.lowercased(), new.port == committed.port else { return committed }
         return new
     }
+
+    /// A page changed its own address in a view of it, which now names `view` (a pending load's address, once one has
+    /// started) while the view's history item names `item` (the page's own). The session's address follows the view;
+    /// the committed one follows the page whether the session's changes or not: with a load pending, the session already
+    /// shows that load's address. Returns the session's new address, nil when it stays `shown`, and the committed one.
+    static func afterSameDocumentChange(view: URL, item: URL?, shown: URL, committed: URL?) -> (shown: URL?, committed: URL?) {
+        (view.absoluteString != shown.absoluteString ? view : nil, afterSameDocumentChange(to: item ?? view, from: committed))
+    }
 }

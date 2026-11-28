@@ -35,6 +35,17 @@ struct CommittedAddressCheck {
             precondition(after(other, from: "https://bank.test/a") == "https://bank.test/a", other)
         }
         precondition(after("https://bank.test/a", from: nil) == nil, "nothing committed, nothing to follow")
+
+        // The session's address follows the view; the committed one follows the page's history item, also when the
+        // session already shows what the view names: a pending load's address.
+        let bank = URL(string: "https://bank.test/a")!, pushed = URL(string: "https://bank.test/b")!
+        let hang = URL(string: "https://attacker.test/hang")!
+        var change = CommittedAddress.afterSameDocumentChange(view: pushed, item: pushed, shown: bank, committed: bank)
+        precondition(change.shown == pushed && change.committed == pushed)
+        change = CommittedAddress.afterSameDocumentChange(view: hang, item: pushed, shown: hang, committed: bank)
+        precondition(change.shown == nil && change.committed == pushed, "with a load pending: \(change)")
+        change = CommittedAddress.afterSameDocumentChange(view: hang, item: nil, shown: bank, committed: bank)
+        precondition(change.shown == hang && change.committed == bank, "the pending load's address is never committed")
     }
 
     /// sameDocumentChangeKeepsCommittedOrigin: a page that changes its own address while a load to another origin is
@@ -63,9 +74,11 @@ struct CommittedAddressCheck {
         }
         _ = try? await view.evaluateJavaScript("history.pushState({}, '', '/pushed'); 1")
         precondition(view.isLoading && view.url?.port == Int(pending.port!.rawValue), "WebKit names the pending load: \(String(describing: view.url))")
-        // What PageSession hands the rule: the history item, else the view's address.
-        committed = CommittedAddress.afterSameDocumentChange(to: view.backForwardList.currentItem?.url ?? view.url!, from: committed)
-        precondition(committed?.absoluteString == origin + "/pushed", "\(String(describing: committed))")
+        // What PageSession hands the rule. The session shows the pending load's address since its provisional start.
+        let change = CommittedAddress.afterSameDocumentChange(
+            view: view.url!, item: view.backForwardList.currentItem?.url, shown: view.url!, committed: committed)
+        committed = change.committed
+        precondition(change.shown == nil && committed?.absoluteString == origin + "/pushed", "\(String(describing: committed))")
         committed = CommittedAddress.afterSameDocumentChange(to: view.url!, from: committed)
         precondition(committed?.absoluteString == origin + "/pushed", "the pending load's address is ignored")
         view.stopLoading()
