@@ -71,9 +71,9 @@ enum ExtensionCompatSiteCookies {
     /// one. A cookie added or changed there is set here, one that went is deleted here, and while the source stays the
     /// same it deletes only cookies it wrote itself and nobody changed since: a cookie the extension's own pages set here
     /// stays until the source changes that same cookie. When the source changes (another store, or none) the copy starts
-    /// clean: every cookie of the sites here that the new source does not have goes, whoever set it. A cookie of any
-    /// other site is dropped as soon as it is read, and one in `target` is never touched. Counts may be logged, never a
-    /// name or a value.
+    /// clean: every cookie of the sites here that the new source does not have goes, whoever set it; so does a hold for a
+    /// window that reads nothing, once, though nothing moved. A cookie of any other site is dropped as soon as it is read,
+    /// and one in `target` is never touched. Counts may be logged, never a name or a value.
     final class Mirror: NSObject, WKHTTPCookieStoreObserver {
         private struct Key: Hashable {
             let name: String, domain: String, path: String
@@ -107,6 +107,8 @@ enum ExtensionCompatSiteCookies {
         /// The store the last pass read: a pass that reads another starts the copy clean.
         private var copied: WKWebsiteDataStore?
         private var isHeld = false
+        /// Whether the next pass starts the copy clean whatever store it reads: asked by a hold for a window that reads nothing.
+        private var cleanNext = false
         /// Whether changes in the source are read as they come: only while held, as a panel needs its session current.
         private var isFollowing = false
         /// The source's cookies in scope at the last pass.
@@ -158,11 +160,17 @@ enum ExtensionCompatSiteCookies {
         }
 
         /// While a panel of the extension is open its session must not change under it: the first hold reads `store` at
-        /// once and follows its changes, and until `release` neither `follow` nor another hold moves the mirror.
+        /// once and follows its changes, and until `release` neither `follow` nor another hold moves the mirror. A hold for a
+        /// window that reads nothing empties the copy of the sites at once, though the mirror read nothing before either:
+        /// what an earlier such panel's site set here goes. Only that pass: what this panel's site sets stays.
         func hold(_ store: WKWebsiteDataStore?, isPrivate: Bool) {
             guard !isHeld else { return }
             move(to: store, isPrivate: isPrivate, following: true)
             isHeld = true
+            if isPrivate || store == nil {
+                cleanNext = true
+                sync(after: .zero)
+            }
         }
 
         func release() {
@@ -227,8 +235,9 @@ enum ExtensionCompatSiteCookies {
             let hosts = hosts, hasAccess = hasAccess, store = source
             // Decided as the source is read, so a pass that began before a move leaves the clean start to the next one, and
             // a move away and back before any pass read the other store is no change.
-            let clean = store !== copied
+            let clean = store !== copied || cleanNext
             copied = store
+            cleanNext = false
             var now: [Key: HTTPCookie] = [:]
             if let store = store?.httpCookieStore {
                 for cookie in await store.allCookies() {

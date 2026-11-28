@@ -74,6 +74,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesHoldCutsAWaitingPass()
         siteCookiesStartCleanOnAMove()
         siteCookiesHoldDuringARunningPass()
+        siteCookiesPrivateHoldStartsEmpty()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameOriginIsOneOfTheSites()
@@ -2580,6 +2581,44 @@ struct ExtensionCompatBridgeCheck {
         mirror.follow(regular, isPrivate: false)
         spin(10) { seen != nil }
         precondition(held && seen == [], "a private window's page would load with \(seen?.count ?? -1) cookies")
+        mirror.release()
+        mirror.follow(nil, isPrivate: false)
+        spin(1) { false }
+    }
+
+    /// siteCookiesPrivateHoldStartsEmpty: a hold for a window that reads nothing starts from an empty copy even when the
+    /// mirror did not move: in a fresh mirror whose copy still holds a cookie a site set there, and when a private panel
+    /// closes and another opens in one turn after the first one's site set a cookie. Only the hold's pass cleans: a later
+    /// pass with no source leaves what the private panel's site set since.
+    @MainActor
+    static func siteCookiesPrivateHoldStartsEmpty() {
+        let a = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "a"), in: a)
+        setSiteCookie(siteCookie("elsewhere", "x", domain: ".example.com"), in: target)
+        setSiteCookie(siteCookie("framed", "earlier"), in: target)
+        let mirror = siteMirror(into: target, defaults: UserDefaults(suiteName: "nook-site-cookies-empty-\(UUID().uuidString)")!)
+        func settled() -> [String: String] {
+            var current: Bool?
+            mirror.whenCurrent(within: .seconds(10)) { current = $0 }
+            spin(10) { current != nil }
+            precondition(current == true, "the copy was not current within 10 s")
+            return siteCookies(in: target).mapValues(\.value)
+        }
+        // A fresh mirror: nothing moves, the copy still holds what a site set before.
+        mirror.hold(nil, isPrivate: true)
+        var values = settled()
+        precondition(values == ["elsewhere": "x"], "a fresh private hold left \(values.keys.sorted())")
+        // The private panel's site sets a cookie; a pass with no source that is no hold's leaves it.
+        setSiteCookie(siteCookie("framed", "private"), in: target)
+        mirror.sync()
+        values = settled()
+        precondition(values == ["elsewhere": "x", "framed": "private"], "a pass while privately held left \(values.keys.sorted())")
+        // That panel closes and another private one opens in the same turn: the close's move to A is undone before a pass.
+        mirror.release()
+        mirror.follow(a, isPrivate: false)
+        mirror.hold(nil, isPrivate: true)
+        values = settled()
+        precondition(values == ["elsewhere": "x"], "a private panel reopened in one turn found \(values.keys.sorted())")
         mirror.release()
         mirror.follow(nil, isPrivate: false)
         spin(1) { false }
