@@ -33,7 +33,9 @@ final class ExtensionCompatWebSocket: ExtensionCompatAPI {
     var log: ((String) -> Void)?
 
     private var sockets: [String: [Socket]] = [:]
-    private var byTask: [Int: Socket] = [:]
+    /// By the task itself: a task id is unique only within its session, and a session's last callbacks may come after the
+    /// next session has made a task of the same id.
+    private var byTask: [ObjectIdentifier: Socket] = [:]
     /// Made for the first socket and invalidated with the last, which lets its delegate go.
     private(set) var session: URLSession?
     private func connections() -> URLSession {
@@ -114,19 +116,19 @@ final class ExtensionCompatWebSocket: ExtensionCompatAPI {
         task.maximumMessageSize = maximumMessageSize
         socket.task = task
         sockets[id, default: []].append(socket)
-        byTask[task.taskIdentifier] = socket
+        byTask[ObjectIdentifier(task)] = socket
         task.resume()
         socket.receiveNext()
         log?("WebSocket to \(socket.label) connecting, \(protocols.count) protocols, \(count + 1) open")
         return socket
     }
 
-    fileprivate func socket(for task: URLSessionTask) -> Socket? { byTask[task.taskIdentifier] }
+    fileprivate func socket(for task: URLSessionTask) -> Socket? { byTask[ObjectIdentifier(task)] }
 
     fileprivate func forget(_ socket: Socket) {
         sockets[socket.contextID]?.removeAll { $0 === socket }
         if sockets[socket.contextID]?.isEmpty == true { sockets[socket.contextID] = nil }
-        if let task = socket.task { byTask[task.taskIdentifier] = nil }
+        if let task = socket.task { byTask[ObjectIdentifier(task)] = nil }
         if sockets.isEmpty {
             session?.finishTasksAndInvalidate()
             session = nil
