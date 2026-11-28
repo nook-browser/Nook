@@ -51,7 +51,9 @@ extension PageSession: WKNavigationDelegate {
         _ webView: WKWebView,
         didCommit navigation: WKNavigation!
     ) {
-        // First: the observers told of this commit read it, and the extensions' access to it is granted.
+        // First: the observers told of this commit read it, and the extensions' access to it is granted. Every load Nook
+        // makes commits a history item, so the item is the document's address; `loadHTMLString` and `loadData`, which
+        // nothing here uses, would commit none, and the view's address, possibly a later pending load's, would stand in.
         if webView === primaryWebView { committedURL = webView.backForwardList.currentItem?.url ?? webView.url }
         if let newURL = webView.url {
             // Grant extension access to the committed URL. This is critical for
