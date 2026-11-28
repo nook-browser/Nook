@@ -24,8 +24,9 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
         let id = UUID()
         let sawTab: (UUID, WKWebExtensionContext) -> Void
         /// The offscreen document's tab reports itself pinned, a side panel's does not: the shim tells the two apart by
-        /// `sender.tab.pinned`, which comes with each message and port and which no extension sees, since the shim
-        /// removes a windowless sender's tab (ruling R62).
+        /// `sender.tab.pinned`, which comes with each message and port (ruling R62). The shim removes a windowless
+        /// sender's tab in the extension's pages and worker; the marker still shows in `tabs.get` of the tab's id, which
+        /// answers it pinned, and in a content script's `sender.tab`, which the shim leaves as WebKit gives it.
         let isOffscreenDocument: Bool
         init(view: WKWebView, owner: String, isOffscreenDocument: Bool = false, sawTab: @escaping (UUID, WKWebExtensionContext) -> Void) {
             self.view = view
