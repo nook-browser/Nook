@@ -133,6 +133,7 @@ extension BrowserManager: TabEventObserver {
     }
 
     func tabActivated(new session: PageSession, previous: PageSession?) {
+        authenticationManager.unseenExtensionTabs.remove(session.itemID)
         zoomManager.showZoomLevel(for: session.webView)
         let extensions = ExtensionSetRegistry.shared.manager(for: session)
         extensions?.notifyTabActivated(new: session, previous: previous)
@@ -149,6 +150,7 @@ extension BrowserManager: TabEventObserver {
     }
 
     func tabClosed(itemID: UUID) {
+        authenticationManager.unseenExtensionTabs.remove(itemID)
         lookupManager.tabClosed(itemID)
         ExtensionSetRegistry.shared.loadedManagers.forEach { $0.notifyTabClosed(itemID: itemID) }
         ExtensionSidePanelHost.shared.tabClosed(itemID)

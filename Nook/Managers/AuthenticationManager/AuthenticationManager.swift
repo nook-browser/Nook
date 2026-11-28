@@ -24,6 +24,10 @@ final class AuthenticationManager: NSObject {
     private var privateCertificateExceptions: [String: String] = [:]
     /// Connections waiting on a certificate alert that is already up, so one page load asks once.
     private var pendingCertificateDecisions: [String: [(Bool) -> Void]] = [:]
+    /// Tabs an extension opened in the background and loaded at once (`ExtensionManager.loadAtOnce` adds them), until a
+    /// window shows one (`BrowserManager.tabActivated`, or a challenge that finds it shown) or it closes (`tabClosed`):
+    /// their certificate questions are refused.
+    var unseenExtensionTabs: Set<UUID> = []
 
     func attach(browserManager: BrowserManager) {
         self.browserManager = browserManager
@@ -136,12 +140,14 @@ final class AuthenticationManager: NSObject {
         let known = (isPrivate ? privateCertificateExceptions[key] : nil) ?? persisted?[key]
         if known == fingerprint { return completion(true) }
 
-        // Same rule as credential prompts: no alert over a page for another host's resource, nor over one nobody sees: a
-        // driven page's off-screen panel, or a view in no window whose tab no window shows, as an extension's background
-        // tab. A tab a window shows asks even while its view is not in that window yet.
-        guard Self.isPageHost(space.host, of: tab), tab.activeWebView.canShowDialogs,
-              tab.activeWebView.window != nil || browserManager?.tabs.isVisibleInAnyWindow(tab.itemID) == true
-        else { return completion(false) }
+        // Same rule as credential prompts: no alert over a page for another host's resource, nor over one nobody sees.
+        guard Self.isPageHost(space.host, of: tab), tab.activeWebView.canShowDialogs else { return completion(false) }
+        // An extension's background tab that no window has shown yet: the app-modal alert below would block the app for a
+        // page the person never saw. Once a window shows it, it asks as any page does.
+        if unseenExtensionTabs.contains(tab.itemID) {
+            guard browserManager?.tabs.isVisibleInAnyWindow(tab.itemID) == true else { return completion(false) }
+            unseenExtensionTabs.remove(tab.itemID)
+        }
 
         let pendingKey = "\(key) \(fingerprint) \(isPrivate)"
         if pendingCertificateDecisions[pendingKey] != nil {
