@@ -608,11 +608,14 @@ nav.run('chrome.tabs.goBack(5)');
 nav.run(`chrome.webNavigation.onCommitted.fire({ tabId: 5, frameId: 0, url: 'https://a.test/same' })`);
 await pause(5);
 nav.run(`chrome.webNavigation.onCommitted.fire({ tabId: 5, frameId: 0, url: 'https://a.test/same' })`);
-// An address set out for lasts 10 s too: one that never committed (a download, a 204) is forgotten.
-setOut(nav, 5, 'https://a.test/download');
+// An address set out for lasts 60 s, for a slow navigation: one that never committed (a download, a 204) is then forgotten.
+setOut(nav, 5, 'https://a.test/slow');
 nav.run('CLOCK += 10001');
+commit(nav, 5, 'https://b.test/arrived');
+setOut(nav, 5, 'https://a.test/download');
+nav.run('CLOCK += 60001');
 commit(nav, 5, 'https://b.test/later');
-assert.equal(told(nav), 'again 5 link ["forward_back"]|again 5 link []|again 5 link []');
+assert.equal(told(nav), 'again 5 link ["forward_back"]|again 5 link []|again 5 link ["server_redirect"]|again 5 link []');
 // historyMoveInOneDocumentIsMarked: a move back or forward inside one document is marked too, on the tab's next main-frame
 // event of the three, as Chrome's onHistoryStateUpdated says forward_back; the mark serves that event alone. A reload's
 // mark waits for its commit.

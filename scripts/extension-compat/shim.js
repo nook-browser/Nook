@@ -1359,7 +1359,7 @@
   // transitionQualifiers, and Claude 1.0.109's watcher read transitionQualifiers.includes('forward_back') in onCommitted
   // and threw (measured). The shim tells what this context knows: its own goBack, goForward and reload of a tab, and the
   // address the tab set out for. Nothing is asked of Nook, and no event waits.
-  var MARK_LIFETIME = 10000, marks = {}, setOut = {}, commits = {}, navigationParts = [];
+  var MARK_LIFETIME = 10000, SET_OUT_LIFETIME = 60000, marks = {}, setOut = {}, commits = {}, navigationParts = [];
   function navigations(root) {
     var nav = root.webNavigation, tabs = root.tabs;
     if (!nav || !tabs) return;
@@ -1399,7 +1399,8 @@
   // What a main-frame event says of itself, decided once for every listener of it: each may get its own copy of the
   // details, and a mark serves one event. The decision lasts until the next task, the event's listeners all running in
   // this one. A mark lasts 10 s. A move back or forward may stay inside the document, as an onHistoryStateUpdated or
-  // onReferenceFragmentUpdated; a reload commits. An address set out for is compared with one commit, within 10 s.
+  // onReferenceFragmentUpdated; a reload commits. An address set out for is compared with one commit, within 60 s: a
+  // slow page still commits after a redirect, and a download or a 204 never does.
   function commitOf(name, d) {
     var key = name + ' ' + d.url + ' ' + d.timeStamp, last = commits[d.tabId];
     if (last && last.key === key) return last;
@@ -1411,7 +1412,7 @@
     if (commit) {
       var asked = setOut[d.tabId];
       delete setOut[d.tabId];
-      if (asked && Date.now() - asked.at < MARK_LIFETIME && String(asked.url).split('#')[0] !== String(d.url).split('#')[0]) {
+      if (asked && Date.now() - asked.at < SET_OUT_LIFETIME && String(asked.url).split('#')[0] !== String(d.url).split('#')[0]) {
         how.qualifiers.push('server_redirect');
       }
     }

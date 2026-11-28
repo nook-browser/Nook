@@ -388,6 +388,11 @@ struct DebuggerProtocolCheck {
         await press("a", code: "KeyA", text: "a", modifiers: 4, commands: ["selectAll"], web)
         state = await fieldState(web)
         precondition(state == "hello world|0-11", "Cmd+A with selectAll selected \(state)")
+        // A shifted shortcut sent without text: its code and modifiers name it, whatever case its key reads in.
+        await field("hello world", web)
+        await press("A", code: "KeyA", modifiers: 12, commands: ["selectAll"], web)
+        state = await fieldState(web)
+        precondition(state == "hello world|0-11", "Shift+Cmd+A without text, with selectAll, selected \(state)")
         await press("Backspace", code: "Backspace", web)
         state = await fieldState(web)
         precondition(state == "|0-0", "selectAll, then Backspace, left \(state)")

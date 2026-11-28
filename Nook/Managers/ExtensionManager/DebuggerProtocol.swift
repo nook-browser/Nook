@@ -307,14 +307,15 @@ enum DebuggerProtocol {
         override func insertText(_ insertString: Any) { commands.append("insertText:") }
     }
 
-    /// Records the client's key-down as the page dispatches it: the next one with its code, key and modifiers, so a key
-    /// still queued from before is not taken for it. Whether the page cancelled it is read once the page has handled it.
+    /// Records the client's key-down as the page dispatches it: the next one with its code (else its key, in any case, as
+    /// the event's characters come from its text or code) and its modifiers, so a key still queued from before is not
+    /// taken for it. Whether the page cancelled it is read once the page has handled it.
     /// shortcut: the main frame's key-downs only; with the focus in a frame none is seen, and the commands are skipped.
     private static let watchKeyDown = #"""
         if (window.nookKeyDownWatch) removeEventListener('keydown', nookKeyDownWatch, true);
         window.nookKeyDown = null;
         window.nookKeyDownWatch = e => {
-          if ((code && e.code !== code) || (key && e.key !== key) || e.altKey !== !!(bits & 1) || e.ctrlKey !== !!(bits & 2)
+          if ((code ? e.code !== code : !!key && e.key.toLowerCase() !== key.toLowerCase()) || e.altKey !== !!(bits & 1) || e.ctrlKey !== !!(bits & 2)
               || e.metaKey !== !!(bits & 4) || e.shiftKey !== !!(bits & 8)) return;
           removeEventListener('keydown', nookKeyDownWatch, true);
           window.nookKeyDown = e;
