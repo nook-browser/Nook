@@ -281,7 +281,7 @@ enum DebuggerProtocol {
     }
 
     /// The only names a client's `commands` may carry out, without their colon. No other string ever becomes
-    /// a selector. shortcut: undo and redo are left out: a web view's undo manager is its window's, which a driven page in
+    /// a selector. ponytail: undo and redo are left out: a web view's undo manager is its window's, which a driven page in
     /// the person's window shares with the person's own fields, so an agent's undo could take back the person's typing.
     private static let editingActions: [String: Selector] = [
         "selectAll": #selector(NSResponder.selectAll(_:)), "copy": #selector(NSText.copy(_:)), "cut": #selector(NSText.cut(_:)),
@@ -310,7 +310,7 @@ enum DebuggerProtocol {
     /// Records the client's key-down as the page dispatches it: the next one with its code (else its key, in any case, as
     /// the event's characters come from its text or code) and its modifiers, so a key still queued from before is not
     /// taken for it. Whether the page cancelled it is read once the page has handled it.
-    /// shortcut: the main frame's key-downs only; with the focus in a frame none is seen, and the commands are skipped.
+    /// ponytail: the main frame's key-downs only; with the focus in a frame none is seen, and the commands are skipped.
     private static let watchKeyDown = #"""
         if (window.nookKeyDownWatch) removeEventListener('keydown', nookKeyDownWatch, true);
         window.nookKeyDown = null;
@@ -418,7 +418,7 @@ enum DebuggerProtocol {
         var outcome = try await view.callAsyncJavaScript(evaluation, arguments: arguments, contentWorld: .page) as? [String: Any] ?? [:]
         if outcome["retry"] != nil,
            let body = try await view.callAsyncJavaScript(rewrite, arguments: ["code": expression], contentWorld: world) as? String {
-            // shortcut: this path awaits a returned promise even without awaitPromise; the extension always sets it.
+            // ponytail: this path awaits a returned promise even without awaitPromise; the extension always sets it.
             let run = "\(settle)\ntry { return plain(await (async () => {\n\(body)\n})()); } catch (e) { return failure(e); }"
             outcome = try await view.callAsyncJavaScript(run, contentWorld: .page) as? [String: Any] ?? [:]
         }
@@ -541,7 +541,7 @@ enum DebuggerProtocol {
             while (i < code.length && word.test(code[i])) i++;
             // A property name is never a keyword: a private `#name`, and a word after `.` or `?.`, unless that `.` ends a
             // number (`1. in x`).
-            // shortcut: after a fraction or a legacy octal number the `.` is taken for a number's end (`1.5.in / 2` and
+            // ponytail: after a fraction or a legacy octal number the `.` is taken for a number's end (`1.5.in / 2` and
             // `07.in / 2` read `in` as the operator), so the tokens run out of step and the parses below decide; `break`,
             // `continue` and `debugger` after such a `.` are misread the same way (answers only); read numbers whole if
             // such code turns up.
@@ -600,7 +600,7 @@ enum DebuggerProtocol {
         blocks.forEach((b, n) => { labelled += `${code.slice(at, b)} ${mark}${n}:`; at = b; });
         labelled += code.slice(at, end) + blocks.map((_, n) => `;break ${mark}${n}`).join('') + code.slice(end);
         if (probe(end, '\x01') || (blocks.length && !parses(labelled))) return code;
-        // shortcut: the search stops once `budget` parses are made, those above included (its last candidate may add 4):
+        // ponytail: the search stops once `budget` parses are made, those above included (its last candidate may add 4):
         // 300 for code up to 50 KB, and for larger code as many as keep one call to some 15 MB of parsed text, never
         // fewer than 30, because this runs on the page's thread; so a long last statement in very large code answers
         // undefined. A line costs a parse, a line holding braces or a statement more: with 300, a last statement keeps

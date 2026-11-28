@@ -1368,7 +1368,7 @@
     if (navigationParts.indexOf(tabs) < 0) {
       navigationParts.push(tabs);
       keep.push(tabs);
-      // shortcut: a call that names no tab marks nothing, and one WebKit refuses still marks its tab for 10 s.
+      // ponytail: a call that names no tab marks nothing, and one WebKit refuses still marks its tab for 10 s.
       [['goBack', 'forward_back'], ['goForward', 'forward_back'], ['reload', 'reload']].forEach(function (pair) {
         var original = tabs[pair[0]];
         if (typeof original !== 'function') return;
@@ -1937,7 +1937,7 @@
     ['url', 'readyState', 'protocol', 'bufferedAmount'].forEach(function (name) {
       member(name, function () { return state(this)[name]; });
     });
-    // shortcut: no Sec-WebSocket-Extensions is reported, so extensions stays empty; report it when one matters.
+    // ponytail: no Sec-WebSocket-Extensions is reported, so extensions stays empty; report it when one matters.
     member('extensions', function () { state(this); return ''; });
     member('binaryType', function () { return state(this).binaryType; }, function (value) {
       if (value === 'blob' || value === 'arraybuffer') state(this).binaryType = value;
@@ -2012,7 +2012,7 @@
       return directives['connect-src'] || directives['default-src'] || null;
     }
     // CSP3 matches the address the handshake fetches, which is http: for ws: and https: for wss:.
-    // shortcut: scheme sources, host sources (a `*.` wildcard, a port, a path), 'self', * and 'none' only; a nonce, a
+    // ponytail: scheme sources, host sources (a `*.` wildcard, a port, a path), 'self', * and 'none' only; a nonce, a
     // hash or another keyword matches nothing. Read more forms when an extension needs them.
     function sourceMatches(source, u) {
       var scheme = u.protocol === 'wss:' ? 'https' : 'http', own = g.location.protocol.slice(0, -1), lower = source.toLowerCase();
@@ -2044,7 +2044,7 @@
   // (measured): under Nook's origin WebKit refuses the frame, and under the Chrome origin it blocks the framed page's
   // scripts. The frame stays on its first, empty document. What the extension posts to it and what the site posts
   // back cross through Nook as JSON, ports too. Nook gives its handler to the side panels of store builds only.
-  // shortcut: one hosted frame per panel, no ports through ports, a port lives as long as its frame; widen if an
+  // ponytail: one hosted frame per panel, no ports through ports, a port lives as long as its frame; widen if an
   // extension needs more.
   function hostedFrames() {
     var handlers = g.webkit && g.webkit.messageHandlers, nook = handlers && handlers.nookFrameHost, doc = g.document;

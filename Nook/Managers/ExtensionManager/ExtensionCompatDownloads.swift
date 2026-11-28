@@ -101,7 +101,7 @@ final class ExtensionCompatDownloads: ExtensionCompatAPI {
         case "download":
             download(arguments.first as? [String: Any] ?? [:], from: context, reply: reply)
         case "search":
-            // shortcut: exact matches on an item's own fields; orderBy, limit and the range keys are ignored. Upgrade when an extension needs them.
+            // ponytail: exact matches on an item's own fields; orderBy, limit and the range keys are ignored. Upgrade when an extension needs them.
             let query = arguments.first as? [String: Any] ?? [:]
             reply(.success((items[context.uniqueIdentifier] ?? []).map(info).filter { item in
                 query.allSatisfy { key, value in item[key].map { ($0 as AnyObject).isEqual(value) } ?? true }
@@ -115,7 +115,7 @@ final class ExtensionCompatDownloads: ExtensionCompatAPI {
         items[context.uniqueIdentifier] = nil
     }
 
-    /// shortcut: a data: URL over 1024 characters is kept as its header only, since it is the file again, and search
+    /// ponytail: a data: URL over 1024 characters is kept as its header only, since it is the file again, and search
     /// reports that. Upgrade if an extension compares the whole URL of a large data: download.
     static func kept(_ address: String) -> String {
         guard address.utf8.count > 1024, address.lowercased().hasPrefix("data:") else { return address }

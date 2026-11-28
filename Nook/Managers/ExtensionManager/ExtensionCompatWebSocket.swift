@@ -36,7 +36,7 @@ final class ExtensionCompatWebSocket: ExtensionCompatAPI {
     private var byTask: [Int: Socket] = [:]
     private lazy var session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
-        // shortcut: no cookies on the handshake: the Claude extension's bridge authenticates in its first
+        // ponytail: no cookies on the handshake: the Claude extension's bridge authenticates in its first
         // message. Send the profile's cookies when an extension's server needs them.
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
