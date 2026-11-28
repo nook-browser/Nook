@@ -73,6 +73,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesTellWhetherHeldOnAStore()
         siteCookiesHoldCutsAWaitingPass()
         siteCookiesStartCleanOnAMove()
+        siteCookiesHoldDuringARunningPass()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameOriginIsOneOfTheSites()
@@ -2556,6 +2557,30 @@ struct ExtensionCompatBridgeCheck {
         mirror.sync()
         values = settled()
         precondition(values == ["elsewhere": "x", "token": "mine"], "within B: \(values.keys.sorted())")
+        mirror.follow(nil, isPrivate: false)
+        spin(1) { false }
+    }
+
+    /// siteCookiesHoldDuringARunningPass: a hold that comes while a pass of the old source runs (here from inside that
+    /// pass, as it asks `hasAccess`) is answered by `whenCurrent` only once the pass that reads the new source has ended:
+    /// a private window's page then finds none of the old source's cookies, though the running pass still wrote them.
+    @MainActor
+    static func siteCookiesHoldDuringARunningPass() {
+        let regular = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "regular"), in: regular)
+        let mirror = siteMirror(into: target, defaults: UserDefaults(suiteName: "nook-site-cookies-running-\(UUID().uuidString)")!)
+        var held = false, seen: [String]?
+        mirror.hasAccess = { [weak mirror] _ in
+            guard let mirror, !held else { return true }
+            held = true
+            mirror.hold(nil, isPrivate: true)
+            mirror.whenCurrent(within: .seconds(5)) { _ in target.httpCookieStore.getAllCookies { seen = $0.map(\.name) } }
+            return true
+        }
+        mirror.follow(regular, isPrivate: false)
+        spin(10) { seen != nil }
+        precondition(held && seen == [], "a private window's page would load with \(seen?.count ?? -1) cookies")
+        mirror.release()
         mirror.follow(nil, isPrivate: false)
         spin(1) { false }
     }
