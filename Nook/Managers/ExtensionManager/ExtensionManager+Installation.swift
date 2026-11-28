@@ -415,6 +415,7 @@ extension ExtensionManager {
         var placedNewFiles = false
         var insertedRecord: ExtensionEntity?
         let previousRecord = existing.map(RecordSnapshot.init)
+        let previousVersion = existing?.version
         func putBack() {
             extensionContexts[extensionId] = running
             if placedNewFiles { try? fm.removeItem(at: finalDir) }
@@ -506,7 +507,7 @@ extension ExtensionManager {
             do {
                 let webExtension = try await WKWebExtension(resourceBaseURL: finalDir)
                 try registerContext(for: entity, webExtension: webExtension, restoringGrants: !takesOver,
-                                    load: existing == nil ? .install : .update)
+                                    load: previousVersion.map { .update(from: $0) } ?? .install)
             } catch {
                 guard carriedID != nil else {
                     putBack()

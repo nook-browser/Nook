@@ -61,8 +61,22 @@ final class ExtensionCompatBridge {
     private var known: Set<String> = []
     /// Why a context loaded, which WebKit cannot tell: it fires `runtime.onInstalled` with reason "install" for every load
     /// after its controller's first five seconds, an enable among them (measured, Task 21). The shim asks before it hands
-    /// the extension that event.
-    enum Load: String { case install, update, launch, enable }
+    /// the extension that event. Remove when WebKit tells an enable and a start from an install.
+    enum Load {
+        case install, launch, enable
+        /// Over an installed version, which may be the same one.
+        case update(from: String)
+
+        /// What the shim is told.
+        var answer: [String: Any] {
+            switch self {
+            case .install: ["kind": "install"]
+            case .launch: ["kind": "launch"]
+            case .enable: ["kind": "enable"]
+            case .update(let from): ["kind": "update", "previousVersion": from]
+            }
+        }
+    }
     private var loads: [String: Load] = [:]
     /// Contexts whose `nativeMessaging` permission is Nook's addition and not the extension's own.
     private var ownedChannels: Set<String> = []
@@ -138,7 +152,7 @@ final class ExtensionCompatBridge {
             return reply(nil, NSError(domain: "NookExtensionCompat", code: 1, userInfo: [NSLocalizedDescriptionKey: text]))
         }
         if name == "nook", method == "load" {
-            return reply(["result": loads[context.uniqueIdentifier].map { $0.rawValue as Any } ?? NSNull()], nil)
+            return reply(["result": loads[context.uniqueIdentifier].map { $0.answer as Any } ?? NSNull()], nil)
         }
         if name == "nook" {
             if let answer = channel(method, context, later: { reply(["result": $0], nil) }) { reply(["result": answer], nil) }

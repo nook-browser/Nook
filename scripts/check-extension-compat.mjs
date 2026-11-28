@@ -2404,9 +2404,10 @@ assert.equal(boxes().length, 4);
 
 // runtime.onInstalled: WebKit says "install" for every load after its controller's first five seconds, an enable among them
 // (measured, Task 21). Such an event waits for what Nook says the load was.
-async function lifecycle(kind, details, { listen = 'both', setTimeout: timer } = {}) {
+async function lifecycle(kind, details, { listen = 'both', setTimeout: timer, previousVersion } = {}) {
+  const answer = kind === undefined || kind === 'never' ? kind : Object.assign({ kind }, previousVersion ? { previousVersion } : {});
   const page = load('chrome', 'extension', {
-    before: 'chrome.runtime.onInstalled = liveEvent(); chrome.runtime.onStartup = liveEvent();' + (kind === undefined ? '' : `nook.load = ${JSON.stringify(kind)};`),
+    before: 'chrome.runtime.onInstalled = liveEvent(); chrome.runtime.onStartup = liveEvent();' + (answer === undefined ? '' : `nook.load = ${JSON.stringify(answer)};`),
     globals: timer ? { setTimeout: timer } : {} });
   page.run(`globalThis.heard = []`);
   if (listen !== 'startup') page.run(`chrome.runtime.onInstalled.addListener(d => heard.push('installed ' + d.reason + ' ' + (d.previousVersion || '-')))`);
@@ -2418,8 +2419,10 @@ async function lifecycle(kind, details, { listen = 'both', setTimeout: timer } =
 const installEvent = { reason: 'install' };
 let life = await lifecycle('install', installEvent);
 assert.deepEqual([life.heard, life.asked], ['installed install -', 1]);
-// An update to the same version, which WebKit cannot tell from an install, goes as WebKit gave it.
-assert.equal((await lifecycle('update', installEvent)).heard, 'installed install -');
+// An update to the same version, which WebKit cannot tell from an install, is the update Chrome reports, from the version
+// that ran before; the manifest's when Nook does not say.
+assert.equal((await lifecycle('update', installEvent, { previousVersion: '1.1' })).heard, 'installed update 1.1');
+assert.equal((await lifecycle('update', installEvent)).heard, 'installed update 1.2');
 // Enabled again: nothing, as in Chrome.
 assert.equal((await lifecycle('enable', installEvent)).heard, '');
 // A set that started late: onStartup once, which WebKit never fires then, and no onInstalled.
@@ -2436,9 +2439,10 @@ assert.deepEqual([life.heard, life.asked], ['installed update 1.0', 0]);
 assert.equal((await lifecycle(undefined, installEvent)).heard, 'installed install -');
 // A Nook that never answers: after ten seconds, as WebKit gave it.
 const tenSeconds = [];
-life = await lifecycle('never', installEvent, { setTimeout: (f, ms) => (ms >= 10000 ? tenSeconds.push(f) : setTimeout(f, ms)) });
+life = await lifecycle('never', installEvent, { setTimeout: (f, ms) => (ms >= 1000 ? tenSeconds.push([f, ms]) : setTimeout(f, ms)) });
 assert.equal(life.heard, '');
-tenSeconds.forEach(f => f());
+assert.deepEqual(tenSeconds.map(t => t[1]), [10000]);
+tenSeconds.forEach(t => t[0]());
 await pause(10);
 assert.equal(life.run('heard.join()'), 'installed install -');
 // The shim's own listener is not the extension's; a listener removed before the answer is not called; one question for all.

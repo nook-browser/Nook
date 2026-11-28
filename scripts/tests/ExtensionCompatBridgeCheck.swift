@@ -134,10 +134,15 @@ struct ExtensionCompatBridgeCheck {
         }
         // Nook never described this load: no answer, and the shim hands the event on as WebKit gave it.
         precondition(ask() is NSNull)
-        for load in [B.Load.install, .update, .launch, .enable] {
+        for (load, kind) in [(B.Load.install, "install"), (.launch, "launch"), (.enable, "enable")] {
             bridge.contextLoaded(context, ownsChannel: true, nativeMessagingGranted: false, load: load)
-            precondition(ask() as? String == load.rawValue, "\(load)")
+            let answer = ask() as? [String: Any]
+            precondition(answer?["kind"] as? String == kind && answer?["previousVersion"] == nil, kind)
         }
+        // An update names the version that ran before: the shim reports a reinstall of the same version as an update from it.
+        bridge.contextLoaded(context, ownsChannel: true, nativeMessagingGranted: false, load: .update(from: "0.9"))
+        let update = ask() as? [String: Any]
+        precondition(update?["kind"] as? String == "update" && update?["previousVersion"] as? String == "0.9")
         bridge.contextUnloaded(context)
         precondition(ask() is NSNull)
     }

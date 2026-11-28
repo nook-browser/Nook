@@ -305,14 +305,16 @@
 
   // WebKit fires runtime.onInstalled with reason "install" for every load after its controller's first five seconds: an
   // extension enabled again, or the extensions of a set that wakes when a window of its profile opens (measured, Task 21).
-  // Such an event waits until Nook says what the load was. For an install or an update it reaches the extension's
-  // listeners; for a set that started it is onStartup, which WebKit then never fires; for an enable it is nothing, as in
-  // Chrome. Without an answer it goes as WebKit gave it. Any other reason is a version change WebKit saw, and goes at once.
-  var loadKind = null, installEvents = [];
+  // Such an event waits until Nook says what the load was. For an install it reaches the extension's listeners; for an
+  // update to the same version it is the update Chrome reports, from the version that ran before; for a set that started
+  // it is onStartup, which WebKit then never fires; for an enable it is nothing, as in Chrome. Without an answer it goes as
+  // WebKit gave it. Any other reason is a version change WebKit saw, and goes at once. Remove when WebKit tells an enable
+  // and a start from an install.
+  var LOAD_WAIT = 10000, loadKind = null, installEvents = [];
   function askLoad() {
     if (!loadKind) loadKind = new Promise(function (done) {
       native('nook', 'load').then(done, function () { done(null); });
-      setTimeout(function () { done(null); }, 10000);
+      setTimeout(function () { done(null); }, LOAD_WAIT);
     });
     return loadKind;
   }
@@ -320,9 +322,18 @@
     var runtime = root.runtime, event = runtime.onInstalled;
     if (!send || !event || typeof event.addListener !== 'function' || installEvents.indexOf(event) >= 0) return;
     installEvents.push(event);
+    // 'deliver', 'start', 'drop', or the details of the update to deliver instead.
     function verdict(details) {
       if (!details || details.reason !== 'install') return Promise.resolve('deliver');
-      return askLoad().then(function (kind) { return kind === 'launch' ? 'start' : kind === 'enable' ? 'drop' : 'deliver'; });
+      return askLoad().then(function (load) {
+        var kind = load && load.kind;
+        if (kind === 'launch') return 'start';
+        if (kind === 'enable') return 'drop';
+        if (kind !== 'update') return 'deliver';
+        var from = load.previousVersion;
+        if (typeof from !== 'string') try { from = runtime.getManifest().version; } catch (e) { from = undefined; }
+        return Object.assign({}, details, { reason: 'update', previousVersion: from });
+      });
     }
     var started = rewire(runtime.onStartup, function (f, args) { return f.apply(this, args); });
     // The shim's own listener, so that the event reaches this realm when the extension listens for onStartup alone.
@@ -330,7 +341,10 @@
     rewire(event, function (f, args, live) {
       var self = this;
       if (!args[0] || args[0].reason !== 'install') return f.apply(self, args);
-      verdict(args[0]).then(function (v) { if (v === 'deliver' && live()) f.apply(self, args); });
+      verdict(args[0]).then(function (v) {
+        if (!live() || v === 'start' || v === 'drop') return;
+        f.apply(self, v === 'deliver' ? args : [v].concat(args.slice(1)));
+      });
     });
   }
 
