@@ -369,6 +369,21 @@ assert.equal(r62Page.run(`urls.splice(0).join('\\n')`), 'https://site.test/ http
 // An extension without the offscreen API has only panels among its windowless pages.
 assert.equal(r62Send(r62Realm(['sidePanel'], r62Worker), 'panel'), r62Panel);
 
+// contentScriptForExtensionPagesRefused (ruling R63): a script registered for an extension's own pages is refused in
+// Chrome's words, in either form of the call, and WebKit never sees it; any other script goes through.
+const r63 = load('chrome', 'extension', { permissions: ['scripting'] });
+await assert.rejects(r63.run(`chrome.scripting.registerContentScripts([{ id: 'ok', matches: ['https://example.com/*'], js: ['a.js'] }, { id: 'x', matches: ['https://a.test/*', 'chrome-extension://*/*'], js: ['a.js'] }])`),
+                     { message: "Script with ID 'x' has invalid value for matches[1]: Invalid scheme." });
+assert.equal(await r63.run(`new Promise(done => chrome.scripting.registerContentScripts([{ id: 'y', matches: ['https://a.test/*'], excludeMatches: ['CHROME-EXTENSION://abc/*'], js: ['a.js'] }], () => done(chrome.runtime.lastError.message)))`),
+             "Invalid call to runtime.sendNativeMessage(). Script with ID 'y' has invalid value for excludeMatches[0]: Invalid scheme.");
+assert.equal(r63.run('chrome.scripting.registered'), undefined);
+await r63.run(`chrome.scripting.registerContentScripts([{ id: 'fine', matches: ['https://example.com/*'], js: ['a.js'] }])`);
+assert.equal(r63.run('chrome.scripting.registered[0].id'), 'fine');
+// Such a pattern is never reported as granted, nor asked for; any other origin is WebKit's to answer.
+assert.equal(await r63.run(`chrome.permissions.contains({ origins: ['https://a.test/*', 'chrome-extension://*/*'] })`), false);
+assert.equal(await r63.run(`chrome.permissions.request({ origins: ['Chrome-Extension://abc/*'] })`), false);
+assert.equal(await r63.run(`chrome.permissions.contains({ origins: ['https://a.test/*'] })`), true);
+
 // webNavigation's two same-document events. Nook names the tab by address and place; the id comes from
 // WebKit's own tabs.onUpdated for the same change, whichever of the two arrives first.
 assert.equal(run('chrome.webNavigation.onHistoryStateUpdated.hasListeners()'), false);

@@ -410,6 +410,57 @@
     follow();
   }
 
+  // A content script for an extension's own pages: Chrome refuses that scheme in a pattern, and in Nook a frame host's
+  // page is under it, where such a script could speak to a framed site as another extension (Task 19, ruling R63).
+  // Refused here in Chrome's words, before WebKit sees it.
+  function refusedScheme(scripts) {
+    if (!Array.isArray(scripts)) return null;
+    for (var i = 0; i < scripts.length; i++) {
+      var script = scripts[i] || {};
+      var lists = [['matches', script.matches], ['excludeMatches', script.excludeMatches]];
+      for (var j = 0; j < lists.length; j++) {
+        var list = Array.isArray(lists[j][1]) ? lists[j][1] : [];
+        for (var k = 0; k < list.length; k++) {
+          if (/^chrome-extension:/i.test(String(list[k]))) {
+            return "Script with ID '" + script.id + "' has invalid value for " + lists[j][0] + '[' + k + ']: Invalid scheme.';
+          }
+        }
+      }
+    }
+    return null;
+  }
+  function extensionPages(root) {
+    [[root.scripting, ['registerContentScripts', 'updateContentScripts']], [root.userScripts, ['register', 'update']]].forEach(function (pair) {
+      var api = pair[0];
+      if (!api) return;
+      pair[1].forEach(function (name) {
+        var call = api[name];
+        if (typeof call !== 'function' || call.nookExtensionPages) return;
+        var guarded = function (scripts) {
+          var refused = refusedScheme(scripts);
+          return refused ? settle(root, arguments, Promise.reject(new Error(refused))) : call.apply(this, arguments);
+        };
+        guarded.nookExtensionPages = true;
+        keep.push(api);
+        api[name] = guarded;
+      });
+    });
+    // Nook never grants such a pattern, so it is never reported as granted, nor asked for.
+    var permissions = root.permissions;
+    ['contains', 'request'].forEach(function (name) {
+      var call = permissions && permissions[name];
+      if (typeof call !== 'function' || call.nookExtensionPages) return;
+      var guarded = function (query) {
+        var origins = query && query.origins;
+        if (Array.isArray(origins) && origins.some(function (o) { return /^chrome-extension:/i.test(String(o)); })) return answer(arguments, false);
+        return call.apply(this, arguments);
+      };
+      guarded.nookExtensionPages = true;
+      keep.push(permissions);
+      permissions[name] = guarded;
+    });
+  }
+
   // WebKit's address patterns have no port and match every port of a host. Chrome's may name one.
   var PORT = /^([a-z*][a-z0-9+.*-]*:\/\/[^\/:\[]+):(\d+|\*)(?=\/|$)/i;
   function portless(value) {
@@ -1942,7 +1993,7 @@
   roots.forEach(function (root) {
     // newTabs after surface: tabGroups keeps WebKit's own tabs.get, from before the per-tab pass newTabs adds. external
     // after surface too, which gives onMessageExternal where WebKit has none.
-    [channel, startup, answers, ownChannel, surface, external, alarms, newTabs].forEach(function (part) { try { part(root); } catch (e) {} });
+    [channel, startup, answers, extensionPages, ownChannel, surface, external, alarms, newTabs].forEach(function (part) { try { part(root); } catch (e) {} });
   });
   // After the channel, which it rides on.
   try { webSockets(); } catch (e) {}
