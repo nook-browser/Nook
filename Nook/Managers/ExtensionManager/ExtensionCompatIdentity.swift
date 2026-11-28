@@ -136,7 +136,7 @@ final class ExtensionCompatSilentPage: NSObject, WKNavigationDelegate, WKUIDeleg
         // Nobody can click in it, so nothing in it plays.
         configuration.mediaTypesRequiringUserActionForPlayback = .all
         // By default WebKit suspends a page in no window about 3 s after it loads (measured), and with it the
-        // provider's script that redirects: the flow then ran out its limit (E13).
+        // provider's script that redirects: the flow then ran out its limit.
         configuration.preferences.inactiveSchedulingPolicy = .none
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 1024, height: 768), configuration: configuration)
         view.customUserAgent = userAgent

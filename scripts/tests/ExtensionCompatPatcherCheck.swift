@@ -230,7 +230,7 @@ struct ExtensionCompatPatcherCheck {
         precondition(paged["permissions"] as? [String] == ["storage"] && ExtensionCompatPatcher.addedPermissions(packageAt: pagedRoot).isEmpty)
         precondition(read(pagedRoot, "nook_compat.js") == "owns:false as:chrome")
 
-        // A service worker gets the channel whatever it declares: its WebSocket rides on it (E18). The name stays
+        // A service worker gets the channel whatever it declares: its WebSocket rides on it. The name stays
         // Nook's, so the consent sheet lists what the package asked for and nothing more.
         var worker: [String: Any] = ["background": ["service_worker": "sw.js"], "permissions": ["storage"]]
         let workerRoot = try package("worker", ["sw.js": "self.x = 1;"])
@@ -359,7 +359,7 @@ struct ExtensionCompatPatcherCheck {
         print("ExtensionCompatPatcherCheck passed")
     }
 
-    /// extensionPagePatternsStripped (rulings R63 and R67): no package keeps a pattern for extension pages, of either scheme
+    /// extensionPagePatternsStripped: no package keeps a pattern for extension pages, of either scheme
     /// WebKit's patterns take for them, in a content script or a host permission of either manifest version; a content
     /// script left with no pattern goes, and the list with it when none is left; nothing else changes, and a second run
     /// changes nothing.

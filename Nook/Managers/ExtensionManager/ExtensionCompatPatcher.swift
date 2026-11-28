@@ -28,7 +28,7 @@ enum ExtensionCompatPatcher {
     static let channelPermission = "nativeMessaging"
     /// Permissions whose APIs `ExtensionCompatBridge` answers natively. A package that declares
     /// one gets the channel; a package that declares none is left without it, unless its
-    /// background is a service worker, whose WebSocket rides on the channel (E18).
+    /// background is a service worker, whose WebSocket rides on the channel: WebKit's own freezes the extension.
     static let bridgedPermissions: Set<String> = ["offscreen", "webNavigation", "idle", "notifications", "management", "identity", "sidePanel", "debugger", "tabGroups", "downloads"]
     static let pageTag = "<script src=\"/\(shimFile)\"></script>"
     private static let maxPageBytes = 4 << 20
@@ -36,9 +36,9 @@ enum ExtensionCompatPatcher {
     // MARK: - Patterns for extension pages
 
     /// The schemes of extension pages that WebKit's match patterns take: its own, and Chrome's, which Nook registers for a
-    /// frame host's page (Task 19). No other scheme of an extension page parses (measured, Task 20). A content script
+    /// frame host's page. No other scheme of an extension page parses (measured). A content script
     /// for them would run in another extension's page with that extension's API; Chrome refuses both schemes in a
-    /// content script's pattern, so no package needs one (rulings R63 and R67).
+    /// content script's pattern, so no package needs one.
     static let extensionPageSchemes = ["chrome-extension", "webkit-extension"]
 
     /// Whether a match pattern or an address names one of those schemes.

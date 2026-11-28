@@ -4,10 +4,10 @@
 //  Nook
 //
 //  A store build's side panel may frame its own site, and the site may demand `frame-ancestors
-//  chrome-extension://<id>`: under Nook's `webkit-extension://` origin WebKit refuses the frame (E23), and
+//  chrome-extension://<id>`: under Nook's `webkit-extension://` origin WebKit refuses the frame, and
 //  under the Chrome origin it blocks every script of the framed page, since it applies its Manifest V3
-//  policy to every document of an MV3 extension page's view (E24). A view of an MV2 context with the
-//  Chrome origin shows the site and runs it (E26). So Nook generates a companion extension for the
+//  policy to every document of an MV3 extension page's view. A view of an MV2 context with the
+//  Chrome origin shows the site and runs it (all three measured). So Nook generates a companion extension for the
 //  store build, loads it in the same controller, and shows the framed address in a view of it laid
 //  over the panel's frame; the two pages talk through Nook (`hostedFrames` in the shim). Remove when
 //  WebKit stops applying its MV3 policy to framed web documents.
@@ -117,7 +117,7 @@ final class ExtensionFrameHost {
             ExtensionManager.logger.error("Frame host for \(id, privacy: .public) not written: \(error.localizedDescription, privacy: .public)")
             return nil
         }
-        // WebKit takes a context's origin only in a scheme it knows (E23).
+        // WebKit takes a context's origin only in a scheme it knows.
         WKWebExtension.MatchPattern.registerCustomURLScheme("chrome-extension")
         guard let package = try? await WKWebExtension(resourceBaseURL: folder), context.isLoaded else { return nil }
         let companion = WKWebExtensionContext(for: package)
@@ -209,7 +209,7 @@ final class ExtensionFrameHost {
     final class HostedFrame: PopupUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
         let token: String
         let view: WKWebView
-        /// Opens an address in a tab of the panel's window (ruling R35).
+        /// Opens an address in a tab of the panel's window.
         var openTab: ((URL) -> Void)?
         /// The frame left the panel's page; the panel lets go of this.
         var gone: (() -> Void)?
@@ -242,7 +242,7 @@ final class ExtensionFrameHost {
             guard let wrapper = components.url else { return nil }
             // Handlers are keyed by name, so the view gets a controller of its own, as the panel's does.
             configuration.userContentController = WKUserContentController()
-            // As the panel's: an agent run may live in it while another tab is selected (E15).
+            // As the panel's: an agent run may live in it while another tab is selected.
             configuration.preferences.inactiveSchedulingPolicy = .none
             let view = PanelWebView(frame: .zero, configuration: configuration)
             view.isInspectable = true
@@ -407,7 +407,7 @@ final class ExtensionFrameHost {
         // MARK: WKNavigationDelegate
 
         /// The wrapper stays the page Nook gave it, and the framed page anywhere its frame goes. Anything else for the top
-        /// opens in a tab of the panel's window (ruling R35).
+        /// opens in a tab of the panel's window.
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             guard navigationAction.targetFrame?.isMainFrame == true, navigationAction.request.url != wrapper

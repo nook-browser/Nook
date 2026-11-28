@@ -60,7 +60,7 @@ final class ExtensionCompatBridge {
     /// Contexts the app has described. One it has not is treated as holding the channel alone.
     private var known: Set<String> = []
     /// Why a context loaded, which WebKit cannot tell: it fires `runtime.onInstalled` with reason "install" for every load
-    /// after its controller's first five seconds, an enable among them (measured, Task 21). The shim asks before it hands
+    /// after its controller's first five seconds, an enable among them (measured). The shim asks before it hands
     /// the extension that event. Remove when WebKit tells an enable and a start from an install.
     enum Load {
         case install, launch, enable

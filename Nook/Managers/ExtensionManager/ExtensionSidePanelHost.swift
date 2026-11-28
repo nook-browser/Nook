@@ -110,7 +110,7 @@ final class ExtensionSidePanelHost {
         configuration.userContentController = WKUserContentController()
         PopupClipboardHandler.install(in: configuration.userContentController, retainedBy: manager)
         // While another tab is selected the page is in no window, where WebKit would suspend it, and an agent run
-        // lives in it (E15). This copy's preferences are its own.
+        // lives in it (measured). This copy's preferences are its own.
         configuration.preferences.inactiveSchedulingPolicy = .none
         let view = PanelWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 720), configuration: configuration)
         view.isInspectable = true
@@ -134,7 +134,7 @@ final class ExtensionSidePanelHost {
             guard let self, let panel, panel.recovering else { return }
             self.close(panel)
         }
-        // A store build's own site in a frame is shown by the frame host (Task 19, E23, E24). Its handler is there from the
+        // A store build's own site in a frame is shown by the frame host. Its handler is there from the
         // page's start: the shim takes part only where it finds it.
         let frameHosts = manager.frameHost.hosts(for: context)
         if !frameHosts.isEmpty {
@@ -348,13 +348,13 @@ final class ExtensionSidePanelHost {
         give(panel.keyView, in: window)
     }
 
-    /// Whether `responder` is in a panel of `set`: the agent's keys may take first responder from it (ruling R32).
+    /// Whether `responder` is in a panel of `set`: the agent's keys may take first responder from it.
     func isPanel(_ responder: NSResponder, of set: UUID) -> Bool {
         guard let view = responder as? NSView else { return false }
         return panels.contains { $0.set == set && view.isDescendant(of: $0.view) }
     }
 
-    // MARK: - Keyboard (ruling R30)
+    // MARK: - Keyboard
 
     /// A window has one first responder, which the agent takes for the page it drives. The person's own keys go where
     /// they last clicked: into the panel when that was the panel, or when they just opened it. `DebuggerProtocol` hands

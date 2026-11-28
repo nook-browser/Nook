@@ -304,7 +304,7 @@
   }
 
   // WebKit fires runtime.onInstalled with reason "install" for every load after its controller's first five seconds: an
-  // extension enabled again, or the extensions of a set that wakes when a window of its profile opens (measured, Task 21).
+  // extension enabled again, or the extensions of a set that wakes when a window of its profile opens (measured).
   // Such an event waits until Nook says what the load was. For an install it reaches the extension's listeners; for an
   // update to the same version it is the update Chrome reports, from the version that ran before; for a set that started
   // it is onStartup, which WebKit then never fires; for an enable it is nothing, as in Chrome. Without an answer it goes as
@@ -457,8 +457,8 @@
   }
 
   // A content script for extension pages, under either scheme WebKit's patterns take for them: Chrome refuses both, and
-  // in Nook such a script runs in another extension's page with that extension's API, a frame host's page included
-  // (Task 19, rulings R63 and R67). Refused here in Chrome's words (read from Chrome for Testing 157, which names
+  // in Nook such a script runs in another extension's page with that extension's API, a frame host's page included.
+  // Refused here in Chrome's words (read from Chrome for Testing 157, which names
   // excludeMatches exclude_matches), before WebKit sees it.
   var EXTENSION_PAGES = /^(chrome|webkit)-extension:/i;
   function refusedScheme(scripts) {
@@ -1083,8 +1083,8 @@
   // generic stub. Claude 1.0.109's offscreen document makes its GIF a blob: URL, and its worker downloads it (measured).
   // No context of that extension can fetch a blob: or data: URL: its CSP's connect-src names neither (measured in Nook,
   // the offscreen document's own blob included). So a blob the calling page made is read here, from the Blob itself;
-  // any other URL goes as it is, and Nook reads the blob in the page it hosts that made it (ruling R41) or decodes a data:
-  // URL. Nook refuses http(s) (ruling R47).
+  // any other URL goes as it is, and Nook reads the blob in the page it hosts that made it or decodes a data:
+  // URL. Nook refuses http(s).
   function downloadsAPI(root, def) {
     var downloads = root.downloads;
     def.functions.forEach(function (f) { if (f !== 'download' && f !== 'search') downloads[f] = stubFunction(f); });
@@ -1454,9 +1454,9 @@
     };
   }
   // One proxy per port object WebKit hands out, which is one per onConnect listener (measured): the same proxy in that
-  // port's onMessage and onDisconnect (ruling R65). Its methods run on the port itself, and reflection reads what `get`
+  // port's onMessage and onDisconnect. Its methods run on the port itself, and reflection reads what `get`
   // answers. `ended` says how the port ended: 'self' when the extension disconnected it, which in Chrome fires nothing at
-  // that end and in WebKit fires its onDisconnect (measured, Task 20), so the shim keeps it quiet.
+  // that end and in WebKit fires its onDisconnect (measured), so the shim keeps it quiet.
   var proxies = new WeakMap();
   function senderProxy(port, sender) {
     var known = proxies.get(port);
@@ -1523,7 +1523,7 @@
     };
   }
   // WebKit tells neither end of a port that the other went: not on disconnect(), not when the page that opened it closes,
-  // however Nook closes it, nor when it loads another page (measured, Task 20). When a side panel or the offscreen
+  // however Nook closes it, nor when it loads another page (measured). When a side panel or the offscreen
   // document goes, Nook ends its tab and WebKit fires tabs.onRemoved in the extension's realms. Each port that came from
   // that tab is then disconnected here, which fires its onDisconnect at this end once, as in Chrome, and leaves its
   // postMessage throwing as a disconnected port's does. Remove when WebKit delivers onDisconnect to the other end.
@@ -1557,10 +1557,10 @@
       rewire(root.tabs.onRemoved, dropping(1));
     }
     // Chrome names those pages under its own scheme, and a build for Chrome may check that: Claude's worker takes its side
-    // panel's ports and tool relay only from a sender with no tab under `chrome-extension://<id>/` (measured, Task 19).
-    // Only a side panel's sender is renamed (ruling R52): the offscreen document keeps WebKit's address, as the worker's
+    // panel's ports and tool relay only from a sender with no tab under `chrome-extension://<id>/` (measured).
+    // Only a side panel's sender is renamed: the offscreen document keeps WebKit's address, as the worker's
     // clients list it. Nook marks the offscreen document's tab pinned and no side panel's, so the first event is decided
-    // from the tab it comes with (ruling R62).
+    // from the tab it comes with.
     var own = g.location.protocol + '//' + g.location.host, chromeOwn = 'chrome-extension://' + root.runtime.id;
     function asChrome(sender, tab) {
       if (IDENTITY === 'firefox' || tab.pinned === true || typeof sender.url !== 'string' || sender.url.indexOf(own + '/') !== 0) return;
@@ -1818,7 +1818,7 @@
   }
 
   // A WebSocket that a service worker can open. In the system WebKit of macOS 27.2 a worker's `new WebSocket(url)` to an
-  // address its policy allows never returns (E18): WebKit runs the worker on its process's main run loop, and the
+  // address its policy allows never returns (measured): WebKit runs the worker on its process's main run loop, and the
   // socket's channel waits on that same thread (sample: WorkerMainRunLoop::postTaskForMode, constructJSWebSocket1,
   // WebSocket::connect, WorkerThreadableWebSocketChannel, waitWithSTWParticipation, BinarySemaphore::waitUntil). The
   // worker, the offscreen document and the side panel share that process, so the whole extension freezes for good.
@@ -1938,7 +1938,7 @@
     ['url', 'readyState', 'protocol', 'bufferedAmount'].forEach(function (name) {
       member(name, function () { return state(this)[name]; });
     });
-    // shortcut: no Sec-WebSocket-Extensions is reported (ruling R43), so extensions stays empty; report it when one matters.
+    // shortcut: no Sec-WebSocket-Extensions is reported, so extensions stays empty; report it when one matters.
     member('extensions', function () { state(this); return ''; });
     member('binaryType', function () { return state(this).binaryType; }, function (value) {
       if (value === 'blob' || value === 'arraybuffer') state(this).binaryType = value;
@@ -2014,7 +2014,7 @@
     }
     // CSP3 matches the address the handshake fetches, which is http: for ws: and https: for wss:.
     // shortcut: scheme sources, host sources (a `*.` wildcard, a port, a path), 'self', * and 'none' only; a nonce, a
-    // hash or another keyword matches nothing (ruling R43). Read more forms when an extension needs them.
+    // hash or another keyword matches nothing. Read more forms when an extension needs them.
     function sourceMatches(source, u) {
       var scheme = u.protocol === 'wss:' ? 'https' : 'http', own = g.location.protocol.slice(0, -1), lower = source.toLowerCase();
       function schemeMatches(a) { return a === scheme || (a === 'http' && scheme === 'https') || a === 'ws' || (a === 'wss' && scheme === 'https'); }
@@ -2042,8 +2042,8 @@
   }
 
   // A side panel's frame of one of the extension's own sites, which Nook shows in a view of its own laid over the frame
-  // (Task 19): under Nook's origin WebKit refuses the frame (E23), and under the Chrome origin it blocks the framed page's
-  // scripts (E24). The frame stays on its first, empty document. What the extension posts to it and what the site posts
+  // (measured): under Nook's origin WebKit refuses the frame, and under the Chrome origin it blocks the framed page's
+  // scripts. The frame stays on its first, empty document. What the extension posts to it and what the site posts
   // back cross through Nook as JSON, ports too. Nook gives its handler to the side panels of store builds only.
   // shortcut: one hosted frame per panel, no ports through ports, a port lives as long as its frame; widen if an
   // extension needs more.

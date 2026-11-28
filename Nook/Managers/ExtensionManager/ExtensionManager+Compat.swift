@@ -88,7 +88,7 @@ extension ExtensionManager {
         compatBridge.register(compatDebugger)
         compatBridge.register(ExtensionCompatTabGroups(bridge: compatBridge))
 
-        // A service worker's WebSocket, which WebKit would freeze (E18). The shim opens one port per socket.
+        // A service worker's WebSocket, which WebKit would freeze (measured). The shim opens one port per socket.
         let sockets = ExtensionCompatWebSocket()
         sockets.userAgent = PlatformUserAgent.custom
         sockets.chromeIDVerified = { [weak self] in self?.hasStoreVerifiedChromeID($0) ?? false }
@@ -140,7 +140,7 @@ extension ExtensionManager {
 
     // MARK: - chrome.debugger
 
-    /// The tab as `context` may drive it (rulings R14, R17): a tab of this set with a web view, whose committed
+    /// The tab as `context` may drive it: a tab of this set with a web view, whose committed
     /// document is one `ExtensionCompatDebugger.mayDrive` allows; a private tab only for an extension allowed in
     /// private windows. Asked for every command, event and dialog.
     private func debuggerPage(_ itemID: UUID, for context: WKWebExtensionContext) -> DebuggerPage? {
@@ -158,7 +158,8 @@ extension ExtensionManager {
     }
 
     /// Keys type only into the first responder of their window: a page a browser window shows becomes it, as far as
-    /// ruling R32 lets it. In its own panel the page is first responder already.
+    /// `ExtensionCompatDebugger.pageMayTakeFirstResponder` lets it. In its own panel the page is first responder
+    /// already.
     private func prepareInput(_ webView: WKWebView) {
         guard let window = webView.window, !(window is DrivenPagePanel), window.firstResponder !== webView,
               ExtensionCompatDebugger.pageMayTakeFirstResponder(webView, from: window.firstResponder, of: window,
@@ -187,7 +188,7 @@ extension ExtensionManager {
         } : nil
     }
 
-    /// A debugged tab's main frame started a navigation or committed a document (ruling R5), in the commit callback
+    /// A debugged tab's main frame started a navigation or committed a document, in the commit callback
     /// itself: a client that may not see the new document is detached before anything else runs.
     func debuggerLoadingChanged(_ session: PageSession) {
         let itemID = session.itemID
@@ -287,7 +288,7 @@ extension ExtensionManager {
     // MARK: - The cookies of an extension's own sites
 
     /// A store build's pages check the person's session on the sites its `externally_connectable` names, in the set's
-    /// store, where nothing signed them in (E21, E22). Those sites' cookies are copied there from the profile a sign-in
+    /// store, where nothing signed them in (measured). Those sites' cookies are copied there from the profile a sign-in
     /// would use, and followed, for as long as the extension is loaded and may reach them. A sideload, even one with a
     /// store build's key, gets none.
     private func mirrorSiteCookies(of context: WKWebExtensionContext) {
@@ -329,9 +330,9 @@ extension InstalledExtension {
 
 extension WKWebExtension.MatchPattern {
     /// False for a pattern that names extension pages, under either scheme WebKit's patterns take for them: no context is
-    /// ever granted one (rulings R63 and R67). With the strip (`ExtensionCompatPatcher.stripExtensionPagePatterns`),
+    /// ever granted one. With the strip (`ExtensionCompatPatcher.stripExtensionPagePatterns`),
     /// the shim's refusal and the denial in `registerContext`, no extension's script reaches another extension's page,
-    /// except in one case (measured, Task 20; accepted, ruling R68): an extension granted every host of http or https
+    /// except in one case, measured and kept as a known limit: an extension granted every host of http or https
     /// (`<all_urls>`, `*://*/*`, `https://*/*`, even `https://*/x/*`) or any `file://` pattern that registers, at run
     /// time, a content script whose pattern names an extension-page scheme. WebKit injects it, MAIN world too, whatever
     /// is denied to that extension, pattern or address, and whenever it was denied. Short of `unsupportedAPIs` dropping
@@ -342,7 +343,7 @@ extension WKWebExtension.MatchPattern {
     var mayBeGranted: Bool { !ExtensionCompatPatcher.namesExtensionPages(String(describing: self)) }
 
     /// Every page of every extension, denied to each context: a granted `<all_urls>` covers extension pages, and
-    /// `scripting.executeScript` ran in another extension's page in a tab with that page's API (measured, Task 20).
+    /// `scripting.executeScript` ran in another extension's page in a tab with that page's API (measured).
     /// WebKit keeps a context's own pages its own whatever is denied. Remove when WebKit's `<all_urls>` stops covering
     /// other extensions' pages.
     static var extensionPages: WKWebExtension.MatchPattern? { try? WKWebExtension.MatchPattern(string: "webkit-extension://*/*") }

@@ -280,7 +280,7 @@ enum DebuggerProtocol {
         return commands
     }
 
-    /// Ruling R51: the only names a client's `commands` may carry out, without their colon. No other string ever becomes
+    /// The only names a client's `commands` may carry out, without their colon. No other string ever becomes
     /// a selector. shortcut: undo and redo are left out: a web view's undo manager is its window's, which a driven page in
     /// the person's window shares with the person's own fields, so an agent's undo could take back the person's typing.
     private static let editingActions: [String: Selector] = [
@@ -475,10 +475,10 @@ enum DebuggerProtocol {
         if (!parses(code)) return null;
         // The tokens, enough to pair braces: comments, and what strings, templates and regular expressions hold, are
         // skipped. A block is bare when its `{` starts a statement (first, or after `;`, `{` or `}`) or follows a label.
-        // Ruling R64: the tokens only propose where the last statement starts and ends; the engine's parses decide whether
+        // The tokens only propose where the last statement starts and ends; the engine's parses decide whether
         // a proposal is kept. Each parse below says what it vouches for. One decision is left to the tokens: whether the
         // statement is a declaration (see `declares`).
-        // Ruling R55: where the tokens cannot know what JavaScript reads, the code stays unrewritten: a lone `\r`, U+2028
+        // Where the tokens cannot know what JavaScript reads, the code stays unrewritten: a lone `\r`, U+2028
         // or U+2029 (they end a `//` comment, and the join test below drops what the tokens skip as one); a `-->` after a
         // comment on its line; a `/` after `}` (block or object), or after `of`, `yield` or `await` (each a name
         // somewhere: `await` in a nested function that is not async); a string or regular expression that meets a line
@@ -615,8 +615,8 @@ enum DebuggerProtocol {
           // for a comment's text: not tried. Where that is right, the `break;` probe below refuses it too; where the tokens
           // are wrong and the `;` is code, the statement after it may open with a declaration they cannot see.
           if ((next && next.start < s) || (s > 0 && code[s - 1] !== '\n' && (j < 0 || tokens[j].end !== s))) continue;
-          // After a line break, joined with a space the code must no longer parse: the statement above ends at the break
-          // (Ruling R54). It must parse with `;` in the break (R55) and with a line break and `;` (R74). Where the tokens
+          // After a line break, joined with a space the code must no longer parse: the statement above ends at the
+          // break. It must parse with `;` in the break and with a line break and `;`. Where the tokens
           // end `above` inside a regular expression, or a string not right after a backslash, that line break ends it there
           // and the third text fails. Right after a string's backslash (a line continuation), inside a template's text or
           // a comment, the first two texts differ only in that text, so both parse or neither.

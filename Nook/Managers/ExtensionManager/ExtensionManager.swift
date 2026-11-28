@@ -97,7 +97,7 @@ final class ExtensionManager: NSObject, ObservableObject,
     lazy var frameHost = ExtensionFrameHost(manager: self)
     /// The CDP loader id of the main-frame navigation under way in each debugged tab, from its start to its commit.
     var debuggerLoaderIDs: [UUID: String] = [:]
-    /// Asked when a driven page would take first responder from another responder of a key window (ruling R32).
+    /// Asked when a driven page would take first responder from another responder of a key window.
     var debuggerMayTakeFocus: (NSResponder, WKWebView) -> Bool = { _, _ in false }
     /// The app's one notification delegate. The center holds it weakly.
     var notificationCenter: ExtensionNotificationCenter { .shared }

@@ -24,7 +24,7 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
         let id = UUID()
         let sawTab: (UUID, WKWebExtensionContext) -> Void
         /// The offscreen document's tab reports itself pinned, a side panel's does not: the shim tells the two apart by
-        /// `sender.tab.pinned`, which comes with each message and port (ruling R62). The shim removes a windowless
+        /// `sender.tab.pinned`, which comes with each message and port. The shim removes a windowless
         /// sender's tab in the extension's pages and worker; the marker still shows in `tabs.get` of the tab's id, which
         /// answers it pinned, and in a content script's `sender.tab`, which the shim leaves as WebKit gives it.
         let isOffscreenDocument: Bool
@@ -134,7 +134,7 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
         }
         // AUDIO_PLAYBACK is a reason to have one of these, and nobody can click in it.
         configuration.mediaTypesRequiringUserActionForPlayback = []
-        // WebKit suspends a page in no window by default, and the document's timers stopped (E14). This copy's
+        // WebKit suspends a page in no window by default, and the document's timers stopped (measured). This copy's
         // preferences are its own: the extension's other pages keep WebKit's policy.
         configuration.preferences.inactiveSchedulingPolicy = .none
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 1024, height: 768), configuration: configuration)

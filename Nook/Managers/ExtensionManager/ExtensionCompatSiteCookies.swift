@@ -5,8 +5,8 @@
 //
 //  The cookies of an extension's own sites, the hosts its `externally_connectable.matches` names, mirrored
 //  one way from a profile into the store the extension's pages run in. Those pages run in the extension
-//  set's own store and never in a space's (E21), so a page that checks the person's session on its site
-//  with `credentials: "include"` finds none; with the cookies copied it does (E22), and so does a frame of
+//  set's own store and never in a space's, so a page that checks the person's session on its site
+//  with `credentials: "include"` finds none; with the cookies copied it does (measured), and so does a frame of
 //  that site. Foundation and WebKit only.
 //
 

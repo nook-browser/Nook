@@ -955,7 +955,7 @@ extension ExtensionManager {
         completionHandler:
             @escaping (Set<WKWebExtension.MatchPattern>, Date?) -> Void
     ) {
-        // A pattern for extension pages is never granted, and never shown to the person (ruling R63).
+        // A pattern for extension pages is never granted, and never shown to the person.
         let refused = matchPatterns.filter { !$0.mayBeGranted }
         refused.forEach { extensionContext.setPermissionStatus(.deniedExplicitly, for: $0) }
         let matchPatterns = matchPatterns.subtracting(refused)
@@ -1008,8 +1008,7 @@ extension ExtensionManager {
         for extensionContext: WKWebExtensionContext,
         completionHandler: @escaping (Set<URL>, Date?) -> Void
     ) {
-        // Check each URL against the extension's granted permissions. An extension page's address is never granted
-        // (ruling R63).
+        // Check each URL against the extension's granted permissions. An extension page's address is never granted.
         var granted = Set<URL>()
         var needsPrompt = Set<URL>()
         let urls = urls.filter { !ExtensionCompatPatcher.namesExtensionPages($0.absoluteString) }

@@ -377,7 +377,7 @@ struct DebuggerProtocolCheck {
         await js("return field.value + '|' + field.selectionStart + '-' + field.selectionEnd", web) as? String ?? "nil"
     }
 
-    /// Ruling R51: a client's `commands` are carried out when its key has no binding of its own (AppKit reads it as
+    /// A client's `commands` are carried out when its key has no binding of its own (AppKit reads it as
     /// `noop:`, as for the Cmd-letter shortcuts), once the page has handled the key-down. copy, cut and paste stay out of
     /// these checks: they would touch the person's clipboard.
     @MainActor static func editingCommandsRun(_ web: WKWebView) async {
@@ -614,7 +614,7 @@ struct DebuggerProtocolCheck {
             r = await evaluate(code)
             precondition(r["type"] as? String == "undefined", "\(code) reached into its block: \(r)")
         }
-        // Ruling R54: a line break ends a statement only where the code no longer parses with it joined to the line above.
+        // A line break ends a statement only where the code no longer parses with it joined to the line above.
         // What the code does must be what it does unrewritten: a continuation line, a call or a tagged template on the next
         // line, a body without braces on the head's line or the next. The loop that never ends on a regression comes last.
         await js("window.calls = []; window.y = (...a) => { calls.push('y' + a.join('')); return 3 }; window.g = (...a) => { calls.push('g' + a.join('')); return 5 }", web)
@@ -642,8 +642,8 @@ struct DebuggerProtocolCheck {
             let done = await js("return String(\(did))", web) as? String
             precondition(done == expected, "\(code) did \(did) = \(done ?? "nil"), not \(expected)")
         }
-        // Ruling R55: where the tokens cannot know what JavaScript reads, the code stays unrewritten. The reviewer's six
-        // inputs first, the endless one last.
+        // Where the tokens cannot know what JavaScript reads, the code stays unrewritten. Six inputs that
+        // broke an earlier version first, the endless one last.
         for (code, did, expected) in [
             ("await 1; window.w = 0; while (w < 3) <!-- c\n  w++", "w", "3"),
             ("await 1; window.w = 0; while (w < 3)\n--> c\n  w++", "w", "3"),
@@ -664,7 +664,7 @@ struct DebuggerProtocolCheck {
         r = await evaluate("await 1; window.x = [.../<!--/.source]\n/* c\n */\n+ g(3)")
         let joined = await js("return typeof x", web) as? String
         precondition(joined == "string" && r["value"] as? String == "<,!,-,-5", "a statement was split after a spread: x is \(joined ?? "nil"), answered \(r)")
-        // Ruling R64: the tokens propose, the engine's parses decide. The review's inputs (fix round 3) and one input per
+        // The tokens propose, the engine's parses decide. Inputs that broke an earlier version, and one input per
         // guard that fails without it: what each must do, and its answer, undefined or the value named ("=": kept).
         // A `/` after a prefix `++` or `--` opens a regular expression the tokens read as division, and the `/` after
         // `1.5.in` divides where they read a regular expression: either way they run out of step there.
@@ -688,14 +688,14 @@ struct DebuggerProtocolCheck {
             ("await 1; calls.length = 0; var abc = 5, abreturn = v => 7, c = 1; window.x = g(a\\u{62}c)", "calls", "g5", "5"),
             // The join's control: the gap the tokens skip after `--/` holds code, so `;` in the break fails too.
             ("await 1; calls.length = 0; window.x = --/\\//.lastIndex; g\n\n(4)", "calls", "g4", "5"),
-            // Ruling R74: a class range whose order depends on the character at the break (`!`..` ` fails, `!`..`;` holds),
+            // A class range whose order depends on the character at the break (`!`..` ` fails, `!`..`;` holds),
             // with the tokens out of step inside it. A line break in the break ends that regular expression, so `g\n(4)`
             // stays one call.
             ("await 1; calls.length = 0; var x = ++/[!-//]/.lastIndex, y = g\n(4)[0]/g.x", "calls", "g4", "undefined"),
             // The tokens end `above` inside a real `//` comment: joined with a space or `;` it swallows `(4`, so both fail,
             // while a line break and `;` would let `(4\n)` stand alone. The `;` join's failure keeps `g\n(4\n)` one call.
             ("await 1; calls.length = 0; window.x = ++/`/.lastIndex; window.s = g // `\n(4\n)", "calls", "g4", "5"),
-            // Ruling R77: the code's own label `$0` on a block in a function's body, the tokens out of step after `1.5.in`:
+            // The code's own label `$0` on a block in a function's body, the tokens out of step after `1.5.in`:
             // the tail check's labels are names the code does not hold, so its `break` cannot reach the code's `$0`.
             ("await 1; calls.length = 0; g(String(f1())); window.x = 1.5.in / 2 + `/`; function f1() { // `;{\n$0: { 7 } }",
              "calls", "gundefined", "undefined"),
@@ -705,7 +705,7 @@ struct DebuggerProtocolCheck {
             // `$0` and `$1` of its own for those `break`s as well.
             ("await 1; calls.length = 0; g(String(f1())); window.x = 1.5.in / 2 + `/`; function f1() { // `;{\n$0: { $1: { $2: { 7 } } } }",
              "calls", "gundefined", "undefined"),
-            // Ruling R78: the same labels with `$` written as an escape; the tail check reads it as `$`.
+            // The same labels with `$` written as an escape; the tail check reads it as `$`.
             ("await 1; calls.length = 0; g(String(f1())); window.x = 1.5.in / 2 + `/`; function f1() { // `;{\n\\u{24}0: { \\u{24}1: { \\u{24}2: { 7 } } } }",
              "calls", "gundefined", "undefined"),
             // After `debugger` a `/` opens a regular expression: the tokens stay in step.
@@ -755,7 +755,7 @@ struct DebuggerProtocolCheck {
             r = await evaluate(code)
             precondition(r["value"] as? Int == expected, "\(code): \(r)")
         }
-        // Ruling R77: a last expression over 160 lines keeps its answer; the budget counts the parses made.
+        // A last expression over 160 lines keeps its answer; the budget counts the parses made.
         r = await evaluate("await 1;\nPromise.resolve(1)" + String(repeating: "\n  .then(v => v + 1)", count: 160))
         precondition(r["value"] as? Int == 161, "a long chain lost its answer: \(r)")
         // A function's body, an arrow's, a method's and a getter's keep answering undefined after a trailing declaration.

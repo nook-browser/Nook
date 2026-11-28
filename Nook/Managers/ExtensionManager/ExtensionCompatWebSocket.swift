@@ -4,7 +4,7 @@
 //  Nook
 //
 //  A WebSocket for an extension's service worker, which Nook opens. In the system WebKit of macOS 27.2 a worker
-//  that constructs one freezes its whole extension (E18), so the shim's `WebSocket` reaches this instead, over one
+//  that constructs one freezes its whole extension (measured), so the shim's `WebSocket` reaches this instead, over one
 //  native port per socket: the worker posts `{text}`, `{data: <base64>}` and `{close: {code?, reason?}}`; Nook
 //  posts `{opened: {protocol}}`, `{text}`, `{data}`, `{sent: <bytes>}` and last `{closed: {code, reason, wasClean}}`.
 //  Foundation and WebKit only.
@@ -36,7 +36,7 @@ final class ExtensionCompatWebSocket: ExtensionCompatAPI {
     private var byTask: [Int: Socket] = [:]
     private lazy var session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
-        // shortcut: no cookies on the handshake (ruling R43): the Claude extension's bridge authenticates in its first
+        // shortcut: no cookies on the handshake: the Claude extension's bridge authenticates in its first
         // message. Send the profile's cookies when an extension's server needs them.
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil

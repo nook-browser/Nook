@@ -614,7 +614,7 @@ extension ExtensionManager {
         else { return }
 
         let extensionDirName = manifestURL.deletingLastPathComponent().lastPathComponent
-        // No package keeps a pattern for extension pages (ruling R63): before the parse, so neither the consent sheet nor
+        // No package keeps a pattern for extension pages: before the parse, so neither the consent sheet nor
         // a grant ever sees one.
         var changed = ExtensionCompatPatcher.stripExtensionPagePatterns(&manifest)
 

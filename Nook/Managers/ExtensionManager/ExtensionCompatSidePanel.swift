@@ -72,7 +72,7 @@ final class ExtensionCompatSidePanel: ExtensionCompatAPI {
     /// A hosted frame's box as the panel's page reports it (CSS pixels of its viewport), in points of the panel's view:
     /// nil unless the state is one of the three, every number is finite, no size is negative, nothing lies beyond
     /// `largest` points once scaled, and the box is at most four times as wide and as tall as the panel's view. The page is the extension's own, but a frame that is no rectangle must never reach
-    /// AppKit: a NaN frame traps (review of Task 19). A box partly outside the view keeps its size: the panel's container
+    /// AppKit: a NaN frame traps. A box partly outside the view keeps its size: the panel's container
     /// clips it, as a frame partly scrolled out is clipped, rather than the site reflowing in a smaller viewport.
     nonisolated static func hostedFrameBox(_ box: [String: Any], in bounds: CGRect, scale: CGFloat, flipped: Bool)
         -> (state: String, frame: CGRect)? {

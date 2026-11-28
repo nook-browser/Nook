@@ -90,7 +90,7 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
         return ["result": error, "exceptionDetails": ["text": "Uncaught", "exception": error]]
     }()
 
-    /// Ruling R14: a client drives a web page it has host access to, or a blank page no other page opened. A blank
+    /// A client drives a web page it has host access to, or a blank page no other page opened. A blank
     /// document, and a view's initial empty one (`committed` nil), takes the origin of the page that opened it.
     static func mayDrive(_ committed: URL?, hasOpener: Bool, hasAccess: (URL) -> Bool) -> Bool {
         guard let committed, committed.absoluteString != "about:blank" else { return !hasOpener }
@@ -98,7 +98,7 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
         return (scheme == "http" || scheme == "https") && hasAccess(committed)
     }
 
-    /// Ruling R32: in the key window a driven page takes first responder only from the window, from nobody or from
+    /// In the key window a driven page takes first responder only from the window, from nobody or from
     /// itself; any other responder keeps it unless `mayTake` allows it. A window that is not key gives it.
     static func pageMayTakeFirstResponder(_ page: WKWebView, from responder: NSResponder?, of window: NSWindow, isKey: Bool,
                                           mayTake: (NSResponder, WKWebView) -> Bool) -> Bool {

@@ -5,9 +5,9 @@
 //
 //  `chrome.downloads`, the part an export needs: `download` saves a file in the Downloads folder, `search` lists what the
 //  extension saved, and `onChanged` says when each is done. The shim sends the bytes of a blob the calling page made; any
-//  other `blob:` URL is read in the extension's page Nook hosts that made it (ruling R41), from the Blob the shim keeps
-//  there, since the extension's CSP may forbid fetching it. Nook decodes a `data:` URL. An `http(s)` URL is not taken
-//  (ruling R47): a fetch into the Downloads folder belongs to Nook's own downloads, where it shows and can be stopped.
+//  other `blob:` URL is read in the extension's page Nook hosts that made it, from the Blob the shim keeps
+//  there, since the extension's CSP may forbid fetching it. Nook decodes a `data:` URL. An `http(s)` URL is not taken:
+//  a fetch into the Downloads folder belongs to Nook's own downloads, where it shows and can be stopped.
 //  Each download is written before `download` answers. Each extension sees only its own downloads, kept in memory for
 //  the run. Foundation and WebKit only, so the bridge's check compiles this file as it is.
 //

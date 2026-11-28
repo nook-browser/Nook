@@ -4,7 +4,7 @@
 //  Nook
 //
 //  Who may move the keyboard into or out of an extension's side panel. WebKit makes a web view first responder when its
-//  page calls `focus()`, also from a view that does not hold the keyboard (measured, Task 21: an offscreen tab's page took
+//  page calls `focus()`, also from a view that does not hold the keyboard (measured: an offscreen tab's page took
 //  it from the hosted chat), and AppKit has the old first responder resign before the new one is asked. Remove when WebKit
 //  leaves the first responder alone for a page that does not hold the keyboard. Foundation and WebKit only, so the bridge
 //  check compiles it as it is.

@@ -70,7 +70,7 @@ const webkit = `
              hasListener: f => listeners.includes(f), hasListeners: () => listeners.length > 0, fire: (...args) => listeners.map(f => f(...args)),
              fireEach: make => listeners.slice().map(f => f(...make())), count: () => listeners.length };
   }
-  // A port as WebKit hands one to an onConnect listener, each listener its own (measured, Task 20). Its events have
+  // A port as WebKit hands one to an onConnect listener, each listener its own (measured). Its events have
   // addListener, removeListener and hasListener only, and keep a function once, as Chrome's do. Its sender is a fresh copy
   // on each read, of a configurable property. disconnect() fires its own onDisconnect, once, and postMessage then throws.
   function webkitPort(name, url, tab) {
@@ -334,7 +334,7 @@ const own = load('chrome', 'extension', { permissions: ['offscreen', 'nativeMess
 assert.equal(JSON.stringify((await own.run('chrome.permissions.getAll()')).permissions), '["tabs","nativeMessaging"]');
 assert.ok(own.run('nook.requests.length === 0'));
 
-// windowlessSenderUnderChromeScheme (rulings R52, R62): a side panel's own address reaches a Chrome build under Chrome's
+// windowlessSenderUnderChromeScheme: a side panel's own address reaches a Chrome build under Chrome's
 // scheme, on a message and on a port, from the first event: Nook marks the offscreen document's hidden tab pinned, and a
 // panel's not. The offscreen document keeps WebKit's address; another address, and a page in a window, keep theirs.
 // The realms have Claude's manifest shape: no side_panel key, the panel opened with a per-tab path.
@@ -361,7 +361,7 @@ r62Send(r62Ports, 'panel');
 assert.equal(r62Ports.run(`heardPorts[0] !== heardPorts[1] && heardPorts.every(p => p.name === 'panel' && p.sender === p.sender && p.sender.tab === undefined)`), true);
 r62Ports.run('heardPorts[0].disconnect()');
 assert.equal(r62Ports.run('webkitPorts.slice(-2).map(p => p.closed).join()'), '1,0');
-// sidePanelPortIsOneObject (ruling R65): through the port onConnect gave, onMessage and onDisconnect listeners get that
+// sidePanelPortIsOneObject: through the port onConnect gave, onMessage and onDisconnect listeners get that
 // same port, whose sender is renamed and has no tab; removeListener and hasListener find the functions the extension
 // passed; a listener added twice reaches WebKit's event as the same function twice; a set keyed by the port empties when
 // it disconnects. WebKit passes its own port to these listeners (lastPort here).
@@ -450,7 +450,7 @@ assert.equal(r62Page.run(`urls.splice(0).join('\\n')`), 'https://site.test/ http
 // An extension without the offscreen API has only panels among its windowless pages.
 assert.equal(r62Send(r62Realm(['sidePanel'], r62Worker), 'panel'), r62Panel);
 
-// contentScriptForExtensionPagesRefused (rulings R63 and R67): a script registered for extension pages, under either
+// contentScriptForExtensionPagesRefused: a script registered for extension pages, under either
 // scheme WebKit's patterns take for them, is refused in Chrome's words, in either form of the call, and WebKit never sees
 // it; any other script goes through.
 const r63 = load('chrome', 'extension', { permissions: ['scripting'] });
@@ -1881,7 +1881,7 @@ bridgeless.run(`globalThis.got = 0; chrome.runtime.onMessageExternal.addListener
 await fromPage(bridgeless, 'm');
 assert.equal(bridgeless.run('got'), 0);
 
-// The service worker's WebSocket (E18). WebKit's own, here a stand-in, freezes the extension when a worker constructs one;
+// The service worker's WebSocket. WebKit's own, here a stand-in, freezes the extension when a worker constructs one;
 // the shim's goes through one native port per socket, and each check plays Nook on the other end of that port.
 const socketGlobals = { EventTarget, Event, MessageEvent, CloseEvent, DOMException, Blob, TextEncoder, btoa, atob };
 const workerScope = `globalThis.registration = {}; globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };`;
@@ -2214,7 +2214,7 @@ assert.deepEqual([downloadSent.url, downloadSent.filename, downloadSent.saveAs, 
 assert.equal(downloadSent.data, Buffer.from([71, 73, 70, 56, 57, 97, 0, 255]).toString('base64'));
 dl.run('URL.revokeObjectURL(here)');
 assert.equal(dl.run('here in __nookCompat.blobs') + ' ' + dl.run('URL.createObjectURL({ source: "media" }) in __nookCompat.blobs'), 'false false');
-// A data: URL goes as it is: Nook decodes it. An http(s) URL goes as it is, and Nook's refusal reaches the caller (ruling R47).
+// A data: URL goes as it is: Nook decodes it. An http(s) URL goes as it is, and Nook's refusal reaches the caller.
 assert.equal(await dl.run(`chrome.downloads.download({ url: 'data:image/gif;base64,R0lGODlh', filename: 'data.gif' })`), 2);
 downloadSent = downloadsAsked(downloadNook).at(-1);
 assert.deepEqual([downloadSent.url, downloadSent.data, downloadSent.mime], ['data:image/gif;base64,R0lGODlh', undefined, undefined]);
@@ -2222,7 +2222,7 @@ assert.equal(await refusal(dl, `chrome.downloads.download({ url: 'https://exampl
 assert.deepEqual([downloadsAsked(downloadNook).at(-1).url, downloadsAsked(downloadNook).at(-1).data], ['https://example.com/a.gif', undefined]);
 assert.equal(dl.run('fetched.length'), 0);
 
-// downloadHandsNookUnreadBlob (ruling R41): a blob: URL another page made goes to Nook as it is, to be read in the page that
+// downloadHandsNookUnreadBlob: a blob: URL another page made goes to Nook as it is, to be read in the page that
 // made it. One nobody can read, and a URL of a kind Nook does not take, are Chrome's `Invalid URL`.
 downloadNook.madeElsewhere = true;
 assert.equal(await dl.run(`chrome.downloads.download({ url: 'blob:webkit-extension://abc/offscreen-made', filename: 'r.gif' })`), 3);
@@ -2552,7 +2552,7 @@ await pause(10);
 assert.equal(boxes().length, 4);
 
 // runtime.onInstalled: WebKit says "install" for every load after its controller's first five seconds, an enable among them
-// (measured, Task 21). Such an event waits for what Nook says the load was.
+// (measured). Such an event waits for what Nook says the load was.
 async function lifecycle(kind, details, { listen = 'both', setTimeout: timer, previousVersion } = {}) {
   const answer = kind === undefined || kind === 'never' ? kind : Object.assign({ kind }, previousVersion ? { previousVersion } : {});
   const page = load('chrome', 'extension', {

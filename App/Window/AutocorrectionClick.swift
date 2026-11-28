@@ -4,7 +4,7 @@
 //  Nook
 //
 //  While WebKit's autocorrection bubble shows, AppKit spends the next click in the window on accepting the correction: the
-//  view under the pointer gets neither the keyboard nor the click (measured, Task 21: no first responder change, no
+//  view under the pointer gets neither the keyboard nor the click (measured: no first responder change, no
 //  mouseDown). Ending the correction just before a browser window dispatches a click lets the click through; the correction
 //  is accepted, as AppKit's own handling of that click accepts it. The bubble is a window of its own, so its close button
 //  still rejects. Remove when AppKit delivers that click.

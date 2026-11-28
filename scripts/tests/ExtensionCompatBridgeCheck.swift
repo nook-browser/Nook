@@ -402,8 +402,8 @@ struct ExtensionCompatBridgeCheck {
         return got
     }
 
-    /// A provider whose script redirects a while after the page loaded is reached although nobody sees the view
-    /// (E13). Out of every window WebKit suspends a page about 3.2 s after it loaded unless told not to (measured), so
+    /// A provider whose script redirects a while after the page loaded is reached although nobody sees the view.
+    /// Out of every window WebKit suspends a page about 3.2 s after it loaded unless told not to (measured), so
     /// the script waits longer than that.
     @MainActor
     static func silentFlowReachesRedirect() {
@@ -416,7 +416,7 @@ struct ExtensionCompatBridgeCheck {
         listener.cancel()
     }
 
-    /// The offscreen document's timers run although nobody sees it (E14), and the policy that lets them is the
+    /// The offscreen document's timers run although nobody sees it, and the policy that lets them is the
     /// document's own: the extension's other pages keep WebKit's.
     @MainActor
     static func offscreenTimersRun() {
@@ -448,7 +448,7 @@ struct ExtensionCompatBridgeCheck {
         else { preconditionFailure("no offscreen document: \(String(describing: created))") }
         spin(10) { false }
         // All of them, and those of the last 5 s. Here the extension's worker keeps the process awake, so the timer
-        // runs under WebKit's default policy too (measured); in the app it stopped (E14), so the policy is checked below.
+        // runs under WebKit's default policy too (measured); in the app it stopped, so the policy is checked below.
         var fired: [Int]?
         view.evaluateJavaScript("[fired.length, fired.filter(t => t > Date.now() - 5000).length]") { value, _ in
             fired = (value as? [NSNumber])?.map(\.intValue) ?? []
@@ -997,7 +997,7 @@ struct ExtensionCompatBridgeCheck {
         precondition(driven[tab]?.last == false && driven[other]?.last == false)
     }
 
-    /// Which committed document a client may drive (ruling R14).
+    /// Which committed document a client may drive.
     @MainActor
     static func debuggerAccess() {
         typealias D = ExtensionCompatDebugger
@@ -1018,7 +1018,7 @@ struct ExtensionCompatBridgeCheck {
         }
     }
 
-    /// inputKeepsFocusOfAnotherResponder (ruling R32): in the key window a driven page takes first responder only from
+    /// inputKeepsFocusOfAnotherResponder: in the key window a driven page takes first responder only from
     /// the window, from nobody or from itself, unless the app's hook allows one other responder; elsewhere it takes it.
     @MainActor
     static func debuggerFocus() {
@@ -1911,7 +1911,7 @@ struct ExtensionCompatBridgeCheck {
         }
         precondition(h.failure(h.call("download", [["url": "blob:webkit-extension://abc/1", "data": "not base64!"]])) == "Invalid URL")
         precondition(h.failure(h.call("download", [[String: Any]()])) == "Invalid URL")
-        // Ruling R47: Nook does not fetch into the Downloads folder for an extension. Bytes sent with such a URL change nothing.
+        // Nook does not fetch into the Downloads folder for an extension. Bytes sent with such a URL change nothing.
         for web in ["https://example.com/x.gif", "http://127.0.0.1:47911/x.gif", "HTTPS://bank.example/x", " \t\nhttps://x"] {
             precondition(h.failure(h.call("download", [["url": web, "data": "R0lGODlh"]])) == "downloads.download is not available for http(s) addresses", web)
         }
@@ -1938,7 +1938,7 @@ struct ExtensionCompatBridgeCheck {
         precondition(!FileManager.default.fileExists(atPath: folder.path))
     }
 
-    /// blobReadWhereItWasMade (ruling R41): a `blob:` URL another context made comes without bytes, and Nook reads it in the
+    /// blobReadWhereItWasMade: a `blob:` URL another context made comes without bytes, and Nook reads it in the
     /// extension's pages it hosts, in their order, from the Blob the shim keeps in the page that made it: no fetch, which a
     /// CSP like Claude 1.0.109's forbids. This is the real caller's sequence: `download` answers a number once the bytes
     /// are in, `search` right after says `complete`, and onChanged follows the answer. A URL no page made, or one revoked
@@ -2056,7 +2056,7 @@ struct ExtensionCompatBridgeCheck {
         precondition(h.item(id)?["bytesReceived"] as? Int64 == Int64(big.count) && h.file("big.gif") == big)
     }
 
-    // MARK: - The cookies of an extension's own sites (Task 19, part A)
+    // MARK: - The cookies of an extension's own sites
 
     /// siteCookieHostsFromManifest: the https hosts of `externally_connectable.matches`, each once; nothing for a pattern
     /// without a real host, and nothing from a malformed one.
@@ -2228,7 +2228,7 @@ struct ExtensionCompatBridgeCheck {
         precondition(siteCookies(in: target).isEmpty && passes >= 2, "a private store was followed")
     }
 
-    // MARK: - A frame the app hosts for a panel (Task 19, fix round 1)
+    // MARK: - A frame the app hosts for a panel
 
     /// hostedFrameBoxRefusesWhatIsNoRectangle: a box from the panel's page reaches AppKit only as a finite rectangle of a
     /// sane size. A NaN frame traps AppKit (measured by the review), so a wrong type, a missing field, a non-finite or
