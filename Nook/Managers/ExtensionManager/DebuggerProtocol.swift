@@ -208,20 +208,17 @@ enum DebuggerProtocol {
     /// A right press or Control-click, after which WebKit opens its context menu unless the page
     /// prevents contextmenu. The menu guard is armed only until the page has handled the press, at
     /// most 500 ms, so it never closes a menu of the person's; the press returns once it is off
-    /// and any menu it caught has closed.
+    /// and any menu it caught has closed. A page a dialog holds answers nothing: each wait is bounded.
     private static func pressOpeningMenu(_ event: NSEvent, _ view: WKWebView) async {
-        let fired: Bool? = await withCheckedContinuation { done in
-            // Sent before the press, so the page listens by the time the press arrives.
-            view.callAsyncJavaScript(watchContextMenu, arguments: [:], in: nil, in: world) {
-                done.resume(returning: (try? $0.get()) as? Bool)
-            }
+        // Sent before the press, so the page listens by the time the press arrives.
+        let fired = await answer(of: watchContextMenu, in: view, within: .seconds(1)) {
             menuDeadline = Date() + 0.5
             send(event, to: view)
         }
         var handled = fired == false
         if fired == true {
             // The page finished handling the press before this runs, so defaultPrevented is final.
-            handled = (try? await view.callAsyncJavaScript("return nookContextMenu.defaultPrevented", contentWorld: world)) as? Bool == true
+            handled = await answer(of: "return nookContextMenu.defaultPrevented", in: view, within: .milliseconds(500)) == true
         }
         // No contextmenu came, or the page prevented it: WebKit opens no menu.
         if handled { menuDeadline = .distantPast }
@@ -335,12 +332,18 @@ enum DebuggerProtocol {
     /// True only when `script` answered true within the bound.
     @discardableResult
     private static func waitUntilHandled(_ view: WKWebView, reading script: String = "") async -> Bool {
-        let (answered, done) = AsyncStream.makeStream(of: Bool.self)
-        view.callAsyncJavaScript(script, arguments: [:], in: nil, in: world) { done.yield((try? $0.get()) as? Bool == true); done.finish() }
-        let bound = Task { try? await Task.sleep(for: .milliseconds(500)); done.finish() }
-        var value = false
+        await answer(of: script, in: view, within: .milliseconds(500)) == true
+    }
+
+    /// What `script` answers in Nook's world, or nil when it answers no Bool within `bound`. `sent` runs once it is on its way.
+    private static func answer(of script: String, in view: WKWebView, within bound: Duration, sent: () -> Void = {}) async -> Bool? {
+        let (answered, done) = AsyncStream.makeStream(of: Bool?.self)
+        view.callAsyncJavaScript(script, arguments: [:], in: nil, in: world) { done.yield((try? $0.get()) as? Bool); done.finish() }
+        sent()
+        let timer = Task { try? await Task.sleep(for: bound); done.finish() }
+        var value: Bool?
         for await answer in answered { value = answer }
-        bound.cancel()
+        timer.cancel()
         return value
     }
 

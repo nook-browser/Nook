@@ -40,6 +40,15 @@ final class DrivenPanel: NSPanel {
     override func becomeKey() { keyRequests += 1; super.becomeKey() }
 }
 
+/// Holds the page's alert open until told: the page then runs no script.
+final class DialogHolder: NSObject, WKUIDelegate {
+    var held: (() -> Void)?
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping () -> Void) {
+        held = completionHandler
+    }
+}
+
 final class MenuProbe: NSObject {
     var fired = 0
     @objc func fire(_ sender: Any?) { fired += 1 }
@@ -163,6 +172,7 @@ struct DebuggerProtocolCheck {
         await clickThenEvaluateSeesIt(web)
         await wheelThenEvaluateSeesIt(web)
         await inputAnswersWhenPageIsBusy(web)
+        await rightPressAnswersWhenPageIsHeld()
         await editingCommandsRun(web)
         await boundKeyRunsOnce(web)
         await unknownCommandIsIgnored(web)
@@ -467,6 +477,41 @@ struct DebuggerProtocolCheck {
         let state = await fieldState(web)
         await js("removeEventListener('keydown', cancel)", web)
         precondition(state == "hello world|11-11", "a cancelled key-down carried out its commands: \(state)")
+    }
+
+    /// A right press on a page an alert holds answers within its bound: the page cannot say whether it handled the press
+    /// until the alert closes, and the session's next input must not wait for that.
+    @MainActor static func rightPressAnswersWhenPageIsHeld() async {
+        let panel = DrivenPanel(contentRect: NSRect(x: -6000, y: -5000, width: 400, height: 300),
+                                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        panel.contentView = view
+        panel.orderBack(nil)
+        let holder = DialogHolder(), loaded = Loaded()
+        view.uiDelegate = holder
+        view.navigationDelegate = loaded
+        // No menu may open once the alert lets the press through.
+        await loaded.navigate { view.loadHTMLString("<body oncontextmenu='event.preventDefault()'>held</body>", baseURL: nil) }
+        // Not awaited: the page answers nothing more while its alert is open.
+        view.evaluateJavaScript("setTimeout(() => alert('held'), 0); 0", completionHandler: nil)
+        for _ in 0..<100 where holder.held == nil { await pause(0.05) }
+        precondition(holder.held != nil, "the alert never opened")
+        let started = Date()
+        var answered = false
+        Task { @MainActor in
+            _ = try? await DebuggerProtocol.run("Input.dispatchMouseEvent", ["type": "mousePressed", "x": 50, "y": 50, "button": "right",
+                                                                            "clickCount": 1], in: view)
+            answered = true
+        }
+        for _ in 0..<100 where !answered { await pause(0.05) }
+        precondition(answered, "a right press on a page an alert holds never answered")
+        let took = Date().timeIntervalSince(started)
+        precondition(took < 3, "a right press on a page an alert holds took \(took) s")
+        holder.held?()
+        _ = try? await DebuggerProtocol.run("Input.dispatchMouseEvent", ["type": "mouseReleased", "x": 50, "y": 50, "button": "right",
+                                                                        "clickCount": 1], in: view)
+        panel.close()
     }
 
     @MainActor static func screenshotNotBlank(_ web: WKWebView) async {
