@@ -91,10 +91,12 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
         return ["result": error, "exceptionDetails": ["text": "Uncaught", "exception": error]]
     }()
 
-    /// A client drives a web page it has host access to, or a blank page no other page opened. A blank
-    /// document, and a view's initial empty one (`committed` nil), takes the origin of the page that opened it.
+    /// A client drives a web page it has host access to, or a blank page no other page opened, a fragment set in it
+    /// or not. A blank document, and a view's initial empty one (`committed` nil), takes the origin of the page that
+    /// opened it.
     static func mayDrive(_ committed: URL?, hasOpener: Bool, hasAccess: (URL) -> Bool) -> Bool {
-        guard let committed, committed.absoluteString != "about:blank" else { return !hasOpener }
+        let unfragmented = committed?.absoluteString.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first
+        guard let committed, unfragmented != "about:blank" else { return !hasOpener }
         let scheme = committed.scheme?.lowercased()
         return (scheme == "http" || scheme == "https") && hasAccess(committed)
     }

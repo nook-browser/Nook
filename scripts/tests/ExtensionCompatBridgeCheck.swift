@@ -1067,13 +1067,14 @@ struct ExtensionCompatBridgeCheck {
         func drives(_ committed: String?, opener: Bool = false) -> Bool {
             D.mayDrive(committed.map(url), hasOpener: opener) { granted.contains($0.absoluteString) }
         }
-        // blankPageWithoutOpenerAllowed: a blank page, or a view's initial empty document, of a tab no page opened.
-        precondition(drives("about:blank") && drives(nil))
+        // blankPageWithoutOpenerAllowed: a blank page, or a view's initial empty document, of a tab no page opened, also
+        // once a fragment was set in it.
+        precondition(drives("about:blank") && drives(nil) && drives("about:blank#x"))
         // blankPageWithOpenerRefused: a page another page opened shares its opener's origin while it is blank.
-        precondition(!drives("about:blank", opener: true) && !drives(nil, opener: true))
+        precondition(!drives("about:blank", opener: true) && !drives(nil, opener: true) && !drives("about:blank#x", opener: true))
         // Web pages the extension has host access to, whoever opened them; nothing else.
         precondition(drives("https://a.test/") && drives("https://a.test/", opener: true) && drives("http://127.0.0.1:47911/page.html"))
-        for refused in ["https://b.test/", "about:blank#x", "about:srcdoc", "file:///etc/passwd", "nook://settings",
+        for refused in ["https://b.test/", "about:blankx", "about:blank/x", "#about:blank", "about:srcdoc", "file:///etc/passwd", "nook://settings",
                         "webkit-extension://abc/page.html", "data:text/html,hi", "blob:https://a.test/1"] {
             precondition(!drives(refused), refused)
         }
