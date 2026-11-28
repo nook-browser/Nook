@@ -76,6 +76,7 @@ final class ExtensionFrameHost {
             if !current || made == nil {
                 if let made, !current { try? self?.manager?.extensionController?.unload(made) }
                 if current { self?.companions[id] = nil }
+                if !current, let folder = self?.folder(for: id) { try? FileManager.default.removeItem(at: folder) }
             }
             let waiting = entry.waiting
             entry.waiting = []
@@ -341,7 +342,7 @@ final class ExtensionFrameHost {
         /// From the wrapper only: the site it frames sees the same handler and must not speak as it.
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
             guard !ended, message.webView === view, message.frameInfo.isMainFrame,
-                  message.frameInfo.securityOrigin.protocol == wrapper.scheme,
+                  message.frameInfo.securityOrigin.protocol == wrapper.scheme, message.frameInfo.securityOrigin.host == wrapper.host,
                   let body = message.body as? [String: Any] else { return }
             switch body["op"] as? String {
             case "ready":
@@ -404,7 +405,8 @@ final class ExtensionFrameHost {
             case .microphone: [.microphone]
             default: [.camera, .microphone]
             }
-            let policies = needed.map { settings.permission($0, for: origin.host) }
+            // The frame that asks, whichever origin WebKit passes.
+            let policies = needed.map { settings.permission($0, for: frame.securityOrigin.host) }
             decisionHandler(policies.contains(.block) ? .deny : policies.allSatisfy { $0 == .allow } ? .grant : .prompt)
         }
     }

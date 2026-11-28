@@ -348,7 +348,7 @@ final class ExtensionSidePanelHost {
 private final class PanelDelegate: PopupUIDelegate, WKNavigationDelegate {
     var closed: (() -> Void)?
     var openTab: ((URL) -> Void)?
-    /// A frame of the page starts a navigation; the host decides it.
+    /// A frame the page itself started begins a navigation; the host decides it.
     var hostFrame: ((URL, @escaping (WKNavigationActionPolicy) -> Void) -> Void)?
     /// The main frame began loading another document.
     var navigated: (() -> Void)?
@@ -367,7 +367,9 @@ private final class PanelDelegate: PopupUIDelegate, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if navigationAction.targetFrame?.isMainFrame == false, let url = navigationAction.request.url, let hostFrame {
+        // `sourceFrame` is nil for a navigation the app started, whatever its type says.
+        if navigationAction.targetFrame?.isMainFrame == false, (navigationAction.sourceFrame as WKFrameInfo?)?.isMainFrame == true,
+           let url = navigationAction.request.url, let hostFrame {
             return hostFrame(url, decisionHandler)
         }
         guard navigationAction.targetFrame?.isMainFrame == true, let url = navigationAction.request.url,
