@@ -70,8 +70,8 @@ final class ExtensionCompatSidePanel: ExtensionCompatAPI {
     // MARK: - A frame the app hosts for a panel (`ExtensionFrameHost`)
 
     /// A hosted frame's box as the panel's page reports it (CSS pixels of its viewport), in points of the panel's view:
-    /// nil unless the state is one of the three, every number is finite, no size is negative and nothing lies beyond
-    /// `largest` points once scaled. The page is the extension's own, but a frame that is no rectangle must never reach
+    /// nil unless the state is one of the three, every number is finite, no size is negative, nothing lies beyond
+    /// `largest` points once scaled, and the box is at most four times as wide and as tall as the panel's view. The page is the extension's own, but a frame that is no rectangle must never reach
     /// AppKit: a NaN frame traps (review of Task 19). A box partly outside the view keeps its size: the panel's container
     /// clips it, as a frame partly scrolled out is clipped, rather than the site reflowing in a smaller viewport.
     nonisolated static func hostedFrameBox(_ box: [String: Any], in bounds: CGRect, scale: CGFloat, flipped: Bool)
@@ -86,7 +86,9 @@ final class ExtensionCompatSidePanel: ExtensionCompatAPI {
         guard let x = number("x"), let y = number("y"), let width = number("width"), let height = number("height"),
               width >= 0, height >= 0, scale.isFinite, scale > 0, !bounds.isNull, !bounds.isInfinite else { return nil }
         var frame = CGRect(x: x * scale, y: y * scale, width: width * scale, height: height * scale)
-        guard [frame.minX, frame.minY, frame.width, frame.height].allSatisfy({ $0.isFinite && abs($0) <= largest }) else { return nil }
+        guard [frame.minX, frame.minY, frame.width, frame.height].allSatisfy({ $0.isFinite && abs($0) <= largest }),
+              // A view many times the panel's own size would cost gigapixels of backing store.
+              frame.width <= 4 * bounds.width, frame.height <= 4 * bounds.height else { return nil }
         if !flipped { frame.origin.y = bounds.height - frame.maxY }
         return (state, frame)
     }

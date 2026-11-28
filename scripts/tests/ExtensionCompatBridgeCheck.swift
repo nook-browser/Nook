@@ -1983,7 +1983,12 @@ struct ExtensionCompatBridgeCheck {
         precondition(box(["state": "shown", "x": 0, "y": 0, "width": 32_769, "height": 10]) == nil)
         precondition(box(["state": "shown", "x": 0, "y": 0, "width": 20_000, "height": 10], scale: 2) == nil)
         precondition(box(["state": "shown", "x": 0, "y": 0, "width": 1e308, "height": 10], scale: 10) == nil)
-        precondition(box(["state": "shown", "x": 0, "y": 0, "width": 32_768, "height": 10])?.frame.width == 32_768)
+        precondition(box(["state": "shown", "x": 32_768, "y": -32_768, "width": 10, "height": 10])?.frame.minX == 32_768)
+        precondition(box(["state": "shown", "x": 32_769, "y": 0, "width": 10, "height": 10]) == nil)
+        // At most four times the panel view's own width and height.
+        precondition(box(["state": "shown", "x": 0, "y": 0, "width": 1_600, "height": 2_800])?.frame.size == CGSize(width: 1_600, height: 2_800))
+        precondition(box(["state": "shown", "x": 0, "y": 0, "width": 1_601, "height": 10]) == nil)
+        precondition(box(["state": "shown", "x": 0, "y": 0, "width": 10, "height": 2_801]) == nil)
         // Partly or wholly outside the view: the size asked for; the panel's container clips it.
         precondition(box(["state": "shown", "x": 200, "y": -350, "width": 400, "height": 700])?.frame == CGRect(x: 200, y: -350, width: 400, height: 700))
         precondition(box(["state": "shown", "x": 5000, "y": 5000, "width": 10, "height": 10])?.frame == CGRect(x: 5000, y: 5000, width: 10, height: 10))
