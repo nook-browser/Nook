@@ -198,7 +198,7 @@ enum ExtensionCompatSiteCookies {
         }
 
         /// How long a change waits for the ones after it: a busy page made a pass about every 300 ms at 200 ms (measured).
-        static let delay: Duration = .seconds(1)
+        nonisolated static let delay: Duration = .seconds(1)
 
         /// Calls `then` once the copy holds what the source holds now: at once when no pass is waiting or running, else
         /// when the pass that reads the source as it is now has ended. `then(false)` instead if that pass has not ended
