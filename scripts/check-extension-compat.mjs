@@ -333,7 +333,10 @@ const r62Tab = pinned => `{ id: ${pinned ? 5 : 6}, windowId: -1, pinned: ${pinne
 const r62Send = (realm, kind) => {
     const [url, tab] = kind === 'panel' ? [R62_SIDE, r62Tab(false)] : [R62_OFF, r62Tab(true)];
     // As WebKit's port: its sender is a fresh copy on each read, and nothing assigned, deleted or defined replaces it.
-    realm.run(`{ const port = { name: '${kind}', closed: 0, disconnect() { if (this !== port) throw new TypeError('Illegal invocation'); this.closed++; } };
+    // Its events keep a function once, however often it is added, as Chrome's do.
+    realm.run(`{ const once = () => { const e = liveEvent(), add = e.addListener; e.addListener = f => { if (!e.hasListener(f)) add(f); }; return e; };
+                const port = { name: '${kind}', closed: 0, onMessage: once(), onDisconnect: once(),
+                                disconnect() { if (this !== port) throw new TypeError('Illegal invocation'); this.closed++; } };
         Object.defineProperty(port, 'sender', { get() { return { url: '${url}', origin: 'webkit-extension://abc', tab: ${tab} }; }, enumerable: true });
         globalThis.lastPort = port;
         chrome.runtime.onConnect.fire(port); }
@@ -348,6 +351,37 @@ r62Send(r62Ports, 'panel');
 assert.equal(r62Ports.run(`heardPorts[0] === heardPorts[1] && heardPorts[0].name === 'panel' && heardPorts[0].sender === heardPorts[0].sender`), true);
 r62Ports.run('heardPorts[0].disconnect()');
 assert.equal(r62Ports.run('lastPort.closed'), 1);
+// sidePanelPortIsOneObject (ruling R65): through the port onConnect gave, onMessage and onDisconnect listeners get that
+// same port, whose sender is renamed and has no tab; removeListener and hasListener find the functions the extension
+// passed; a listener added twice reaches WebKit's event as the same function twice; a set keyed by the port empties when
+// it disconnects. WebKit passes its own port to these listeners (lastPort here).
+const r65 = r62Realm(['offscreen', 'sidePanel']);
+r65.run(`globalThis.r65 = { got: [], ports: new Set() };
+  chrome.runtime.onConnect.addListener(p => {
+    r65.port = p; r65.ports.add(p);
+    r65.a = (m, q) => r65.got.push('a ' + m + ' ' + (q === p) + ' ' + q.sender.url + ' ' + q.sender.tab);
+    r65.b = (m, q) => r65.got.push('b ' + m + ' ' + (q === p));
+    p.onMessage.addListener(r65.a);
+    p.onMessage.addListener(r65.b);
+    p.onDisconnect.addListener(q => { r65.got.push('gone ' + (q === p) + ' ' + q.sender.url); r65.ports.delete(q); });
+  });`);
+r62Send(r65, 'panel');
+r65.run(`lastPort.onMessage.fire('one', lastPort)`);
+assert.equal(r65.run(`r65.got.splice(0).join('|')`), 'a one true chrome-extension://abc/sidepanel.html?tabId=3 undefined|b one true');
+assert.equal(r65.run(`r65.port.onMessage.hasListener(r65.a) + ' ' + r65.port.onMessage.hasListener(() => {})`), 'true false');
+r65.run(`r65.port.onMessage.removeListener(r65.a)`);
+assert.equal(r65.run(`r65.port.onMessage.hasListener(r65.a) + ' ' + r65.port.onMessage.hasListener(r65.b)`), 'false true');
+r65.run(`lastPort.onMessage.fire('two', lastPort)`);
+assert.equal(r65.run(`r65.got.splice(0).join('|')`), 'b two true');
+// Added again, it reaches WebKit's event as the same function, which keeps it once.
+r65.run(`r65.port.onMessage.addListener(r65.b)`);
+assert.equal(r65.run(`lastPort.onMessage.count()`), 1);
+r65.run(`lastPort.onDisconnect.fire(lastPort)`);
+assert.equal(r65.run(`r65.got.splice(0).join('|') + ' ' + r65.ports.size`), 'gone true chrome-extension://abc/sidepanel.html?tabId=3 0');
+// Anything but a function reaches WebKit's event as given, for WebKit to refuse; members read through.
+r65.run(`r65.port.onMessage.addListener('not a function')`);
+assert.equal(r65.run(`lastPort.onMessage.count() + ' ' + lastPort.onMessage.hasListener('not a function')`), '2 true');
+assert.equal(r65.run(`r65.port.name + ' ' + r65.port.onMessage.hasListeners()`), 'panel true');
 const r62Off = `port ${R62_OFF} tab:undefined\n${R62_OFF} webkit-extension://abc tab:undefined`;
 const r62Worker = `globalThis.registration = {}; globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };`;
 // A worker that starts on its panel's port and message: renamed at once, and no question to Nook.
