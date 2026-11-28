@@ -390,8 +390,8 @@ assert.equal(r65.run(`r65.got.splice(0).join('|') + ' ' + r65.ports.size`), 'gon
 r65.run(`r65.port.onMessage.addListener('not a function')`);
 assert.equal(r65.run(`lastPort.onMessage.count() + ' ' + lastPort.onMessage.hasListener('not a function')`), '2 true');
 // The port's events have WebKit's members and no other, and reflection reads what the port answers.
-assert.equal(r65.run(`r65.port.name + ' ' + Object.keys(r65.port.onMessage).sort() + ' ' + ('hasListeners' in r65.port.onDisconnect)`),
-             'panel addListener,hasListener,removeListener false');
+assert.equal(r65.run(`r65.port.name + ' ' + ['onMessage', 'onDisconnect'].map(e => ['addListener', 'hasListener', 'removeListener', 'hasListeners'].map(k => typeof r65.port[e][k])).join()`),
+             'panel function,function,function,undefined,function,function,function,undefined');
 assert.equal(r65.run(`['sender', 'onMessage', 'onDisconnect'].map(k => Object.getOwnPropertyDescriptor(r65.port, k).value === r65.port[k]).join()`), 'true,true,true');
 assert.equal(r65.run(`Object.getOwnPropertyDescriptor(r65.port, 'sender').value.url + ' ' + Object.getOwnPropertyDescriptor(r65.port, 'name').value`),
              'chrome-extension://abc/sidepanel.html?tabId=3 panel');
@@ -461,7 +461,8 @@ await assert.rejects(r63.run(`chrome.scripting.registerContentScripts([{ id: 'v'
 assert.equal(await r63.run(`new Promise(done => chrome.scripting.registerContentScripts([{ id: 'y', matches: ['https://a.test/*'], excludeMatches: ['CHROME-EXTENSION://abc/*'], js: ['a.js'] }], () => done(chrome.runtime.lastError.message)))`),
              "Invalid call to runtime.sendNativeMessage(). Script with ID 'y' has invalid value for exclude_matches[0]: Invalid scheme.");
 assert.equal(r63.run('chrome.scripting.registered'), undefined);
-await r63.run(`chrome.scripting.registerContentScripts([{ id: 'fine', matches: ['https://example.com/*'], js: ['a.js'] }])`);
+// Only a pattern that starts with such a scheme names one.
+await r63.run(`chrome.scripting.registerContentScripts([{ id: 'fine', matches: ['https://example.com/*', 'https://a.test/webkit-extension:x'], js: ['a.js'] }])`);
 assert.equal(r63.run('chrome.scripting.registered[0].id'), 'fine');
 // Such an origin is refused as Chrome refuses it (read in Chrome for Testing 157, where request says so once it has a
 // gesture), naming the first one, in either form of the call; any other origin is WebKit's to answer.
@@ -471,7 +472,7 @@ for (const [call, origins, named] of [['contains', ['https://a.test/*', 'chrome-
 }
 assert.equal(await r63.run(`new Promise(done => chrome.permissions.contains({ origins: ['webkit-extension://abc/*'] }, v => done(v + ' ' + chrome.runtime.lastError.message)))`),
              'undefined Invalid call to runtime.sendNativeMessage(). Invalid value for origin pattern webkit-extension://abc/*: Invalid scheme.');
-assert.equal(await r63.run(`chrome.permissions.contains({ origins: ['https://a.test/*'] })`), true);
+assert.equal(await r63.run(`chrome.permissions.contains({ origins: ['https://a.test/*', 'https://a.test/chrome-extension:x'] })`), true);
 
 // webNavigation's two same-document events. Nook names the tab by address and place; the id comes from
 // WebKit's own tabs.onUpdated for the same change, whichever of the two arrives first.
