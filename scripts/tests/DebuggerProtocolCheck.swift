@@ -566,10 +566,13 @@ struct DebuggerProtocolCheck {
         let label = "_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let origin = #""https://example.test""#
         let prelude = #"if(location.origin!==\#(origin))throw"This page's address is not the one Claude checked, so the script did not run. Read the tab again before retrying.";"#
-        func evaluate(_ code: String) async -> [String: Any] {
+        func respond(_ code: String) async -> [String: Any] {
             let expression = #"\#(prelude)if(location.origin!==\#(origin))throw"\#(label)";\#(label):{{\#(code)"# + "\n};break \(label)}"
-            let response = await cdp("Runtime.evaluate", ["expression": expression, "returnByValue": true, "awaitPromise": true,
-                                                          "replMode": true], web)
+            return await cdp("Runtime.evaluate", ["expression": expression, "returnByValue": true, "awaitPromise": true,
+                                                  "replMode": true], web)
+        }
+        func evaluate(_ code: String) async -> [String: Any] {
+            let response = await respond(code)
             precondition(response["exceptionDetails"] == nil, "\(code): \(response)")
             return response["result"] as! [String: Any]
         }
@@ -661,6 +664,41 @@ struct DebuggerProtocolCheck {
         r = await evaluate("await 1; window.x = [.../<!--/.source]\n/* c\n */\n+ g(3)")
         let joined = await js("return typeof x", web) as? String
         precondition(joined == "string" && r["value"] as? String == "<,!,-,-5", "a statement was split after a spread: x is \(joined ?? "nil"), answered \(r)")
+        // Ruling R64: the tokens propose, the engine's parses decide. The review's inputs (fix round 3) and one input per
+        // guard that fails without it: what each must do, and its answer, undefined or the value named ("=": kept).
+        // A `/` after a prefix `++` or `--` opens a regular expression the tokens read as division, so they run out of step.
+        for (code, did, expected, value) in [
+            // Template text the tokens take for code (N1, N2, P1): the parses refuse a candidate inside it.
+            ("await 1; calls.length = 0; window.x = ++/`/.lastIndex; window.s = `a;g(1) // `", "calls + '|' + s", "|a;g(1) // ", "a;g(1) // "),
+            ("await 1; calls.length = 0; window.x = 1. in /`/; window.s = `a;g(1) // `", "calls + '|' + s", "|a;g(1) // ", "=a;g(1) // "), // `.` ends `1.`
+            ("await 1; calls.length = 0; window.x = typeof\u{a0}/`/; window.s = `a;g(1) // `", "calls + '|' + s", "|a;g(1) // ", "=a;g(1) // "), // U+00A0 parts words
+            ("await 1; calls.length = 0; class C { #in = 4; v() { return this.#in / 2 + `/` } }; window.s = `a;g(1) } } // `", "calls + '|' + s",
+             "|a;g(1) } } // ", "a;g(1) } } // "),
+            ("await 1; calls.length = 0; class C { #if(a) { return a } v() { return this.#if(4) / 2 } }; new C().v()", "calls", "", "=2"), // `#if` no head
+            ("await 1; calls.length = 0; window.w = 0; window.x = ++/`/.lastIndex; while (w++ < 3) // `;\n{ g(w) }", "calls", "g1,g2,g3", "5"), // `break;`
+            // A declaration behind or holding a comment (N3, P3), or behind U+00A0: never wrapped, it stays hoisted or bound.
+            ("await 1; calls.length = 0; f(); <!-- c\nfunction f() { g(1) }", "calls", "g1", "undefined"),
+            ("await 1; calls.length = 0; f(); async /* c */ function f() { g(1) }", "calls", "g1", "undefined"),
+            ("await 1; calls.length = 0; let /* c */ [a] = [g(1)]", "calls", "g1", "undefined"),
+            ("await 1; calls.length = 0; f(); function\u{a0}f() { g(1) }", "calls", "g1", "undefined"),
+            // A name written with an escape (P2): `return` after the space cannot join it.
+            ("await 1; calls.length = 0; var abc = 5, abreturn = v => 7, c = 1; window.x = g(a\\u{62}c)", "calls", "g5", "5"),
+            // The join's control: the gap the tokens skip after `--/` holds code, so `;` in the break fails too.
+            ("await 1; calls.length = 0; window.x = --/\\//.lastIndex; g\n\n(4)", "calls", "g4", "5"),
+            // U+2028 ends a `//` comment, as a lone \r does above: unrewritten.
+            ("await 1; calls.length = 0; debugger // n\u{2028} y\n(4)", "calls", "y4", "3"),
+        ] {
+            r = await evaluate(code)
+            let done = await js("return String(\(did))", web) as? String
+            let answer = r["value"].map { "\($0)" } ?? "undefined"
+            let kept = value.hasPrefix("=") ? answer == value.dropFirst() : answer == "undefined" || answer == value
+            precondition(done == expected && kept, "\(code) did \(did) = \(done ?? "nil"), not \(expected); answered \(answer), not \(value)")
+        }
+        // A `finally` block the tokens take for a bare block: the tail's labels refuse it, so the code throws as it does whole.
+        let thrown = await respond("await 1; calls.length = 0; window.x = ++/`/.lastIndex; try { throw 3 } finally // `;\n{ g(1) }")
+        let finallyRan = await js("return String(calls)", web) as? String
+        let exception = (thrown["exceptionDetails"] as? [String: Any])?["exception"] as? [String: Any]
+        precondition(exception?["value"] as? Int == 3 && finallyRan == "g1", "a finally block was lifted: \(thrown), calls \(finallyRan ?? "nil")")
         // One case per rule: what each answers, through or not at all.
         for (code, expected) in [
             ("await 1; window.m = 1 <!-- m = 2\nm", "1"),                    // `<!--` anywhere: a comment
