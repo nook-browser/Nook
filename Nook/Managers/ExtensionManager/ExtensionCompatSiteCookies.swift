@@ -101,6 +101,7 @@ enum ExtensionCompatSiteCookies {
         private let rememberKey: String
         private let log: (String) -> Void
         private var source: WKWebsiteDataStore?
+        private var isHeld = false
         /// The source's cookies in scope at the last pass.
         private var seen: [Key: Copy] = [:]
         /// What this mirror wrote. The keys outlive a relaunch, the copies do not (nil).
@@ -134,8 +135,25 @@ enum ExtensionCompatSiteCookies {
         }
 
         /// The profile store to follow, or nil to stop: what came from the last source goes, and the new one's comes.
-        /// A private store is never read.
+        /// A private store is never read. Nothing changes while the mirror is held.
         func follow(_ store: WKWebsiteDataStore?, isPrivate: Bool) {
+            guard !isHeld else { return }
+            move(to: store, isPrivate: isPrivate)
+        }
+
+        /// While a panel of the extension is open its session must not change under it: the first hold follows `store`,
+        /// and until `release` neither `follow` nor another hold moves the mirror.
+        func hold(_ store: WKWebsiteDataStore?, isPrivate: Bool) {
+            guard !isHeld else { return }
+            move(to: store, isPrivate: isPrivate)
+            isHeld = true
+        }
+
+        func release() {
+            isHeld = false
+        }
+
+        private func move(to store: WKWebsiteDataStore?, isPrivate: Bool) {
             let store = isPrivate ? nil : store
             guard store !== source else { return }
             source?.httpCookieStore.remove(self)

@@ -65,6 +65,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookieHostsFromManifest()
         siteCookiesMirror()
         siteCookiesNeverFromPrivate()
+        siteCookiesHeldWhileAPanelIsOpen()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameOriginIsOneOfTheSites()
@@ -2239,6 +2240,36 @@ struct ExtensionCompatBridgeCheck {
         setSiteCookie(siteCookie("later", "private"), in: privateStore)
         spin(1) { false }
         precondition(siteCookies(in: target).isEmpty && passes >= 2, "a private store was followed")
+    }
+
+    /// siteCookiesHeldWhileAPanelIsOpen: held, as while a panel of the extension is open, the mirror keeps the source the
+    /// first hold gave it, whatever profile comes in front and whatever a second hold names; released, it follows again.
+    @MainActor
+    static func siteCookiesHeldWhileAPanelIsOpen() {
+        let first = WKWebsiteDataStore.nonPersistent(), second = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "first"), in: first)
+        setSiteCookie(siteCookie("session", "second"), in: second)
+        let mirror = siteMirror(into: target, defaults: UserDefaults(suiteName: "nook-site-cookies-held-\(UUID().uuidString)")!)
+        mirror.follow(second, isPrivate: false)
+        var values = siteCookieValues(in: target, becoming: ["session": "second"])
+        precondition(values == ["session": "second"], "front: \(values)")
+        // A panel opens in a window of the first profile, then the second comes in front and a panel opens there too.
+        mirror.hold(first, isPrivate: false)
+        values = siteCookieValues(in: target, becoming: ["session": "first"])
+        precondition(values == ["session": "first"], "held: \(values)")
+        mirror.follow(second, isPrivate: false)
+        mirror.hold(second, isPrivate: false)
+        spin(1) { false }
+        values = siteCookieValues(in: target, becoming: ["session": "first"])
+        precondition(values == ["session": "first"], "moved while held: \(values)")
+        // No panel left: the front profile's session again.
+        mirror.release()
+        mirror.follow(second, isPrivate: false)
+        values = siteCookieValues(in: target, becoming: ["session": "second"])
+        precondition(values == ["session": "second"], "released: \(values)")
+        mirror.follow(nil, isPrivate: false)
+        values = siteCookieValues(in: target, becoming: [:])
+        precondition(values.isEmpty, "stopped: \(values)")
     }
 
     // MARK: - A frame the app hosts for a panel

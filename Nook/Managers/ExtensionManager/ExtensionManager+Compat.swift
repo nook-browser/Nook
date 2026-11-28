@@ -71,9 +71,15 @@ extension ExtensionManager {
         }
         compatBridge.register(downloads)
 
-        // The panel docks in the browser window in front, as Chrome's does.
+        // The panel docks in the browser window in front, as Chrome's does. Its sites' cookies keep its window's profile.
         compatSidePanel.present = { [weak self] url, context, tab, closed in
-            self.flatMap { ExtensionSidePanelHost.shared.open(url, context: context, perTab: tab != nil, manager: $0, closed: closed) }
+            guard let self else { return nil }
+            let panel = ExtensionSidePanelHost.shared.open(url, context: context, perTab: tab != nil, manager: self) { [weak self] in
+                closed()
+                self?.followSiteCookieSource()
+            }
+            if panel != nil { followSiteCookieSource() }
+            return panel
         }
         // Panels dock on the side the developer column uses: the left when the sidebar is on the right.
         compatSidePanel.side = { [weak self] in self?.browserManagerRef?.nookSettings?.sidebarPosition == .right ? "left" : "right" }
@@ -117,6 +123,7 @@ extension ExtensionManager {
         }
         // What the app holds for an extension goes with it: its sites' cookies and its frame host.
         compatBridge.unloaded = { [weak self] context in
+            self?.siteCookieMirrors[context.uniqueIdentifier]?.release()
             self?.siteCookieMirrors[context.uniqueIdentifier]?.follow(nil, isPrivate: false)
             self?.frameHost.unload(context)
         }
@@ -310,12 +317,23 @@ extension ExtensionManager {
         followSiteCookieSource()
     }
 
-    /// The front space may have changed: each mirror follows the profile a sign-in would use now, never a private one.
+    /// The front space or the open panels may have changed. Each mirror follows a profile, never a private one: while a
+    /// panel of the extension is open, the profile of the window the first of them opened in, until none is open, so a
+    /// panel never sees its session change under it; else the one a sign-in would use now.
+    /// ponytail: panels of one extension in windows of two profiles all show the first one's session until every one of
+    /// them is closed; hold a source per panel if an extension ever needs two sessions at once.
     func followSiteCookieSource() {
         guard !siteCookieMirrors.isEmpty else { return }
-        let profile = authFlowSpace()?.profile
+        let front = authFlowSpace()?.profile
+        let panels = ExtensionSidePanelHost.shared.panels.filter { $0.set == setID }
         for (id, mirror) in siteCookieMirrors where extensionContexts[id]?.isLoaded == true {
-            mirror.follow(profile?.dataStore, isPrivate: profile?.isEphemeral ?? false)
+            if let window = panels.first(where: { $0.extensionID == id })?.window {
+                let profile = window.spaceID.flatMap { browserManagerRef?.tabs.profile(forSpace: $0) }
+                mirror.hold(profile?.dataStore, isPrivate: window.isIncognito || profile?.isEphemeral != false)
+            } else {
+                mirror.release()
+                mirror.follow(front?.dataStore, isPrivate: front?.isEphemeral ?? false)
+            }
         }
     }
 }
