@@ -17,6 +17,8 @@
 //  as any other, and `WKWebExtension.MatchPattern.mayBeGranted` says what keeps other extensions' scripts out
 //  of those, and the one case that stays. `<all_urls>` and `*://*/*` scripts never run in the wrapper page, and
 //  its tab is announced to the store build alone, so no other extension's `scripting.executeScript` can name it.
+//  The case that stays reaches the wrapper page and what the panel and its site say through it, a known limit: the
+//  extensions it applies to hold host access broad enough to run in that site's own pages already.
 //
 
 import AppKit

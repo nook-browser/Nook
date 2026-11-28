@@ -367,7 +367,8 @@ extension WKWebExtension.MatchPattern {
 
     /// Every page of every extension, denied to each context: a granted `<all_urls>` covers extension pages, and
     /// `scripting.executeScript` ran in another extension's page in a tab with that page's API (measured).
-    /// WebKit keeps a context's own pages its own whatever is denied. Remove when WebKit's `<all_urls>` stops covering
-    /// other extensions' pages.
+    /// WebKit keeps a context's own pages its own whatever is denied. A known difference it brings: an extension with `tabs`
+    /// reads an empty address for another extension's page in a tab, where Chrome shows it. Remove when WebKit's
+    /// `<all_urls>` stops covering other extensions' pages.
     static var extensionPages: WKWebExtension.MatchPattern? { try? WKWebExtension.MatchPattern(string: "webkit-extension://*/*") }
 }
