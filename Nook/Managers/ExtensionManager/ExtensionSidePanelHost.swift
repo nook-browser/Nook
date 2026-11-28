@@ -105,8 +105,12 @@ final class ExtensionSidePanelHost {
         panel.delegate.home = url
         panel.delegate.closed = { [weak self, weak panel] in if let panel { self?.close(panel) } }
         panel.delegate.openTab = { [weak self, weak panel] url in if let panel { self?.openTab(url, from: panel) } }
-        // A new document of the panel's page (a reload, a page of its own) has none of the old one's frames.
-        panel.delegate.navigated = { [weak self, weak panel] in if let panel { self?.endHosted(panel) } }
+        // A new document of the panel's page (a reload, a page of its own) has none of the old one's frames: the old one
+        // is gone at the commit, not when a load starts, since a load may never commit.
+        panel.delegate.committed = { [weak self, weak panel] in
+            guard let panel else { return }
+            self?.endHosted(panel)
+        }
         panel.delegate.processGone = { [weak self, weak panel] in if let panel { self?.processGone(panel) } }
         // A store build's own site in a frame is shown by the frame host (Task 19, E23, E24). Its handler is there from the
         // page's start: the shim takes part only where it finds it.
@@ -359,15 +363,15 @@ private final class PanelDelegate: PopupUIDelegate, WKNavigationDelegate {
     var openTab: ((URL) -> Void)?
     /// A frame the page itself started begins a navigation; the host decides it.
     var hostFrame: ((URL, @escaping (WKNavigationActionPolicy) -> Void) -> Void)?
-    /// The main frame began loading another document.
-    var navigated: (() -> Void)?
+    /// The main frame committed another document.
+    var committed: (() -> Void)?
     var processGone: (() -> Void)?
     /// The page the panel opened, whose origin its main frame keeps.
     var home: URL?
 
     func webViewDidClose(_ webView: WKWebView) { closed?() }
 
-    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { navigated?() }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { committed?() }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { processGone?() }
 
