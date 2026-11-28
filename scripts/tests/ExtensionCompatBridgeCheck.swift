@@ -78,6 +78,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesPrivateHoldStartsEmpty()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
+        hostedFrameQueueIsBounded()
         hostedFrameOriginIsOneOfTheSites()
         print("ExtensionCompatBridgeCheck passed")
     }
@@ -2692,6 +2693,24 @@ struct ExtensionCompatBridgeCheck {
         precondition(P.hostedFrameBox(good, in: bounds, scale: .nan, flipped: true) == nil)
         // Gone needs no box.
         precondition(box(["state": "gone"])?.state == "gone")
+    }
+
+    /// hostedFrameQueueIsBounded: before the wrapper page is ready, at most 16 messages wait for the hosted frame, and at
+    /// most the limit of one message in UTF-16 units together; one past either is dropped.
+    static func hostedFrameQueueIsBounded() {
+        typealias P = ExtensionCompatSidePanel
+        precondition(P.hostedFrameMayQueue(10, behind: 0, of: 0, limit: 100))
+        precondition(P.hostedFrameMayQueue(10, behind: 15, of: 90, limit: 100), "the 16th, to the limit")
+        precondition(!P.hostedFrameMayQueue(0, behind: 16, of: 0, limit: 100), "a 17th")
+        precondition(!P.hostedFrameMayQueue(11, behind: 1, of: 90, limit: 100), "past the limit together")
+        precondition(P.hostedFrameMayQueue(100, behind: 0, of: 0, limit: 100) && !P.hostedFrameMayQueue(101, behind: 0, of: 0, limit: 100))
+        // A panel that posts in a loop before the wrapper loads: what waits stays bounded.
+        var waiting = 0, units = 0
+        for _ in 0..<1000 where P.hostedFrameMayQueue(7, behind: waiting, of: units, limit: 100) {
+            waiting += 1
+            units += 7
+        }
+        precondition(waiting == 14 && units == 98, "\(waiting) messages, \(units) units")
     }
 
     /// hostedFrameQueryEncodesPlus: the wrapper page reads its query with URLSearchParams, where a bare `+` is a space; each

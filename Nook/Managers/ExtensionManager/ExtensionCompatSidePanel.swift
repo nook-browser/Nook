@@ -114,6 +114,12 @@ final class ExtensionCompatSidePanel: ExtensionCompatAPI {
         return components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
     }
 
+    /// Whether a message of `size` UTF-16 units for a hosted frame may wait for its wrapper page to be ready, behind
+    /// `waiting` messages of `units` in all: at most 16 messages wait, and at most `limit` units together.
+    nonisolated static func hostedFrameMayQueue(_ size: Int, behind waiting: Int, of units: Int, limit: Int) -> Bool {
+        waiting < 16 && size <= limit - units
+    }
+
     // MARK: - ExtensionCompatAPI
 
     func call(_ method: String, _ arguments: [Any], from context: WKWebExtensionContext,

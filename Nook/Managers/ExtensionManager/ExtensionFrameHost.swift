@@ -229,7 +229,8 @@ final class ExtensionFrameHost {
         private weak var context: WKWebExtensionContext?
         private weak var panelView: WKWebView?
         private var ready = false, loaded = false, shown = false, ended = false
-        private var queued: [[String: Any]] = []
+        /// What the panel sent before the wrapper page was ready, and its data's UTF-16 units in all.
+        private var queued: [[String: Any]] = [], queuedUnits = 0
 
         /// Nil for an address that is not one of `hosts` over https, for a `sandbox` the wrapper cannot pass on, or when the
         /// companion has no configuration.
@@ -364,7 +365,15 @@ final class ExtensionFrameHost {
         }
 
         private func toWrapper(_ detail: [String: Any]) {
-            guard ready else { return queued.append(detail) }
+            guard ready else {
+                // A wrapper that never loads must not hold all a panel posts meanwhile.
+                let size = (detail["data"] as? String)?.utf16.count ?? 0
+                guard ExtensionCompatSidePanel.hostedFrameMayQueue(size, behind: queued.count, of: queuedUnits, limit: Self.dataLimit) else {
+                    return warn("the frame is not ready, and as much as may wait for it already does", in: panelView)
+                }
+                queuedUnits += size
+                return queued.append(detail)
+            }
             view.callAsyncJavaScript(ExtensionFrameHost.dispatch, arguments: ["d": detail], in: nil, in: .page, completionHandler: nil)
         }
 
@@ -386,6 +395,7 @@ final class ExtensionFrameHost {
                 ready = true
                 let waiting = queued
                 queued = []
+                queuedUnits = 0
                 waiting.forEach(toWrapper)
             case "loaded":
                 loaded = true
