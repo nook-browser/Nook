@@ -400,8 +400,6 @@ struct SpacesSideBarView: View {
                 .environment(windowState)
                 .environment(windowRegistry)
                 .environment(\.nookSettings, nookSettings)
-                .padding(.horizontal, NookDesign.Spacing.sidebarInset)
-                .padding(.bottom, NookDesign.Spacing.sectionGap)
             }
 
             // Between favorites and pinned tabs, as in Arc.

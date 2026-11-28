@@ -21,6 +21,7 @@ struct PinnedGrid: View {
     @Environment(BrowserWindowState.self) private var windowState
     @Environment(WindowRegistry.self) private var windowRegistry
     @ObservedObject private var dragSession = NookDragSessionManager.shared
+    @AppStorage("favoritesPromptDismissed") private var favoritesPromptDismissed = false
     private let maxColumns = 4
 
     init(width: CGFloat, spaceID: UUID? = nil) {
@@ -50,11 +51,9 @@ struct PinnedGrid: View {
 
         let shouldAnimate = (windowRegistry.activeWindow?.id == windowState.id) && !browserManager.isSwitchingSpace
 
-        if let spaceID = effectiveSpaceID {
+        if let spaceID = effectiveSpaceID, !items.isEmpty || !favoritesPromptDismissed || dragSession.isDragging {
             let zone = DropZoneID.favorites(spaceID: spaceID)
             if items.isEmpty {
-                let isDragging = dragSession.isDragging
-
                 NookDropZoneHostView(
                     zoneID: zone,
                     layout: .grid(count: 0, columns: colsCount),
@@ -66,15 +65,17 @@ struct PinnedGrid: View {
                             .font(.title2)
                             .foregroundStyle(.secondary)
 
-                        VStack(spacing: NookDesign.Spacing.xxs) {
-                            Text("Drag to add Favorites")
-                                .font(NookDesign.Font.label)
-                                .foregroundStyle(.secondary)
+                        if !favoritesPromptDismissed {
+                            VStack(spacing: NookDesign.Spacing.xxs) {
+                                Text("Drag to add Favorites")
+                                    .font(NookDesign.Font.label)
+                                    .foregroundStyle(.secondary)
 
-                            Text("Favorites keep your most\nused sites and apps close")
-                                .font(NookDesign.Font.secondary)
-                                .foregroundStyle(.tertiary)
-                                .multilineTextAlignment(.center)
+                                Text("Favorites keep your most\nused sites and apps close")
+                                    .font(NookDesign.Font.secondary)
+                                    .foregroundStyle(.tertiary)
+                                    .multilineTextAlignment(.center)
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -83,14 +84,30 @@ struct PinnedGrid: View {
                     .background {
                         NookDesign.Radius.shape(NookDesign.Radius.lg)
                             .strokeBorder(style: StrokeStyle(lineWidth: NookDesign.Size.hairlineWidth, dash: [NookDesign.Spacing.sm, NookDesign.Spacing.xs]))
-                            .foregroundStyle(isDragging ? NookDesign.Surface.dropBorderActive : NookDesign.Surface.dropBorderIdle)
+                            .foregroundStyle(dragSession.isDragging ? NookDesign.Surface.dropBorderActive : NookDesign.Surface.dropBorderIdle)
                     }
                     .background {
                         NookDesign.Radius.shape(NookDesign.Radius.lg)
-                            .fill(isDragging ? NookDesign.Surface.fillPressed : Color.clear)
+                            .fill(dragSession.isDragging ? NookDesign.Surface.fillPressed : Color.clear)
                     }
-                    .animation(NookDesign.Motion.quick, value: isDragging)
+                    .overlay(alignment: .topTrailing) {
+                        if !favoritesPromptDismissed && !dragSession.isDragging {
+                            Button {
+                                favoritesPromptDismissed = true
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(NookDesign.Font.label)
+                                    .frame(width: 24, height: 24)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss Favorites prompt")
+                            .help("Dismiss Favorites prompt")
+                        }
+                    }
+                    .animation(NookDesign.Motion.quick, value: dragSession.isDragging)
                 }
+                .padding(.horizontal, NookDesign.Spacing.sidebarInset)
+                .padding(.bottom, NookDesign.Spacing.sectionGap)
             } else {
                 NookDropZoneHostView(
                     zoneID: zone,
@@ -118,6 +135,8 @@ struct PinnedGrid: View {
                 .animation(shouldAnimate ? NookDesign.Motion.standard : nil, value: colsCount)
                 .animation(shouldAnimate ? NookDesign.Motion.standard : nil, value: items.count)
                 .allowsHitTesting(!browserManager.isSwitchingSpace)
+                .padding(.horizontal, NookDesign.Spacing.sidebarInset)
+                .padding(.bottom, NookDesign.Spacing.sectionGap)
             }
         }
     }
