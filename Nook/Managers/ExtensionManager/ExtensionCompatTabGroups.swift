@@ -85,13 +85,19 @@ final class ExtensionCompatTabGroups: ExtensionCompatAPI {
             guard let group = existing(arguments.first) else { return }
             result = group.info
         case "query":
-            // Every key given must match, as in Chrome, the title as a plain string. A null key is no key.
+            // Every key given must match, as in Chrome: the title as a pattern (`*` any run, `?` one character, a
+            // backslash before a plain one), the others as they are. A null key is no key.
             let asked = arguments.first as? [String: Any] ?? [:]
             let wanted = ["windowId", "title", "color", "collapsed"].compactMap { key in
                 asked[key].flatMap { $0 is NSNull ? nil : (key, $0) }
             }
             result = state.groups.values.sorted { $0.id < $1.id }.map(\.info).filter { info in
-                wanted.allSatisfy { (info[$0.0] as? NSObject)?.isEqual($0.1) == true }
+                wanted.allSatisfy { key, value in
+                    guard key == "title" else { return (info[key] as? NSObject)?.isEqual(value) == true }
+                    guard let pattern = value as? String, let title = info[key] as? String else { return false }
+                    // LIKE never matches an empty pattern, not even an empty title (measured).
+                    return pattern.isEmpty ? title.isEmpty : NSPredicate(format: "SELF LIKE %@", pattern).evaluate(with: title)
+                }
             }
         case "update":
             guard var group = existing(arguments.first) else { return }

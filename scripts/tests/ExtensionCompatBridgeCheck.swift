@@ -1452,6 +1452,11 @@ struct ExtensionCompatBridgeCheck {
         precondition(ids(value("query", [[String: Any]()])) == [3, 4])
         precondition(ids(value("query", [["windowId": 1]])) == [3])
         precondition(ids(value("query", [["title": "Claude"]])) == [3])
+        // The title as a pattern, as Chrome matches it: `*` any run, `?` one character, a backslash for a plain one.
+        precondition(ids(value("query", [["title": "Cl*"]])) == [3])
+        precondition(ids(value("query", [["title": "Cl?ude"]])) == [3] && ids(value("query", [["title": "*"]])) == [3, 4])
+        precondition(ids(value("query", [["title": "cl*"]])) == [] && ids(value("query", [["title": "Cl\\*"]])) == [])
+        precondition(ids(value("query", [["title": ""]])) == [4] && ids(value("query", [["title": 3]])) == [])
         precondition(ids(value("query", [["collapsed": true]])) == [4])
         precondition(ids(value("query", [["color": "orange", "windowId": 2]])) == [])
         precondition(ids(value("query", [["color": "grey", "collapsed": true, "windowId": 2]])) == [4])
