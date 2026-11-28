@@ -695,6 +695,16 @@ struct DebuggerProtocolCheck {
             // The tokens end `above` inside a real `//` comment: joined with a space or `;` it swallows `(4`, so both fail,
             // while a line break and `;` would let `(4\n)` stand alone. The `;` join's failure keeps `g\n(4\n)` one call.
             ("await 1; calls.length = 0; window.x = ++/`/.lastIndex; window.s = g // `\n(4\n)", "calls", "g4", "5"),
+            // Ruling R77: the code's own label `$0` on a block in a function's body, the tokens out of step after `1.5.in`:
+            // the tail check's labels are names the code does not hold, so its `break` cannot reach the code's `$0`.
+            ("await 1; calls.length = 0; g(String(f1())); window.x = 1.5.in / 2 + `/`; function f1() { // `;{\n$0: { 7 } }",
+             "calls", "gundefined", "undefined"),
+            ("await 1; calls.length = 0; g(String(f1())); window.x = 1.5.in / 2 + `/`; function f1() { // `;{\n$0: { { 7 } } }",
+             "calls", "gundefined", "undefined"),
+            // Through the wrapper the check also labels the wrapper's two blocks, outside the function, so the code needs
+            // `$0` and `$1` of its own for those `break`s as well.
+            ("await 1; calls.length = 0; g(String(f1())); window.x = 1.5.in / 2 + `/`; function f1() { // `;{\n$0: { $1: { $2: { 7 } } } }",
+             "calls", "gundefined", "undefined"),
             // After `debugger` a `/` opens a regular expression: the tokens stay in step.
             ("await 1; calls.length = 0; debugger\n/[!-//]/.x; window.s = g\n(4)[0]/g.x", "calls", "g4", "NaN"),
             ("await 1; calls.length = 0; debugger\n/[!-//]/.x; window.s = g\n(4) + 1", "calls", "g4", "=6"),
@@ -742,6 +752,9 @@ struct DebuggerProtocolCheck {
             r = await evaluate(code)
             precondition(r["value"] as? Int == expected, "\(code): \(r)")
         }
+        // Ruling R77: a last expression over 160 lines keeps its answer; the budget counts the parses made.
+        r = await evaluate("await 1;\nPromise.resolve(1)" + String(repeating: "\n  .then(v => v + 1)", count: 160))
+        precondition(r["value"] as? Int == 161, "a long chain lost its answer: \(r)")
         // A function's body, an arrow's, a method's and a getter's keep answering undefined after a trailing declaration.
         _ = await evaluate("await 1; window.f = () => { 3 }")
         _ = await evaluate("await 1; window.g = function () { 3 }")
