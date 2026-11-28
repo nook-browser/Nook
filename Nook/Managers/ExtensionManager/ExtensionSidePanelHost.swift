@@ -37,6 +37,16 @@ final class ExtensionSidePanelHost {
         fileprivate var isNew = true
         /// Set by the column that last took the page; one that is leaving never takes it back.
         var holder = 0
+        /// The frame of one of the extension's own sites that the frame host shows over the page, and its relay.
+        fileprivate(set) var hosted: ExtensionFrameHost.HostedFrame?
+        fileprivate var link: ExtensionFrameHost.PanelLink?
+        /// The person last clicked in the hosted frame, or it showed while the panel had the keyboard.
+        fileprivate var typesInFrame = false
+        /// Where the panel's keys go: the hosted frame when the person is typing there.
+        var keyView: NSView {
+            if typesInFrame, let hosted, hosted.view.superview != nil, !hosted.view.isHidden { return hosted.view }
+            return view
+        }
 
         fileprivate init(view: WKWebView, context: WKWebExtensionContext, set: UUID, window: BrowserWindowState, itemID: UUID?,
                          sawTab: @escaping (UUID, WKWebExtensionContext) -> Void, closed: @escaping () -> Void) {
@@ -91,6 +101,20 @@ final class ExtensionSidePanelHost {
         panel.delegate.home = url
         panel.delegate.closed = { [weak self, weak panel] in if let panel { self?.close(panel) } }
         panel.delegate.openTab = { [weak self, weak panel] url in if let panel { self?.openTab(url, from: panel) } }
+        // A store build's own site in a frame is shown by the frame host (Task 19, E23, E24). Its handler is there from the
+        // page's start: the shim takes part only where it finds it.
+        let frameHosts = manager.frameHost.hosts(for: context)
+        if !frameHosts.isEmpty {
+            let link = ExtensionFrameHost.PanelLink()
+            link.panelView = view
+            panel.link = link
+            configuration.userContentController.add(link, name: ExtensionFrameHost.handlerName)
+            panel.delegate.hostFrame = { [weak self, weak panel, weak manager] url, decide in
+                guard let self, let panel, let manager, url.scheme == "https", let host = url.host,
+                      ExtensionCompatSiteCookies.covers(host, frameHosts) else { return decide(.allow) }
+                self.hostFrame(url, hosts: frameHosts, in: panel, manager: manager, decide: decide)
+            }
+        }
         view.uiDelegate = panel.delegate
         view.navigationDelegate = panel.delegate
         withAnimation(NookDesign.Motion.standard) { panels.append(panel) }
@@ -132,12 +156,60 @@ final class ExtensionSidePanelHost {
             self.monitor = nil
         }
         // The extension loses the tab now; the page stays on screen for the slide out (Motion.standard, 0.22 s) and
-        // goes with the column.
+        // goes with the column. A hosted frame goes at once.
+        panel.hosted?.end()
+        panel.hosted = nil
+        panel.delegate.hostFrame = nil
         panel.context?.didCloseTab(panel.tab, windowIsClosing: false)
         panel.view.uiDelegate = nil
         panel.view.navigationDelegate = nil
         panel.view.stopLoading()
         panel.closed()
+    }
+
+    /// A frame of the panel's page starts to load one of the extension's own sites. The page is asked for that frame; when
+    /// it has it, the frame stays on its first, empty document and the frame host shows the address over its box. Any
+    /// other case loads as it would, so a frame Nook cannot host stays as it is.
+    private func hostFrame(_ url: URL, hosts: [(host: String, subdomains: Bool)], in panel: Panel, manager: ExtensionManager,
+                           decide: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let context = panel.context else { return decide(.allow) }
+        manager.frameHost.companion(for: context) { [weak self, weak panel, weak manager] companion in
+            guard let self, let panel, let manager, let companion, self.panels.contains(where: { $0 === panel }) else {
+                return decide(.allow)
+            }
+            let token = UUID().uuidString
+            panel.view.callAsyncJavaScript(ExtensionFrameHost.dispatch, arguments: ["d": ["op": "host", "token": token, "url": url.absoluteString]],
+                                           in: nil, in: .page) { [weak self, weak panel, weak manager] result in
+                guard let self, let panel, let manager, let context = panel.context, self.panels.contains(where: { $0 === panel }),
+                      case .success(let answer) = result, let attributes = answer as? [String: Any]
+                else { return decide(.allow) }
+                guard let hosted = ExtensionFrameHost.HostedFrame(
+                    url, hosts: hosts, attributes: attributes, token: token, context: context, companion: companion, over: panel.view,
+                    sawTab: { [weak manager] id, context in manager?.compatDebugger.sawTab(id, in: context) })
+                else {
+                    // The page let go of its frame for Nook: it gets it back, and loads it as it would.
+                    panel.view.callAsyncJavaScript(ExtensionFrameHost.dispatch, arguments: ["d": ["op": "unhost", "token": token]],
+                                                   in: nil, in: .page, completionHandler: nil)
+                    return decide(.allow)
+                }
+                decide(.cancel)
+                panel.hosted?.end()
+                panel.hosted = hosted
+                panel.link?.hosted = hosted
+                hosted.openTab = { [weak self, weak panel] url in if let panel { self?.openTab(url, from: panel) } }
+                hosted.gone = { [weak panel, weak hosted] in
+                    guard let panel, let hosted, panel.hosted === hosted else { return }
+                    hosted.end()
+                    panel.hosted = nil
+                }
+                // Keys the panel had go to the framed page once it shows, as focus goes into a frame that takes it.
+                hosted.showed = { [weak panel] in
+                    guard let panel, let window = panel.view.window, window.firstResponder === panel.view else { return }
+                    panel.typesInFrame = true
+                    window.makeFirstResponder(panel.keyView)
+                }
+            }
+        }
     }
 
     /// A link the panel's page follows away from the extension, or opens in a new window: a new tab in front, in the
@@ -186,13 +258,13 @@ final class ExtensionSidePanelHost {
             guard let self, let panel, panel.isNew, self.panels.contains(where: { $0 === panel }),
                   let window = panel.view.window else { return }
             panel.isNew = false
-            window.makeFirstResponder(panel.view)
+            window.makeFirstResponder(panel.keyView)
         }
     }
 
     /// Brings the panel's page keyboard focus while it shows. It selects no tab.
     func focus(_ panel: Panel) {
-        panel.view.window?.makeFirstResponder(panel.view)
+        panel.view.window?.makeFirstResponder(panel.keyView)
     }
 
     /// Whether `responder` is in a panel of `set`: the agent's keys may take first responder from it (ruling R32).
@@ -226,7 +298,9 @@ final class ExtensionSidePanelHost {
     private func mouseDown(_ event: NSEvent, in window: NSWindow) {
         guard let state = state(of: window) else { return }
         let hit = window.contentView?.hitTest(event.locationInWindow)
-        typingInPanel[state.id] = panels.first { $0.view.window === window && hit?.isDescendant(of: $0.view) == true }?.documentId
+        let clicked = panels.first { $0.view.window === window && hit?.isDescendant(of: $0.view) == true }
+        typingInPanel[state.id] = clicked?.documentId
+        if let clicked { clicked.typesInFrame = clicked.hosted.map { hit?.isDescendant(of: $0.view) == true } ?? false }
     }
 
     /// Only a panel that shows in the window takes the keys, and only from a driven page.
@@ -234,7 +308,7 @@ final class ExtensionSidePanelHost {
         guard let id = state(of: window).flatMap({ typingInPanel[$0.id] }),
               let panel = panels.first(where: { $0.documentId == id }), panel.view.window === window,
               let responder = window.firstResponder, isDrivenPage(responder) else { return }
-        window.makeFirstResponder(panel.view)
+        window.makeFirstResponder(panel.keyView)
     }
 
     /// Whether `responder` is the page of a tab a debugger client is attached to.
@@ -253,6 +327,8 @@ final class ExtensionSidePanelHost {
 private final class PanelDelegate: PopupUIDelegate, WKNavigationDelegate {
     var closed: (() -> Void)?
     var openTab: ((URL) -> Void)?
+    /// A frame of the page starts a navigation; the host decides it.
+    var hostFrame: ((URL, @escaping (WKNavigationActionPolicy) -> Void) -> Void)?
     /// The page the panel opened, whose origin its main frame keeps.
     var home: URL?
 
@@ -263,6 +339,9 @@ private final class PanelDelegate: PopupUIDelegate, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if navigationAction.targetFrame?.isMainFrame == false, let url = navigationAction.request.url, let hostFrame {
+            return hostFrame(url, decisionHandler)
+        }
         guard navigationAction.targetFrame?.isMainFrame == true, let url = navigationAction.request.url,
               url.scheme != home?.scheme || url.host != home?.host else { return decisionHandler(.allow) }
         decisionHandler(.cancel)

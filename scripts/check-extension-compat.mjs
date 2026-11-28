@@ -2109,6 +2109,136 @@ bigDownload.run(`globalThis.bigBytes = new Uint8Array(30 << 20);
 assert.equal(await bigDownload.run(`chrome.downloads.download({ url: big, filename: 'big.gif' })`), 1);
 assert.ok(downloadsAsked(bigNook)[0].data === Buffer.from(bigDownload.run('bigBytes.buffer')).toString('base64'), 'the large download crossed changed');
 
+// A side panel's frame of one of the extension's own sites, which Nook shows in a view of its own laid over the frame.
+// The page keeps the frame's first, empty document, whose window is the page's to reach; the shim relays through
+// Nook's handler, which only a side panel of a store build has. A stand-in for that page: one frame, and observers the
+// check can fire.
+function framePage({ handler = true, kind = 'extension', top = true, frozen = false } = {}) {
+    const posted = [], warned = [], resizers = [];
+    const page = load('chrome', kind, { permissions: ['sidePanel'], globals: { ...dom, Event, CustomEvent, RECORD: m => posted.push(JSON.parse(JSON.stringify(m))), WARNED: warned, RESIZERS: resizers,
+                                                                                HANDLER: handler, TOP: top, FROZEN: frozen }, before: `
+      globalThis.MessageEvent = class MessageEvent extends Event {
+        constructor(type, init) { super(type); Object.assign(this, { data: init.data, origin: init.origin, source: init.source, ports: init.ports || [] }); }
+      };
+      const target = new EventTarget();
+      globalThis.addEventListener = (type, f, o) => target.addEventListener(type, f, o);
+      globalThis.removeEventListener = (type, f, o) => target.removeEventListener(type, f, o);
+      globalThis.dispatchEvent = e => target.dispatchEvent(e);
+      globalThis.top = TOP ? globalThis : {};
+      console.warn = (...args) => WARNED.push(args.join(' '));
+      globalThis.ResizeObserver = class { constructor(f) { this.f = f; RESIZERS.push(f); } observe() {} disconnect() { RESIZERS.splice(RESIZERS.indexOf(this.f), 1); } };
+      globalThis.ownPost = function postMessage() { ownPost.calls = (ownPost.calls || 0) + 1; };
+      globalThis.frameWindow = {};
+      Object.defineProperty(frameWindow, 'postMessage', { value: ownPost, writable: !FROZEN, configurable: true });
+      globalThis.frame = { src: 'https://site.test/chat?x=1', contentWindow: frameWindow, isConnected: true, clientLeft: 0, clientTop: 0,
+        clientWidth: 300, clientHeight: 500, rect: { left: 10, top: 40 }, style: { paddingLeft: '0px', paddingRight: '0px', paddingTop: '0px', paddingBottom: '0px', visibility: 'visible' },
+        attributes: { allow: 'clipboard-write; microphone', sandbox: 'allow-scripts allow-same-origin', name: 'opened=1' },
+        getAttribute(k) { return k in this.attributes ? this.attributes[k] : null; }, getBoundingClientRect() { return this.rect; } };
+      globalThis.document = Object.assign(new EventTarget(), { documentElement: {}, getElementsByTagName: t => t === 'iframe' ? [frame] : [] });
+      globalThis.getComputedStyle = el => el.style;
+      if (HANDLER) globalThis.webkit = { messageHandlers: { nookFrameHost: { postMessage(m) { RECORD(m); } } } };` });
+    return Object.assign(page, { posted, warned, resizers,
+        // Nook dispatches its requests on the page's window and reads what a listener answered.
+        nook(d) { page.context.D = d; return page.run(`dispatchEvent(new CustomEvent('nook-frame', { detail: D })); D.answer`); } });
+}
+const SITE = 'https://site.test/chat?x=1';
+const ops = (page, op) => page.posted.filter(m => m.op === op);
+
+// hostedFrameOnlyInSidePanelPage: no handler (any other page of the extension), a content script and a frame of the panel
+// host nothing, and leave the frame's window alone; an address no frame of the page has is not hosted either.
+for (const elsewhere of [framePage({ handler: false }), framePage({ kind: 'content' }), framePage({ top: false })]) {
+    assert.equal(elsewhere.nook({ op: 'host', token: 't', url: SITE }), undefined);
+    assert.equal(elsewhere.run('frameWindow.postMessage === ownPost'), true);
+}
+const panelPage = framePage();
+assert.equal(panelPage.nook({ op: 'host', token: 't0', url: 'https://site.test/other' }), null);
+// A frame whose window the page cannot change (a sandbox without allow-same-origin) stays as it is.
+assert.equal(framePage({ frozen: true }).nook({ op: 'host', token: 't', url: SITE }), null);
+// The panel's frame: Nook learns its box and the attributes the wrapper carries over.
+assert.deepEqual({ ...panelPage.nook({ op: 'host', token: 't1', url: SITE + '#top' }) }, { allow: 'clipboard-write; microphone',
+    sandbox: 'allow-scripts allow-same-origin', name: 'opened=1', state: 'shown', x: 10, y: 40, width: 300, height: 500 });
+assert.equal(panelPage.run('frameWindow.postMessage === ownPost'), false);
+// Its own empty document shows nothing under Nook's view.
+assert.equal(panelPage.run('frame.style.opacity'), '0');
+
+// hostedFramePostsThroughNook: the extension's postMessage to the frame goes to Nook, for `*` or the site's origin only,
+// with its ports, which then carry both ways; the frame's own postMessage is never called.
+panelPage.run(`globalThis.pipe = new MessageChannel(); globalThis.heard = []; pipe.port1.onmessage = e => heard.push(e.data);
+  frameWindow.postMessage({ type: 'PARENT_CAPABILITIES', tools: [1] }, 'https://site.test', [pipe.port2]);
+  frameWindow.postMessage({ type: 'ANY' }, '*');
+  frameWindow.postMessage({ type: 'BY_OPTIONS' }, { targetOrigin: 'https://site.test/somewhere' });
+  frameWindow.postMessage({ type: 'ELSEWHERE' }, 'https://other.test');
+  frameWindow.postMessage({ type: 'OWN_ORIGIN' }, '/');
+  frameWindow.postMessage({ type: 'NO_ORIGIN' });`);
+assert.deepEqual(ops(panelPage, 'post'), [
+    { op: 'post', token: 't1', data: '{"type":"PARENT_CAPABILITIES","tools":[1]}', targetOrigin: 'https://site.test', ports: ['p0'] },
+    { op: 'post', token: 't1', data: '{"type":"ANY"}', targetOrigin: '*', ports: [] },
+    { op: 'post', token: 't1', data: '{"type":"BY_OPTIONS"}', targetOrigin: 'https://site.test/somewhere', ports: [] }]);
+assert.equal(panelPage.run('ownPost.calls'), undefined);
+panelPage.run(`pipe.port1.postMessage({ type: 'PARENT_EVENT', eventName: 'CURRENT_TAB' })`);
+await pause(20);
+assert.deepEqual(ops(panelPage, 'port'), [{ op: 'port', token: 't1', key: 'p0', data: '{"type":"PARENT_EVENT","eventName":"CURRENT_TAB"}' }]);
+panelPage.nook({ op: 'port', token: 't1', key: 'p0', data: '{"type":"TOOL_CALL","requestId":"r1"}' });
+panelPage.nook({ op: 'port', token: 'stale', key: 'p0', data: '{"type":"FORGED"}' });
+await pause(20);
+assert.deepEqual(panelPage.run('JSON.stringify(heard)'), '[{"type":"TOOL_CALL","requestId":"r1"}]');
+
+// hostedFrameMessageArrivesWithOriginAndSource: what the site posted to its parent is a message on the page's window from
+// the frame's window, with the site's real origin; its ports carry back through Nook. A stale token delivers nothing.
+panelPage.run(`globalThis.got = []; addEventListener('message', e => { got.push([e.data.type, e.origin, e.source === frameWindow, e.ports.length].join(' ')); globalThis.childPort = e.ports[0]; });`);
+panelPage.nook({ op: 'message', token: 't1', data: '{"type":"CLAUDE_AI_READY","supports_tool_result_notices":true}', origin: 'https://site.test', ports: ['f0'] });
+panelPage.nook({ op: 'message', token: 'stale', data: '{"type":"FORGED"}', origin: 'https://site.test', ports: [] });
+assert.equal(panelPage.run('got.join()'), 'CLAUDE_AI_READY https://site.test true 1');
+panelPage.run(`childPort.postMessage({ type: 'PERMISSION_RESPONSE', allowed: true })`);
+await pause(20);
+assert.deepEqual(ops(panelPage, 'port').at(-1), { op: 'port', token: 't1', key: 'f0', data: '{"type":"PERMISSION_RESPONSE","allowed":true}' });
+
+// hostedFrameUnserializableIsDropped: a message JSON cannot carry is dropped with one warning that names its type, and
+// nothing throws into the extension's code; the next message crosses.
+const postsBefore = ops(panelPage, 'post').length;
+assert.equal(panelPage.run(`const cycle = { type: 'CYCLE' }; cycle.self = cycle; frameWindow.postMessage(cycle, '*'); frameWindow.postMessage(10n, '*'); 'no throw'`), 'no throw');
+assert.deepEqual(panelPage.warned, ['Nook: a message to the hosted frame cannot cross as JSON and was dropped: CYCLE',
+                                    'Nook: a message to the hosted frame cannot cross as JSON and was dropped: bigint']);
+panelPage.run(`frameWindow.postMessage({ type: 'AFTER' }, '*')`);
+assert.deepEqual(ops(panelPage, 'post').slice(postsBefore).map(m => m.data), ['{"type":"AFTER"}']);
+
+// Nook could not show the frame after all: the page has its frame back, and a host request binds it again.
+const takenBack = framePage();
+takenBack.nook({ op: 'host', token: 'u1', url: SITE });
+takenBack.nook({ op: 'unhost', token: 'stale' });
+assert.equal(takenBack.run('frameWindow.postMessage === ownPost'), false);
+takenBack.nook({ op: 'unhost', token: 'u1' });
+assert.equal(takenBack.run('frameWindow.postMessage === ownPost && frame.style.opacity === undefined'), true);
+assert.equal(takenBack.nook({ op: 'host', token: 'u2', url: SITE }).state, 'shown');
+
+// hostedFrameReportsBox: a change that may move the frame is measured once, in the next turn, and reported only when the
+// box or its state changed: shown, hidden when it takes no room, gone once it left the page, after which the frame's
+// window has its own postMessage back and nothing more is reported.
+const boxes = () => ops(panelPage, 'box').map(m => [m.state, m.x, m.y, m.width, m.height].join(' '));
+const resized = () => panelPage.resizers.slice().forEach(f => f([]));
+resized();
+await pause(10);
+assert.deepEqual(boxes(), []);
+panelPage.run(`frame.rect = { left: 10, top: 64 }; frame.clientHeight = 476;`);
+resized(); resized();
+await pause(10);
+assert.deepEqual(boxes(), ['shown 10 64 300 476']);
+panelPage.run(`frame.clientWidth = 0; dispatchEvent(new Event('resize'))`);
+await pause(10);
+panelPage.run(`frame.clientWidth = 280; frame.style.paddingLeft = '4px'; frame.style.paddingTop = '2px'; dispatchEvent(new Event('resize'))`);
+await pause(10);
+assert.deepEqual(boxes(), ['shown 10 64 300 476', 'hidden 10 64 0 476', 'shown 14 66 276 474']);
+await pause(30);
+assert.equal(boxes().length, 3);
+panelPage.run(`frame.isConnected = false; dispatchEvent(new Event('resize'))`);
+await pause(10);
+assert.deepEqual(boxes().at(-1), 'gone 0 0 0 0');
+assert.equal(panelPage.run('frameWindow.postMessage === ownPost && frame.style.opacity === undefined'), true);
+panelPage.run(`frame.isConnected = true; dispatchEvent(new Event('resize'))`);
+resized();
+await pause(10);
+assert.equal(boxes().length, 4);
+
 console.log('extension compat shim: all checks passed');
 // The relay's message ports stay open, and would keep the process alive.
 process.exit(0);

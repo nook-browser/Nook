@@ -115,9 +115,10 @@ extension ExtensionManager {
                 onCancel: { done(false) },
                 extensionLogo: context.webExtension.icon(for: .init(width: 64, height: 64)) ?? NSImage())
         }
-        // What the app holds for an extension goes with it: its sites' cookies.
+        // What the app holds for an extension goes with it: its sites' cookies and its frame host.
         compatBridge.unloaded = { [weak self] context in
             self?.siteCookieMirrors[context.uniqueIdentifier]?.follow(nil, isPrivate: false)
+            self?.frameHost.unload(context)
         }
         compatBridge.nativeMessagingGrantChanged = { [weak self] context, granted in
             guard let self, let entity = self.fetchEntity(id: context.uniqueIdentifier) else { return }

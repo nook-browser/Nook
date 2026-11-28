@@ -93,6 +93,8 @@ final class ExtensionManager: NSObject, ObservableObject,
     /// Each store build's copy of its own sites' cookies, by extension id. Kept across unloads: one mirror per extension
     /// runs its passes one at a time.
     var siteCookieMirrors: [String: ExtensionCompatSiteCookies.Mirror] = [:]
+    /// The companion contexts that frame a store build's own site in its side panel.
+    lazy var frameHost = ExtensionFrameHost(manager: self)
     /// The CDP loader id of the main-frame navigation under way in each debugged tab, from its start to its commit.
     var debuggerLoaderIDs: [UUID: String] = [:]
     /// Asked when a driven page would take first responder from another responder of a key window (ruling R32).

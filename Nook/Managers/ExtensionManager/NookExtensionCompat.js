@@ -1748,8 +1748,160 @@
     }
   }
 
+  // A side panel's frame of one of the extension's own sites, which Nook shows in a view of its own laid over the frame
+  // (Task 19): under Nook's origin WebKit refuses the frame (E23), and under the Chrome origin it blocks the framed page's
+  // scripts (E24). The frame stays on its first, empty document. What the extension posts to it and what the site posts
+  // back cross through Nook as JSON, ports too. Nook gives its handler to the side panels of store builds only.
+  // shortcut: one hosted frame per panel, no ports through ports, a port lives as long as its frame; widen if an
+  // extension needs more.
+  function hostedFrames() {
+    var handlers = g.webkit && g.webkit.messageHandlers, nook = handlers && handlers.nookFrameHost, doc = g.document;
+    if (!inExtensionOrigin || !nook || !doc || g.top !== g) return;
+    var hosted = null;
+    function send(m) { try { nook.postMessage(m); } catch (e) {} }
+    function json(v) { try { return JSON.stringify(v); } catch (e) { return undefined; } }
+    function originOf(url) { try { var o = new URL(url).origin; return o && o !== 'null' ? o : null; } catch (e) { return null; } }
+    function normal(url) { try { var u = new URL(url); u.hash = ''; return u.href; } catch (e) { return null; } }
+    function px(v) { return parseFloat(v) || 0; }
+    function relay(h, port, key) {
+      h.ports[key] = port;
+      port.onmessage = function (e) {
+        var d = json(e.data);
+        if (d !== undefined && hosted === h) send({ op: 'port', token: h.token, key: key, data: d });
+      };
+    }
+    // The frame's content box in CSS pixels of the viewport; hidden when it takes no room, gone once it left the page.
+    function boxOf(h) {
+      var el = h.el, box = { state: 'gone', x: 0, y: 0, width: 0, height: 0 };
+      if (!el.isConnected || el.contentWindow !== h.win) return box;
+      var r = el.getBoundingClientRect(), cs = g.getComputedStyle(el);
+      box.x = r.left + el.clientLeft + px(cs.paddingLeft);
+      box.y = r.top + el.clientTop + px(cs.paddingTop);
+      box.width = Math.max(0, el.clientWidth - px(cs.paddingLeft) - px(cs.paddingRight));
+      box.height = Math.max(0, el.clientHeight - px(cs.paddingTop) - px(cs.paddingBottom));
+      box.state = box.width > 0 && box.height > 0 && cs.visibility !== 'hidden' ? 'shown' : 'hidden';
+      return box;
+    }
+    function measure() {
+      var h = hosted;
+      if (!h) return;
+      h.timer = null;
+      var box = boxOf(h), last = [box.state, box.x, box.y, box.width, box.height].join(' ');
+      if (last === h.last) return;
+      h.last = last;
+      send({ op: 'box', token: h.token, state: box.state, x: box.x, y: box.y, width: box.width, height: box.height });
+      if (box.state === 'gone') unhost();
+    }
+    // Measured once in the next turn after something that may move the frame: no timer runs while nothing changes.
+    function later() { var h = hosted; if (h && !h.timer) h.timer = setTimeout(measure, 0); }
+    function watch(h) {
+      if (typeof g.ResizeObserver === 'function') {
+        var sizes = new g.ResizeObserver(later);
+        sizes.observe(h.el);
+        if (doc.documentElement) sizes.observe(doc.documentElement);
+        h.watchers.push(function () { sizes.disconnect(); });
+      }
+      if (typeof g.MutationObserver === 'function') {
+        var changes = new g.MutationObserver(later);
+        changes.observe(doc, { subtree: true, childList: true, attributes: true });
+        h.watchers.push(function () { changes.disconnect(); });
+      }
+      g.addEventListener('resize', later);
+      doc.addEventListener('scroll', later, true);
+      h.watchers.push(function () { g.removeEventListener('resize', later); doc.removeEventListener('scroll', later, true); });
+    }
+    function unhost() {
+      var h = hosted;
+      if (!h) return;
+      hosted = null;
+      h.restore();
+      h.watchers.forEach(function (stop) { try { stop(); } catch (e) {} });
+      if (h.timer) clearTimeout(h.timer);
+    }
+    // Nook asks for the frame of the page that is starting to load `url`, and hosts it when there is one.
+    function host(token, url) {
+      var want = normal(url), origin = originOf(url), frames = doc.getElementsByTagName('iframe'), el = null;
+      for (var i = 0; i < frames.length; i++) {
+        if (normal(frames[i].src) !== want) continue;
+        // The frame hosted now is taken again only when no other has that address.
+        if (!el || (hosted && el === hosted.el)) el = frames[i];
+      }
+      var win = el && el.contentWindow;
+      if (!win || !want || !origin) return null;
+      // The same frame again (its address changed): its own postMessage comes back first.
+      if (hosted && hosted.el === el) unhost();
+      var h = { token: token, el: el, win: win, origin: origin, ports: {}, made: 0, last: '', timer: null, watchers: [] };
+      var original = win.postMessage;
+      // The frame's own postMessage, to the site with the wrapper as its sender: only for `*` or the site's origin, as
+      // the frame's would check; `/` is this page's origin, never the site's.
+      function post(message, options) {
+        var target = options, transfer = arguments[2];
+        if (options && typeof options === 'object') { target = options.targetOrigin; transfer = options.transfer; }
+        target = target === undefined ? '/' : String(target);
+        if (hosted !== h || (target !== '*' && originOf(target) !== h.origin)) return;
+        var data = json(message);
+        if (data === undefined) {
+          var type = message && typeof message === 'object' && typeof message.type === 'string' ? message.type : typeof message;
+          return console.warn('Nook: a message to the hosted frame cannot cross as JSON and was dropped: ' + type);
+        }
+        var keys = [];
+        (Array.isArray(transfer) ? transfer : []).forEach(function (port) {
+          if (!port || typeof port.postMessage !== 'function') return;
+          var key = 'p' + h.made++;
+          relay(h, port, key);
+          keys.push(key);
+        });
+        send({ op: 'post', token: h.token, data: data, targetOrigin: target, ports: keys });
+      }
+      try { win.postMessage = post; } catch (e) {}
+      // A frame whose document this page cannot reach (a sandbox without allow-same-origin) stays as it is.
+      if (win.postMessage !== post) return null;
+      unhost();
+      // The frame's own empty document paints white under Nook's view until the site has loaded (measured: about 1 s).
+      var opacity = el.style.opacity;
+      el.style.opacity = '0';
+      h.restore = function () {
+        try { if (win.postMessage === post) win.postMessage = original; } catch (e) {}
+        el.style.opacity = opacity;
+      };
+      hosted = h;
+      watch(h);
+      var box = boxOf(h), attributes = {};
+      h.last = [box.state, box.x, box.y, box.width, box.height].join(' ');
+      ['allow', 'sandbox', 'referrerpolicy', 'name'].forEach(function (k) { var v = el.getAttribute(k); if (v !== null) attributes[k] = v; });
+      return Object.assign(attributes, box);
+    }
+    // What the site posted to its parent, from its frame, with its real origin; ports become this page's.
+    function deliver(h, d) {
+      var data;
+      try { data = JSON.parse(d.data); } catch (e) { return; }
+      var ports = (Array.isArray(d.ports) ? d.ports : []).map(function (key) {
+        var channel = new MessageChannel();
+        relay(h, channel.port1, String(key));
+        return channel.port2;
+      });
+      var event;
+      try { event = new MessageEvent('message', { data: data, origin: String(d.origin), source: h.win, ports: ports }); } catch (e) { return; }
+      g.dispatchEvent(event);
+    }
+    g.addEventListener('nook-frame', function (e) {
+      var d = e.detail;
+      if (!d || typeof d !== 'object') return;
+      if (d.op === 'host') {
+        try { d.answer = host(String(d.token), String(d.url)); } catch (x) { d.answer = null; }
+        return;
+      }
+      var h = hosted;
+      if (!h || d.token !== h.token) return;
+      if (d.op === 'message') deliver(h, d);
+      else if (d.op === 'port' && h.ports.hasOwnProperty(d.key)) { try { h.ports[d.key].postMessage(JSON.parse(d.data)); } catch (x) {} }
+      // Nook could not show it after all: the frame is the page's own again.
+      else if (d.op === 'unhost') unhost();
+    });
+  }
+
   // Each part stands alone: a failure in one must never stop the extension's own code from loading.
-  [identity, globals, imports, blobURLs].forEach(function (part) { try { part(); } catch (e) {} });
+  [identity, globals, imports, blobURLs, hostedFrames].forEach(function (part) { try { part(); } catch (e) {} });
   var roots = g.browser && g.browser !== g.chrome ? [g.chrome, g.browser] : [g.chrome];
   roots.forEach(function (root) {
     // newTabs after surface: tabGroups keeps WebKit's own tabs.get, from before the per-tab pass newTabs adds. external
