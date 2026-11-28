@@ -72,6 +72,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesCurrentBeforeAPanelLoads()
         siteCookiesTellWhetherHeldOnAStore()
         siteCookiesHoldCutsAWaitingPass()
+        siteCookiesStartCleanOnAMove()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameOriginIsOneOfTheSites()
@@ -2243,7 +2244,8 @@ struct ExtensionCompatBridgeCheck {
 
     /// siteCookiesMirror: copied with their attributes, then followed while held, as while a panel is open: a change is set,
     /// a cookie that went is deleted. A cookie of another site is never copied, one the extension's pages set is left alone
-    /// until the source changes it, and a new source replaces what came from the old one, after a relaunch too.
+    /// until the source changes it, a new source replaces everything of the sites, and a relaunch with no source yet takes
+    /// out what the last launch wrote.
     @MainActor
     static func siteCookiesMirror() {
         let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
@@ -2285,33 +2287,36 @@ struct ExtensionCompatBridgeCheck {
         values = siteCookieValues(in: target, becoming: ["own": "o1", "active": "a3", "fresh": "f1"])
         precondition(values == ["own": "o1", "active": "a3", "fresh": "f1"], "the source's change: \(values)")
 
-        // Another profile comes in front: what came from the first goes, the second's comes, the extension's own stays.
+        // Another profile comes in front: the copy starts clean, the extension's own cookies included, with the second's.
         let second = WKWebsiteDataStore.nonPersistent()
         setSiteCookie(siteCookie("session", "s2", httpOnly: true), in: second)
         mirror.release()
         mirror.follow(second, isPrivate: false)
-        values = siteCookieValues(in: target, becoming: ["own": "o1", "session": "s2"])
-        precondition(values == ["own": "o1", "session": "s2"], "switched: \(values)")
+        values = siteCookieValues(in: target, becoming: ["session": "s2"])
+        precondition(values == ["session": "s2"], "switched: \(values)")
 
         // Host access taken away: nothing of the site stays but the extension's own.
+        setSiteCookie(siteCookie("own", "o2"), in: target)
         mirror.hasAccess = { _ in false }
         mirror.sync()
-        values = siteCookieValues(in: target, becoming: ["own": "o1"])
-        precondition(values == ["own": "o1"], "no access: \(values)")
+        values = siteCookieValues(in: target, becoming: ["own": "o2"])
+        precondition(values == ["own": "o2"], "no access: \(values)")
         mirror.hasAccess = { _ in true }
         mirror.sync()
-        values = siteCookieValues(in: target, becoming: ["own": "o1", "session": "s2"])
-        precondition(values == ["own": "o1", "session": "s2"], "access again: \(values)")
+        values = siteCookieValues(in: target, becoming: ["own": "o2", "session": "s2"])
+        precondition(values == ["own": "o2", "session": "s2"], "access again: \(values)")
 
-        // A relaunch with a profile that has no session: the mirror of the new launch knows what the last one wrote.
+        // A relaunch whose first pass has no source yet: the mirror of the new launch knows what the last one wrote, and
+        // leaves the extension's own.
         let relaunched = siteMirror(into: target, defaults: defaults)
-        relaunched.follow(WKWebsiteDataStore.nonPersistent(), isPrivate: false)
-        mirror.follow(nil, isPrivate: false)
-        values = siteCookieValues(in: target, becoming: ["own": "o1"])
-        precondition(values == ["own": "o1"], "relaunched: \(values)")
-        relaunched.follow(nil, isPrivate: false)
+        relaunched.sync()
+        values = siteCookieValues(in: target, becoming: ["own": "o2"])
+        precondition(values == ["own": "o2"], "relaunched: \(values)")
         spin(1) { false }
         precondition(defaults.stringArray(forKey: "mirror") == nil, "nothing left to remember")
+        relaunched.follow(WKWebsiteDataStore.nonPersistent(), isPrivate: false)
+        values = siteCookieValues(in: target, becoming: [:])
+        precondition(values.isEmpty, "a new source after the relaunch: \(values)")
     }
 
     /// siteCookiesNeverFromPrivate: a private store is never read, and moving to one takes out what was mirrored.
@@ -2487,6 +2492,70 @@ struct ExtensionCompatBridgeCheck {
         let took = Date().timeIntervalSince(opened)
         precondition(values == ["session": "s1"] && took < 0.9, "held while a pass waited: \(values) after \(took) s")
         mirror.release()
+        mirror.follow(nil, isPrivate: false)
+        spin(1) { false }
+    }
+
+    /// siteCookiesStartCleanOnAMove: when the source changes, nothing of the sites stays in the copy but the new source's
+    /// cookies: not one the site re-set here with another expiry, not one the mirror never wrote. Another site's cookie in
+    /// the copy stays. A pass that was waiting its second when the move came is the one that cleans; two moves in a row
+    /// clean for the last; a move away and back before any pass ran is no change. Within one source the rule is as before:
+    /// a cookie gone from the source stays when it was changed here.
+    @MainActor
+    static func siteCookiesStartCleanOnAMove() {
+        let a = WKWebsiteDataStore.nonPersistent(), b = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "a"), in: a)
+        setSiteCookie(siteCookie("keep", "a"), in: a)
+        setSiteCookie(siteCookie("token", "b"), in: b)
+        setSiteCookie(siteCookie("elsewhere", "x", domain: ".example.com"), in: target)
+        let mirror = siteMirror(into: target, defaults: UserDefaults(suiteName: "nook-site-cookies-clean-\(UUID().uuidString)")!)
+        // The copy once every pass asked for so far has ended.
+        func settled() -> [String: String] {
+            var done = false
+            mirror.whenCurrent(within: .seconds(10)) { _ in done = true }
+            spin(10) { done }
+            return siteCookies(in: target).mapValues(\.value)
+        }
+        // A's session copied, then the site re-sets one of its cookies here with another expiry and sets one of its own.
+        func dirtyA() {
+            mirror.follow(a, isPrivate: false)
+            let values = settled()
+            precondition(values == ["elsewhere": "x", "session": "a", "keep": "a"], "A: \(values)")
+            setSiteCookie(siteCookie("session", "a", expires: Date() + 7200), in: target)
+            setSiteCookie(siteCookie("framed", "f"), in: target)
+        }
+        dirtyA()
+        mirror.hold(nil, isPrivate: true)
+        var values = settled()
+        precondition(values == ["elsewhere": "x"], "a private window's hold left \(values.count - 1) cookies of the sites")
+        mirror.release()
+        dirtyA()
+        mirror.sync()
+        mirror.follow(b, isPrivate: false)
+        values = settled()
+        precondition(values == ["elsewhere": "x", "token": "b"], "A to B left \(values.keys.sorted())")
+        // Away and back before any pass: the copy never left A, so what the site set here stays.
+        dirtyA()
+        mirror.follow(b, isPrivate: false)
+        mirror.follow(a, isPrivate: false)
+        values = settled()
+        precondition(values == ["elsewhere": "x", "session": "a", "keep": "a", "framed": "f"], "away and back: \(values.keys.sorted())")
+        // Two moves in a row: clean for the last.
+        mirror.follow(b, isPrivate: false)
+        mirror.follow(nil, isPrivate: false)
+        values = settled()
+        precondition(values == ["elsewhere": "x"], "two moves: \(values.keys.sorted())")
+        // Within B: a cookie gone from B stays when it was changed here, one the mirror wrote and nobody changed goes.
+        setSiteCookie(siteCookie("extra", "b"), in: b)
+        mirror.follow(b, isPrivate: false)
+        values = settled()
+        precondition(values == ["elsewhere": "x", "token": "b", "extra": "b"], "B: \(values.keys.sorted())")
+        setSiteCookie(siteCookie("token", "mine", expires: Date() + 7200), in: target)
+        deleteSiteCookie("token", in: b)
+        deleteSiteCookie("extra", in: b)
+        mirror.sync()
+        values = settled()
+        precondition(values == ["elsewhere": "x", "token": "mine"], "within B: \(values.keys.sorted())")
         mirror.follow(nil, isPrivate: false)
         spin(1) { false }
     }

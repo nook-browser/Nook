@@ -68,10 +68,12 @@ enum ExtensionCompatSiteCookies {
     }
 
     /// One extension's copy of its sites' cookies in `target`. It follows one source store at a time, never a private
-    /// one. A cookie added or changed there is set here, one that went is deleted here, and it deletes only cookies it
-    /// wrote itself and nobody changed since: a cookie the extension's own pages set here stays until the source changes
-    /// that same cookie. A cookie of any other site is dropped as soon as it is read. Counts may be logged, never a name
-    /// or a value.
+    /// one. A cookie added or changed there is set here, one that went is deleted here, and while the source stays the
+    /// same it deletes only cookies it wrote itself and nobody changed since: a cookie the extension's own pages set here
+    /// stays until the source changes that same cookie. When the source changes (another store, or none) the copy starts
+    /// clean: every cookie of the sites here that the new source does not have goes, whoever set it. A cookie of any
+    /// other site is dropped as soon as it is read, and one in `target` is never touched. Counts may be logged, never a
+    /// name or a value.
     final class Mirror: NSObject, WKHTTPCookieStoreObserver {
         private struct Key: Hashable {
             let name: String, domain: String, path: String
@@ -102,6 +104,8 @@ enum ExtensionCompatSiteCookies {
         private let rememberKey: String
         private let log: (String) -> Void
         private var source: WKWebsiteDataStore?
+        /// The store the last pass read: a pass that reads another starts the copy clean.
+        private var copied: WKWebsiteDataStore?
         private var isHeld = false
         /// Whether changes in the source are read as they come: only while held, as a panel needs its session current.
         private var isFollowing = false
@@ -140,7 +144,8 @@ enum ExtensionCompatSiteCookies {
             observers.forEach(NotificationCenter.default.removeObserver)
         }
 
-        /// The profile store to copy from, or nil to stop: what came from the last source goes, and the new one's comes.
+        /// The profile store to copy from, or nil to stop: the copy starts clean, so nothing of the sites stays but the new
+        /// store's cookies, whoever set the rest.
         /// A private store is never read. Nothing changes while the mirror is held. The store is read when the mirror
         /// moves to it, and its later changes wait for a hold: each pass reads the whole profile's cookies, and a busy page
         /// changes them several times a second (measured), while only a panel needs the copy current.
@@ -219,9 +224,13 @@ enum ExtensionCompatSiteCookies {
 
         private func pass() async {
             waiting = false
-            let hosts = hosts, hasAccess = hasAccess
+            let hosts = hosts, hasAccess = hasAccess, store = source
+            // Decided as the source is read, so a pass that began before a move leaves the clean start to the next one, and
+            // a move away and back before any pass read the other store is no change.
+            let clean = store !== copied
+            copied = store
             var now: [Key: HTTPCookie] = [:]
-            if let store = source?.httpCookieStore {
+            if let store = store?.httpCookieStore {
                 for cookie in await store.allCookies() {
                     var host = cookie.domain.lowercased()
                     if host.hasPrefix(".") { host.removeFirst() }
@@ -229,7 +238,7 @@ enum ExtensionCompatSiteCookies {
                     now[Key(cookie)] = cookie
                 }
             }
-            let changed = now.filter { seen[$0.key] != Copy($0.value) }
+            let changed = clean ? now : now.filter { seen[$0.key] != Copy($0.value) }
             let gone = Set(written.keys).subtracting(now.keys)
             seen = now.mapValues(Copy.init)
             for (key, cookie) in changed {
@@ -237,12 +246,17 @@ enum ExtensionCompatSiteCookies {
                 written[key] = .some(Copy(cookie))
             }
             var deleted = 0
-            if !gone.isEmpty {
+            if clean || !gone.isEmpty {
                 for cookie in await target.allCookies() {
                     let key = Key(cookie)
-                    guard gone.contains(key), let mine = written[key] else { continue }
-                    // Changed here since it was written: the extension's own now.
-                    if let mine, mine != Copy(cookie) { continue }
+                    if clean {
+                        // Another source: of the sites, only its cookies stay, whatever set the others and whatever access says.
+                        guard now[key] == nil, ExtensionCompatSiteCookies.covers(cookie.domain, hosts) else { continue }
+                    } else {
+                        guard gone.contains(key), let mine = written[key] else { continue }
+                        // Changed here since it was written: the extension's own now.
+                        if let mine, mine != Copy(cookie) { continue }
+                    }
                     await target.deleteCookie(cookie)
                     deleted += 1
                 }
