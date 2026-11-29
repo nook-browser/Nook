@@ -86,6 +86,12 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesRecopyDuringARunningPass()
         siteCookiesCopiesCarryNoSameSite()
         siteCookiesSetInTheCopyLoseSameSite()
+        siteCookiesCopySentAgainWithSameSiteIsStillACopy()
+        siteCookiesCopyNotWatchedOnceReleased()
+        siteCookiesStoppedWatchesNothing()
+        siteCookiesTwoMirrorsShareTheCopy()
+        siteCookiesWithoutSameSiteCopiedAsTheyAre()
+        siteCookiesSetInTheCopyRewrittenAtOnce()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameQueueIsBounded()
@@ -3034,7 +3040,7 @@ struct ExtensionCompatBridgeCheck {
             precondition(differing.isEmpty, "\(cookie.name) differs from what the site set in \(differing)")
         }
         precondition(hasSameSite(atAnswer?.first { $0.name == "elsewhere" }), "another site's cookie was rewritten")
-        // The pass the rewrite's own change asks for rewrites nothing.
+        // The rewrite's own writes lead to no other one.
         let rewrote = wrote
         spin(0.3) { false }
         settled()
@@ -3061,6 +3067,201 @@ struct ExtensionCompatBridgeCheck {
         mirror.follow(source, isPrivate: false)
         settled()
         precondition(keepsItsAttribute("unheld"), "rewritten with no panel open")
+        mirror.follow(nil, isPrivate: false)
+        spin(0.5) { false }
+    }
+
+    /// siteCookiesCopySentAgainWithSameSiteIsStillACopy: the site sends a copy again as it is but for SameSite=Lax, and the
+    /// source loses that cookie before the next pass: it is still the mirror's copy, and goes.
+    @MainActor
+    static func siteCookiesCopySentAgainWithSameSiteIsStillACopy() {
+        let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        let expires = Date() + 3600
+        setSiteCookie(siteCookie("session", "s1", httpOnly: true, expires: expires, sameSite: .sameSiteLax), in: source)
+        let (mirror, settled) = countingSiteMirror(into: target) {}
+        mirror.hold(source, isPrivate: false)
+        settled()
+        precondition(siteCookies(in: target)["session"]?.value == "s1", "no copy")
+        setSiteCookie(siteCookie("session", "s1", httpOnly: true, expires: expires, sameSite: .sameSiteLax), in: target)
+        deleteSiteCookie("session", in: source)
+        spin(0.3) { false }
+        settled()
+        precondition(siteCookies(in: target)["session"] == nil, "a copy sent again with SameSite was taken for the site's own")
+        mirror.release()
+        mirror.follow(nil, isPrivate: false)
+        spin(0.5) { false }
+    }
+
+    /// siteCookiesCopyNotWatchedOnceReleased: released, the mirror no longer watches the copy: a cookie the site sets
+    /// there with SameSite asks for no pass and keeps the attribute.
+    @MainActor
+    static func siteCookiesCopyNotWatchedOnceReleased() {
+        let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "s1", sameSite: .sameSiteLax), in: source)
+        var passes = 0
+        let (mirror, settled) = countingSiteMirror(into: target) {}
+        mirror.passed = { passes += 1 }
+        mirror.hold(source, isPrivate: false)
+        settled()
+        mirror.release()
+        spin(0.3) { false }
+        settled()
+        let before = passes
+        setSiteCookie(siteCookie("framed", "f1", sameSite: .sameSiteLax), in: target)
+        spin(1.3) { false }
+        precondition(passes == before, "released, a change in the copy asked for \(passes - before) passes")
+        precondition(hasSameSite(siteCookies(in: target)["framed"]), "rewritten once released")
+        mirror.follow(nil, isPrivate: false)
+        spin(0.5) { false }
+    }
+
+    /// siteCookiesStoppedWatchesNothing: a mirror stopped, as when its extension unloads or before it is dropped, while a
+    /// panel held it, watches neither store any more: once the pass the stop asks for has run, changes in the source and
+    /// in the copy ask for nothing.
+    @MainActor
+    static func siteCookiesStoppedWatchesNothing() {
+        let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "s1", sameSite: .sameSiteLax), in: source)
+        var passes = 0
+        let (mirror, settled) = countingSiteMirror(into: target) {}
+        mirror.passed = { passes += 1 }
+        mirror.hold(source, isPrivate: false)
+        settled()
+        mirror.stop()
+        spin(0.3) { false }
+        settled()
+        precondition(siteCookies(in: target).isEmpty, "the copy stayed: \(siteCookies(in: target).keys.sorted())")
+        let before = passes
+        setSiteCookie(siteCookie("session", "s2", sameSite: .sameSiteLax), in: source)
+        setSiteCookie(siteCookie("framed", "f1", sameSite: .sameSiteLax), in: target)
+        spin(1.3) { false }
+        precondition(passes == before, "stopped, changes asked for \(passes - before) passes")
+    }
+
+    /// siteCookiesTwoMirrorsShareTheCopy: two extensions whose sites overlap, both held on one profile's store, copy into
+    /// one store. A cookie the site sets there with SameSite on a host only one of them has is rewritten by that one, one
+    /// on the host they share by either, and then nothing more runs. A change in the source reaches the copy, and the
+    /// site's own cookie over the copies then stays as the site set it: neither mirror writes over it, nor runs on.
+    @MainActor
+    static func siteCookiesTwoMirrorsShareTheCopy() {
+        let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "s1", httpOnly: true, sameSite: .sameSiteLax), in: source)
+        var passes = 0
+        let (first, firstSettled) = countingSiteMirror(into: target) {}
+        let (second, secondSettled) = countingSiteMirror(into: target) {}
+        first.hosts = [("claude.ai", true), ("first.example", true)]
+        second.hosts = [("claude.ai", true), ("second.example", true)]
+        first.passed = { passes += 1 }
+        second.passed = { passes += 1 }
+        func settled() {
+            spin(0.3) { false }
+            firstSettled()
+            secondSettled()
+        }
+        first.hold(source, isPrivate: false)
+        second.hold(source, isPrivate: false)
+        settled()
+        precondition(siteCookies(in: target).mapValues(\.value) == ["session": "s1"], "copy: \(siteCookies(in: target).keys.sorted())")
+        setSiteCookie(siteCookie("framedFirst", "f1", domain: ".first.example", sameSite: .sameSiteLax), in: target)
+        setSiteCookie(siteCookie("framedSecond", "f2", domain: ".second.example", sameSite: .sameSiteLax), in: target)
+        setSiteCookie(siteCookie("framed", "f", sameSite: .sameSiteLax), in: target)
+        settled()
+        var values = siteCookies(in: target)
+        for name in ["framedFirst", "framedSecond", "framed"] {
+            precondition(values[name] != nil && !hasSameSite(values[name]), "\(name) kept its SameSite or went")
+        }
+        var quiet = passes
+        spin(1.3) { false }
+        precondition(passes == quiet, "the rewrites led to \(passes - quiet) more passes")
+        setSiteCookie(siteCookie("session", "s2", httpOnly: true, sameSite: .sameSiteLax), in: source)
+        settled()
+        precondition(siteCookies(in: target)["session"]?.value == "s2", "the source's change did not arrive")
+        setSiteCookie(siteCookie("session", "mine", httpOnly: true, sameSite: .sameSiteLax), in: target)
+        settled()
+        quiet = passes
+        spin(1.3) { false }
+        values = siteCookies(in: target)
+        precondition(values["session"]?.value == "mine" && !hasSameSite(values["session"]), "the site's session: \(values["session"]?.value ?? "gone")")
+        precondition(passes == quiet, "\(passes - quiet) more passes")
+        first.release()
+        second.release()
+        first.follow(nil, isPrivate: false)
+        second.follow(nil, isPrivate: false)
+        spin(0.5) { false }
+    }
+
+    /// siteCookiesWithoutSameSiteCopiedAsTheyAre: a source cookie with neither Lax nor Strict, as one set without the
+    /// attribute or with SameSite=None, is copied equal to the source's in every property the store gives, its SameSite
+    /// as read back included, and is not written again by a later pass.
+    @MainActor
+    static func siteCookiesWithoutSameSiteCopiedAsTheyAre() {
+        let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("plain", "p1", httpOnly: true, expires: Date() + 3600), in: source)
+        setSiteCookie(siteCookie("none", "n1", sameSite: HTTPCookieStringPolicy(rawValue: "none")), in: source)
+        let (mirror, settled) = countingSiteMirror(into: target) {}
+        mirror.hold(source, isPrivate: false)
+        settled()
+        let original = siteCookies(in: source), copied = siteCookies(in: target)
+        precondition(copied.keys.sorted() == ["none", "plain"], "copy: \(copied.keys.sorted())")
+        for name in ["plain", "none"] {
+            let differing = attributesDiffering(copied[name], original[name])
+            precondition(differing.isEmpty && copied[name]?.sameSitePolicy == original[name]?.sameSitePolicy,
+                         "\(name): the copy differs in \(differing), SameSite \(copied[name]?.sameSitePolicy?.rawValue ?? "nil")")
+        }
+        let changes = CookieChanges()
+        target.httpCookieStore.add(changes)
+        spin(0.3) { false }
+        settled()
+        changes.count = 0
+        mirror.sync(after: .zero)
+        settled()
+        spin(0.3) { false }
+        precondition(changes.count == 0, "a later pass wrote in the copy \(changes.count) times")
+        target.httpCookieStore.remove(changes)
+        mirror.release()
+        mirror.follow(nil, isPrivate: false)
+        spin(0.5) { false }
+    }
+
+    /// siteCookiesSetInTheCopyRewrittenAtOnce: while held, a cookie the site sets in the copy with SameSite is without it
+    /// well inside half a second, which leads to no other write; a change in the source still waits its second.
+    @MainActor
+    static func siteCookiesSetInTheCopyRewrittenAtOnce() {
+        let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "s1", sameSite: .sameSiteLax), in: source)
+        var wrote = 0
+        let (mirror, settled) = countingSiteMirror(into: target) { wrote += 1 }
+        mirror.hold(source, isPrivate: false)
+        settled()
+        spin(0.3) { false }
+        settled()
+        // How long until the copy reads as `done` says, polled.
+        func secondsUntil(_ done: ([String: HTTPCookie]) -> Bool) -> TimeInterval? {
+            let start = Date()
+            while Date().timeIntervalSince(start) < 3 {
+                if done(siteCookies(in: target)) { return Date().timeIntervalSince(start) }
+                spin(0.02) { false }
+            }
+            return nil
+        }
+        setSiteCookie(siteCookie("framed", "f1", sameSite: .sameSiteLax), in: target)
+        let rewritten = secondsUntil { $0["framed"] != nil && !hasSameSite($0["framed"]) }
+        precondition((rewritten ?? 9) < 0.5, "rewritten after \(rewritten ?? -1) s")
+        let rewrote = wrote
+        spin(0.3) { false }
+        settled()
+        precondition(wrote == rewrote, "the rewrite led to \(wrote - rewrote) more")
+        setSiteCookie(siteCookie("session", "s2", sameSite: .sameSiteLax), in: source)
+        let copied = secondsUntil { $0["session"]?.value == "s2" }
+        precondition((copied ?? 0) >= 0.8, "the source's change arrived after \(copied ?? -1) s")
+        // The site's cookie does not wait with a change in the source that waits its second.
+        spin(0.3) { false }
+        settled()
+        setSiteCookie(siteCookie("session", "s3", sameSite: .sameSiteLax), in: source)
+        setSiteCookie(siteCookie("framed", "f2", sameSite: .sameSiteLax), in: target)
+        let along = secondsUntil { $0["framed"]?.value == "f2" && !hasSameSite($0["framed"]) }
+        precondition((along ?? 9) < 0.5, "rewritten after \(along ?? -1) s with a change in the source waiting")
+        mirror.release()
         mirror.follow(nil, isPrivate: false)
         spin(0.5) { false }
     }
@@ -3151,5 +3352,14 @@ private final class GateView: NSView, KeyboardHolder {
         guard gate?.mayBecomeFirstResponder(self) ?? true else { return false }
         became += 1
         return true
+    }
+}
+
+/// Counts the changes a cookie store tells of.
+@MainActor
+private final class CookieChanges: NSObject, WKHTTPCookieStoreObserver {
+    var count = 0
+    nonisolated func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+        MainActor.assumeIsolated { count += 1 }
     }
 }

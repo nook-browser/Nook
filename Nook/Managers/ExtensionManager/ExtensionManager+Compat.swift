@@ -159,8 +159,7 @@ extension ExtensionManager {
         }
         // What the app holds for an extension goes with it: its sites' cookies and its frame host.
         compatBridge.unloaded = { [weak self] context in
-            self?.siteCookieMirrors[context.uniqueIdentifier]?.release()
-            self?.siteCookieMirrors[context.uniqueIdentifier]?.follow(nil, isPrivate: false)
+            self?.siteCookieMirrors[context.uniqueIdentifier]?.stop()
             self?.frameHost.unload(context)
         }
         compatBridge.nativeMessagingGrantChanged = { [weak self] context, granted in
@@ -349,6 +348,7 @@ extension ExtensionManager {
               case let hosts = ExtensionCompatSiteCookies.hosts(inManifest: context.webExtension.manifest), !hosts.isEmpty
         else {
             // A mirror of an earlier load would copy for an extension that may have none now.
+            siteCookieMirrors[id]?.stop()
             siteCookieMirrors[id] = nil
             return ExtensionCompatSiteCookies.Mirror.forgetCopies(
                 in: store.httpCookieStore, defaults: .standard, key: key,
