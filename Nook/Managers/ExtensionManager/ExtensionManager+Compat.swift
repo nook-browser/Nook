@@ -145,6 +145,9 @@ extension ExtensionManager {
             // ponytail: tabs that join in one change land in id order, not their sidebar order; sort them by display
             // order if extensions often group several tabs Nook had already tied.
             for (item, head) in placements {
+                // ponytail: a head inside a closed folder or a collapsed trail is in no window's tab order, so
+                // `hostWindow` gives the active window, and when that one shows another space nothing is placed, even
+                // if another window shows the head's space; look for that window if it ever matters.
                 guard let space = tabs.spaceID(of: head), let window = self.adapter(for: head)?.hostWindow,
                       window.spaceID == space else { continue }
                 tabs.adopt(item, openedFrom: head, in: window)

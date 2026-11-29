@@ -348,8 +348,9 @@ struct SpaceView: View {
 
 /// A tab group's title as its row's tooltip and accessibility help. A row with no mark, or an untitled group's, carries
 /// no tooltip at all; the row's own buttons keep theirs, since an inner view's help wins over this one.
-/// ponytail: the row's view state (hover, a rename in progress) is rebuilt once when a titled mark comes or goes,
-/// which happens when a tab joins or leaves a group.
+/// ponytail: the row's view state (hover, a rename in progress) is rebuilt once each time its tooltip comes or goes:
+/// when a titled mark comes or goes (a tab joins or leaves a group), when a group's title is set or cleared (on every
+/// row of that group), and when an extension unloads (on every titled row of its groups at once).
 private struct TabGroupTitle: ViewModifier {
     let title: String?
 
