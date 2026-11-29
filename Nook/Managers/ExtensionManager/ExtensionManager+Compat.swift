@@ -130,6 +130,9 @@ extension ExtensionManager {
         compatBridge.register(compatDebugger)
         let tabGroups = ExtensionCompatTabGroups(bridge: compatBridge, probe: compatDebugger.probe)
         // The tabs this set's extensions grouped, as last told: another set's marks are its own to change.
+        // ponytail: a tab that leaves its group and joins one again is placed again, and so is every tab of an extension
+        // that unloads (an update, a reload, its set going idle) and then groups its tabs again, even one the person
+        // moved since; remember the placed tabs past an unload if that ever matters.
         var marked = Set<UUID>()
         tabGroups.marksChanged = { [weak self] marks in
             guard let self, let tabs = self.browserManagerRef?.tabs else { return }
