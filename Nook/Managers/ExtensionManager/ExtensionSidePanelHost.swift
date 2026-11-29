@@ -463,6 +463,19 @@ final class PanelWebView: WKWebView, KeyboardHolder {
     override func becomeFirstResponder() -> Bool {
         ExtensionSidePanelHost.shared.keyboard.mayBecomeFirstResponder(self) && super.becomeFirstResponder()
     }
+
+    /// The sites this page's frames host: views over the page, which WebKit does not list among the page's children.
+    private var hostedViews: [NSView] { subviews.filter { $0 is WKWebView && !$0.isHidden } }
+
+    /// Without this, assistive technology finds nothing where a hosted site shows. WebKit answers for its children
+    /// through this entry point only, so the protocol's `accessibilityChildren()` would never be asked.
+    // ponytail: no hit test of its own. A hit in a browser window was seen to stop at a group above the web views, a
+    // tab's page included, so one here could not be tried.
+    override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
+        let value = super.accessibilityAttributeValue(attribute)
+        guard attribute == .children, !hostedViews.isEmpty else { return value }
+        return (value as? [Any] ?? []) + hostedViews
+    }
 }
 
 /// The panel page's dialogs and file pickers are an extension popup's. `window.close()` closes the panel, as the Claude
