@@ -172,6 +172,25 @@ struct TrailTests {
         #expect(!f.tree.mayAdopt(UUID(), openedFrom: opener), "a tab that is no item")
     }
 
+    @Test func adoptionLeavesALiveFoldersTabsInIt() throws {
+        var f = Fixture()
+        let tabs = Parent.tabs(spaceID: f.spaceA)
+        let opener = f.tab("opener", in: tabs)
+        let live = UUID()
+        try f.tree.createFolder(id: live, title: "Pull Requests", in: tabs, after: opener, live: .githubPulls, now: fixedNow)
+        let inLive = f.tab("pr", in: .folder(itemID: live))
+        let underLiveTab = f.tab("opened from pr", in: .folder(itemID: inLive))
+        let plain = f.folder("plain", in: tabs)
+        let inPlain = f.tab("in plain", in: .folder(itemID: plain))
+
+        // Moving one out would record it as dismissed from the live folder.
+        #expect(!f.tree.mayAdopt(inLive, openedFrom: opener), "a live folder's tab")
+        #expect(!f.tree.mayAdopt(underLiveTab, openedFrom: opener), "a tab in a trail inside a live folder")
+        #expect(f.tree.mayAdopt(inPlain, openedFrom: opener), "a plain folder's tab")
+        // A live folder's tab may still be the opener.
+        #expect(f.tree.mayAdopt(inPlain, openedFrom: inLive))
+    }
+
     @Test func rowsShowTrailsWhileOpen() {
         var f = Fixture()
         let tabs = Parent.tabs(spaceID: f.spaceA)
