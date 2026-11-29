@@ -814,8 +814,8 @@ struct ExtensionSiteCookiesCheck {
         mirror.hold(source, isPrivate: false)
         settled()
         precondition(siteCookies(in: target)["session"]?.value == "s1", "no copy")
-        setSiteCookie(siteCookie("session", "s1", httpOnly: true, expires: expires, sameSite: .sameSiteLax), in: target)
         deleteSiteCookie("session", in: source)
+        setSiteCookie(siteCookie("session", "s1", httpOnly: true, expires: expires, sameSite: .sameSiteLax), in: target)
         spin(0.3) { false }
         settled()
         precondition(siteCookies(in: target)["session"] == nil, "a copy sent again with SameSite was taken for the site's own")
