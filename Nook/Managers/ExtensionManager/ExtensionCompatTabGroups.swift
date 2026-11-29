@@ -105,6 +105,7 @@ final class ExtensionCompatTabGroups: ExtensionCompatAPI {
     }
     /// By context identifier.
     private var states: [String: State] = [:]
+    // ponytail: a tab closed while no background hears tabs.onRemoved keeps its tie and its mark until the extension unloads.
     /// By context identifier, the item of each tab id a probe located. Apart from `states`: a tab keeps its item while
     /// it is in no group.
     private var items: [String: [Int: UUID]] = [:]
