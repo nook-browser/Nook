@@ -183,9 +183,10 @@ struct TrailTests {
         let plain = f.folder("plain", in: tabs)
         let inPlain = f.tab("in plain", in: .folder(itemID: plain))
 
-        // Moving one out would record it as dismissed from the live folder.
+        // A live folder's own tab that moves out is recorded as dismissed from it; a tab in the trail of one of its tabs
+        // records nothing, and moving out keeps it from being closed with that tab.
         #expect(!f.tree.mayAdopt(inLive, openedFrom: opener), "a live folder's tab")
-        #expect(!f.tree.mayAdopt(underLiveTab, openedFrom: opener), "a tab in a trail inside a live folder")
+        #expect(f.tree.mayAdopt(underLiveTab, openedFrom: opener), "a tab in a trail under a live folder's tab")
         #expect(f.tree.mayAdopt(inPlain, openedFrom: opener), "a plain folder's tab")
         // A live folder's tab may still be the opener.
         #expect(f.tree.mayAdopt(inPlain, openedFrom: inLive))
