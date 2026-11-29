@@ -85,6 +85,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesForgettingLeavesAnotherExtensionsCopy()
         siteCookiesRecopyDuringARunningPass()
         siteCookiesCopiesCarryNoSameSite()
+        siteCookiesSetInTheCopyLoseSameSite()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameQueueIsBounded()
@@ -2995,6 +2996,71 @@ struct ExtensionCompatBridgeCheck {
         let left = siteCookies(in: target).keys.sorted()
         precondition(left.isEmpty, "copies nobody changed stayed: \(left)")
         mirror.release()
+        mirror.follow(nil, isPrivate: false)
+        spin(0.5) { false }
+    }
+
+    /// siteCookiesSetInTheCopyLoseSameSite: while a panel holds a profile's session, a cookie of the sites that the site
+    /// sets in the copy with a SameSite attribute, a new one or one over a copy, is rewritten without it after the wait,
+    /// everything else as the site set it, and a panel waiting by then is answered after that. Another site's cookie is
+    /// left as it is. Nothing is adopted: the site's cookie over a copy stays the extension's own when its cookie leaves the
+    /// source. The rewrite leads to no other one. Held on nothing, or not held, a cookie set in the copy keeps its attribute.
+    @MainActor
+    static func siteCookiesSetInTheCopyLoseSameSite() {
+        let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "s1", httpOnly: true, expires: Date() + 3600, sameSite: .sameSiteLax), in: source)
+        setSiteCookie(siteCookie("elsewhere", "x", domain: ".example.com", sameSite: .sameSiteLax), in: target)
+        var wrote = 0
+        let (mirror, settled) = countingSiteMirror(into: target) { wrote += 1 }
+        mirror.hold(source, isPrivate: false)
+        settled()
+        let copied = siteCookies(in: target).mapValues(\.value)
+        precondition(copied == ["session": "s1", "elsewhere": "x"], "copy: \(copied)")
+        // The framed site sets a cookie of its own and refreshes the session, both SameSite=Lax, straight into the copy.
+        setSiteCookie(siteCookie("framed", "f1", sameSite: .sameSiteLax), in: target)
+        setSiteCookie(siteCookie("session", "mine", httpOnly: true, expires: Date() + 7200, sameSite: .sameSiteLax), in: target)
+        let asSet = siteCookies(in: target)
+        precondition(hasSameSite(asSet["framed"]) && hasSameSite(asSet["session"]), "set without the attribute")
+        // A panel that waits once the store has told of the change is answered after the rewrite.
+        spin(0.3) { false }
+        var atAnswer: [HTTPCookie]?
+        mirror.whenCurrent(within: .seconds(5)) { _ in target.httpCookieStore.getAllCookies { atAnswer = $0 } }
+        spin(10) { atAnswer != nil }
+        let names = (atAnswer ?? []).map(\.name).sorted()
+        precondition(names == ["elsewhere", "framed", "session"], "at the answer: \(names)")
+        for cookie in atAnswer ?? [] where cookie.name != "elsewhere" {
+            precondition(!hasSameSite(cookie), "\(cookie.name) kept its SameSite")
+            let differing = attributesDiffering(cookie, asSet[cookie.name])
+            precondition(differing.isEmpty, "\(cookie.name) differs from what the site set in \(differing)")
+        }
+        precondition(hasSameSite(atAnswer?.first { $0.name == "elsewhere" }), "another site's cookie was rewritten")
+        // The pass the rewrite's own change asks for rewrites nothing.
+        let rewrote = wrote
+        spin(0.3) { false }
+        settled()
+        precondition(wrote == rewrote, "the rewrite led to \(wrote - rewrote) more")
+        // The session leaves the source: the site's session in the copy is the extension's own and stays, so does its cookie.
+        deleteSiteCookie("session", in: source)
+        spin(0.3) { false }
+        settled()
+        let values = siteCookies(in: target).mapValues(\.value)
+        precondition(values == ["elsewhere": "x", "framed": "f1", "session": "mine"], "the site's cookies were taken for copies: \(values)")
+        // Held on nothing, then not held: a cookie set in the copy keeps its attribute, a pass asked for included.
+        mirror.release()
+        mirror.hold(nil, isPrivate: true)
+        settled()
+        func keepsItsAttribute(_ name: String) -> Bool {
+            setSiteCookie(siteCookie(name, "v", sameSite: .sameSiteLax), in: target)
+            spin(0.3) { false }
+            mirror.sync(after: .zero)
+            settled()
+            return hasSameSite(siteCookies(in: target)[name])
+        }
+        precondition(keepsItsAttribute("private"), "rewritten while held on nothing")
+        mirror.release()
+        mirror.follow(source, isPrivate: false)
+        settled()
+        precondition(keepsItsAttribute("unheld"), "rewritten with no panel open")
         mirror.follow(nil, isPrivate: false)
         spin(0.5) { false }
     }

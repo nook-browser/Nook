@@ -91,8 +91,11 @@ enum ExtensionCompatSiteCookies {
     /// extension page, so to WebKit every request of that frame is cross-site and a cookie with SameSite Lax or Strict is
     /// not sent: with the session's cookies copied as they were, the frame said it was signed out, and with the same
     /// cookies copied without the attribute it was signed in (measured). Chrome counts a page of an extension that has host
-    /// access to a site as same-site with it; WebKit has no such rule and no public switch. Copy the attribute again once
-    /// WebKit treats an extension page's frame of a site the extension may access as same-site, or offers a switch for it.
+    /// access to a site as same-site with it; WebKit has no such rule and no public switch. For the same reason, while a
+    /// hold keeps the copy on a store, a cookie of the sites that has the attribute here, as a response that refreshes the
+    /// session inside the frame sets it, is rewritten without it: the same cookie otherwise, and not taken for a copy, so
+    /// the extension's own stays its own. Copy the attribute again, and stop rewriting, once WebKit treats an extension
+    /// page's frame of a site the extension may access as same-site, or offers a switch for it.
     final class Mirror: NSObject, WKHTTPCookieStoreObserver {
         private struct Key: Hashable {
             let name: String, domain: String, path: String
@@ -145,6 +148,9 @@ enum ExtensionCompatSiteCookies {
         private var cleanNext = false
         /// Whether changes in the source are read as they come: only while held, as a panel needs its session current.
         private var isFollowing = false
+        /// Whether changes in `target` are read as they come: while a hold keeps the copy on a store, so that a cookie the
+        /// site sets there with SameSite loses it too.
+        private var isWatchingCopy = false
         /// The cookies in scope of the store the last pass read (`copied`), as it read them, SameSite included.
         private var seen: [Key: Copy] = [:]
         /// What this mirror wrote, as it wrote it: without SameSite. The keys outlive a relaunch, the copies do not (nil).
@@ -226,13 +232,15 @@ enum ExtensionCompatSiteCookies {
         }
 
         /// While a panel of the extension is open its session must not change under it: the first hold reads `store` at
-        /// once and follows its changes, and until `release` neither `follow` nor another hold moves the mirror. A hold for a
-        /// window that reads nothing empties the copy of the sites at once, though the mirror read nothing before either:
-        /// what an earlier such panel's site set here goes. Only that pass: what this panel's site sets stays.
+        /// once and follows its changes, and those of the copy while it holds a store, and until `release` neither `follow`
+        /// nor another hold moves the mirror. A hold for a window that reads nothing empties the copy of the sites at once,
+        /// though the mirror read nothing before either: what an earlier such panel's site set here goes. Only that pass:
+        /// what this panel's site sets stays, its SameSite attribute included.
         func hold(_ store: WKWebsiteDataStore?, isPrivate: Bool) {
             guard !isHeld else { return }
             move(to: store, isPrivate: isPrivate, following: true)
             isHeld = true
+            watchCopy(isHeldOnStore)
             if isPrivate || store == nil {
                 cleanNext = true
                 sync(after: .zero)
@@ -243,6 +251,13 @@ enum ExtensionCompatSiteCookies {
         func release() {
             isHeld = false
             cleanNext = false
+            watchCopy(false)
+        }
+
+        private func watchCopy(_ on: Bool) {
+            guard on != isWatchingCopy else { return }
+            isWatchingCopy = on
+            if on { target.add(self) } else { target.remove(self) }
         }
 
         /// Whether a hold keeps the copy on a profile's store, so a panel of the extension shows that profile's session.
@@ -280,9 +295,10 @@ enum ExtensionCompatSiteCookies {
         /// How long a change waits for the ones after it: a busy page made a pass about every 300 ms at 200 ms (measured).
         nonisolated static let delay: Duration = .seconds(1)
 
-        /// Calls `then` once the copy holds what the source holds now: at once when no pass is waiting or running, else
-        /// when the pass that reads the source as it is now has ended. `then(false)` instead if that pass has not ended
-        /// within `limit`; each call is answered once.
+        /// Calls `then` once the copy holds what the source holds now and, while a hold keeps it on a store, no cookie the
+        /// site set in it that the store has told of keeps a SameSite attribute: at once when no pass is waiting or running,
+        /// else when the pass that reads the source and the copy as they are now has ended. `then(false)` instead if that
+        /// pass has not ended within `limit`; each call is answered once.
         func whenCurrent(within limit: Duration, _ then: @escaping (Bool) -> Void) {
             guard ended < asked else { return then(true) }
             let id = UUID()
@@ -293,6 +309,8 @@ enum ExtensionCompatSiteCookies {
             }
         }
 
+        /// The source while followed, or the copy while watched. The pass after the mirror's own writes in the copy writes
+        /// nothing more: its copies and rewrites carry no SameSite.
         nonisolated func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
             MainActor.assumeIsolated { sync() }
         }
@@ -339,12 +357,25 @@ enum ExtensionCompatSiteCookies {
                 }
                 gone.forEach { written[$0] = nil }
             }
+            var rewritten = 0
+            if isHeldOnStore {
+                // What the site set here with the attribute, the same without it. `written` stays as it is: one over a copy
+                // still differs from what the mirror wrote, so it stays the extension's own.
+                // ponytail: a change the site makes between this read and the rewrite is lost; compare and set if a store
+                // ever offers that.
+                for cookie in await target.allCookies()
+                where Mirror.sameSite(of: cookie) != nil && ExtensionCompatSiteCookies.covers(cookie.domain, hosts) {
+                    guard let plain = Mirror.withoutSameSite(cookie) else { continue }
+                    await target.setCookie(plain)
+                    rewritten += 1
+                }
+            }
             let names = written.keys.map(\.stored).sorted()
             if names != (defaults.stringArray(forKey: rememberKey) ?? []).sorted() {
                 if names.isEmpty { defaults.removeObject(forKey: rememberKey) } else { defaults.set(names, forKey: rememberKey) }
             }
-            if !changed.isEmpty || deleted > 0 {
-                log("site cookies: set \(changed.count), deleted \(deleted), mirrored \(written.count)")
+            if !changed.isEmpty || deleted > 0 || rewritten > 0 {
+                log("site cookies: set \(changed.count), deleted \(deleted), rewritten \(rewritten), mirrored \(written.count)")
             }
             ended += 1
             passed?()
