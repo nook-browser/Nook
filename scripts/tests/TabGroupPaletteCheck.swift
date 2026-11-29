@@ -1,5 +1,8 @@
 // Licensed under GPL-3.0. See LICENSE.
-// swiftc Nook/Components/Sidebar/SpaceSection/TabGroupPalette.swift scripts/tests/TabGroupPaletteCheck.swift -o /tmp/tgp && /tmp/tgp
+// swiftc Packages/NookWeb/Sources/NookWeb/TabGroupMark.swift Nook/Components/Sidebar/SpaceSection/TabGroupPalette.swift \
+//        scripts/tests/TabGroupPaletteCheck.swift -o /tmp/tgp && /tmp/tgp
+
+import Foundation
 
 @main
 struct TabGroupPaletteCheck {
@@ -31,6 +34,11 @@ struct TabGroupPaletteCheck {
         precondition(joins.map(\.below) == [true, true, false, false, false, true, false], "below: \(joins.map(\.below))")
         precondition(TabGroupRun.joins(["claude"], at: 0) == (false, false), "a lone row")
         precondition(TabGroupRun.joins([String?.none, nil], at: 0) == (false, false), "rows without a mark never join")
+        // Two groups with an equal title and color are told apart by their head: neighbouring rows of two never join.
+        let one = UUID(), two = UUID()
+        let untitled = { (group: UUID) in TabGroupMark(title: "", color: "claude", group: group) }
+        precondition(TabGroupRun.joins([untitled(one), untitled(two)], at: 0) == (false, false), "two groups joined")
+        precondition(TabGroupRun.joins([untitled(one), untitled(one)], at: 0) == (false, true), "one group split")
         print("TabGroupPaletteCheck passed")
     }
 }

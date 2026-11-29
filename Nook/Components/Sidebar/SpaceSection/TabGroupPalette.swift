@@ -39,8 +39,8 @@ enum TabGroupPalette {
 
 enum TabGroupRun {
     /// Whether the bar of row `index` joins the bars of the rows above and below it: a run of neighbouring rows with
-    /// an equal mark draws one bar, and a row with no mark or another group's ends it.
-    /// ponytail: two groups with the same title and color join as one; tell them apart by group if that ever matters.
+    /// an equal mark draws one bar, and a row with no mark or another group's ends it. A mark that carries its group
+    /// keeps two groups with an equal title and color apart.
     static func joins<Mark: Equatable>(_ marks: [Mark?], at index: Int) -> (above: Bool, below: Bool) {
         guard let mark = marks[index] else { return (false, false) }
         return (index > 0 && marks[index - 1] == mark, index + 1 < marks.count && marks[index + 1] == mark)

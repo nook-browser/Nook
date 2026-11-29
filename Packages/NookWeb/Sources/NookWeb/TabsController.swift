@@ -777,15 +777,3 @@ public final class TabsController {
         if marks != groupMarks { groupMarks = marks }
     }
 }
-
-/// An extension's tab group as the sidebar marks its tabs: the group's title (may be empty) and its color as Chrome
-/// names it (grey, blue, red, yellow, green, pink, purple, cyan, orange).
-public struct TabGroupMark: Equatable, Sendable {
-    public let title: String
-    public let color: String
-
-    public init(title: String, color: String) {
-        self.title = title
-        self.color = color
-    }
-}

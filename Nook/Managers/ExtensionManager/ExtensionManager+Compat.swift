@@ -145,7 +145,7 @@ extension ExtensionManager {
             Self.logger.debug("tab group marks: \(marks.count, privacy: .public)")
             let placements = TabGroupPlacement.newlyPlaced(marks.mapValues(\.head), after: marked)
             tabs.setGroupMarks(tabs.groupMarks.filter { !marked.contains($0.key) }
-                .merging(marks.mapValues { TabGroupMark(title: $0.title, color: $0.color) }) { $1 })
+                .merging(marks.mapValues { TabGroupMark(title: $0.title, color: $0.color, group: $0.head) }) { $1 })
             marked = Set(marks.keys)
             // A tab that joins goes where it would have opened from the head's page, in the window showing the head.
             // ponytail: tabs that join in one change land in id order, not their sidebar order; sort them by display
