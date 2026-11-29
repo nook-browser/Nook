@@ -20,8 +20,14 @@ struct TabGroupPlacementCheck {
         // No head Nook could tie to a tab: nothing to place under.
         precondition(placed([d: nil, e: d], []) == [[e, d]])
         precondition(placed([d: nil], []).isEmpty)
-        // A tab that left its group and joins again is new again.
-        precondition(placed([f: a], [a, b]) == [[f, a]])
+        // A tab that left its group and joins again is new again: each change is read against the one before it.
+        var told = Set<UUID>()
+        var steps: [[[UUID]]] = []
+        for heads: [UUID: UUID?] in [[a: a, f: a], [a: a], [a: a, f: a]] {
+            steps.append(placed(heads, told))
+            told = Set(heads.keys)
+        }
+        precondition(steps == [[[f, a]], [], [[f, a]]], "\(steps)")
         precondition(placed([:], [a, b]).isEmpty)
         print("TabGroupPlacementCheck passed")
     }
