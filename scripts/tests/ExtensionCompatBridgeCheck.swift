@@ -2811,7 +2811,7 @@ struct ExtensionCompatBridgeCheck {
         typealias M = ExtensionCompatSiteCookies.Mirror
         let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
         let defaults = UserDefaults(suiteName: "nook-site-cookies-forgotten-\(UUID().uuidString)")!
-        precondition(M.forgetCopies(in: target.httpCookieStore, defaults: defaults, key: "mirror", others: []) == nil, "nothing remembered")
+        precondition(M.forgetCopies(in: target.httpCookieStore, defaults: defaults, key: "mirror", others: { [] }) == nil, "nothing remembered")
         setSiteCookie(siteCookie("session", "s1", httpOnly: true), in: source)
         setSiteCookie(siteCookie("active", "a1", domain: "claude.ai"), in: source)
         do {
@@ -2824,7 +2824,7 @@ struct ExtensionCompatBridgeCheck {
         }
         setSiteCookie(siteCookie("own", "o1"), in: target)
         setSiteCookie(siteCookie("elsewhere", "x", domain: ".example.com"), in: target)
-        guard let forgetting = M.forgetCopies(in: target.httpCookieStore, defaults: defaults, key: "mirror", others: []) else {
+        guard let forgetting = M.forgetCopies(in: target.httpCookieStore, defaults: defaults, key: "mirror", others: { [] }) else {
             preconditionFailure("the copies of the last launch are remembered")
         }
         var done = false
@@ -2837,7 +2837,8 @@ struct ExtensionCompatBridgeCheck {
 
     /// siteCookiesForgettingLeavesAnotherExtensionsCopy: two extensions of one set copy into its one store; the first has no
     /// mirror this launch and its last launch's copies go. The second's copy under the same key is back after its next
-    /// pass, and a cookie its site changed in the copy under another key stays as changed.
+    /// pass, also when its mirror became one of the set's only after the forget began, and a cookie its site changed in
+    /// the copy under another key stays as changed.
     @MainActor
     static func siteCookiesForgettingLeavesAnotherExtensionsCopy() {
         typealias M = ExtensionCompatSiteCookies.Mirror
@@ -2860,9 +2861,12 @@ struct ExtensionCompatBridgeCheck {
         var values = siteCookieValues(in: target, becoming: ["session": "s1", "prefs": "p1"])
         precondition(values == ["session": "s1", "prefs": "p1"], "the second's copy: \(values)")
         setSiteCookie(siteCookie("prefs", "changed", domain: ".example.com"), in: target)
-        guard let forgetting = M.forgetCopies(in: target.httpCookieStore, defaults: defaults, key: "first", others: [second]) else {
+        // The second joins the set's mirrors only after the forget began, as one made while it runs does.
+        var mirrors: [M] = []
+        guard let forgetting = M.forgetCopies(in: target.httpCookieStore, defaults: defaults, key: "first", others: { mirrors }) else {
             preconditionFailure("the first's copies of the last launch are remembered")
         }
+        mirrors.append(second)
         var done = false
         Task { await forgetting.value; done = true }
         spin(10) { done }

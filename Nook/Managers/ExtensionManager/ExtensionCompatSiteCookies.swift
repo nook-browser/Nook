@@ -160,10 +160,11 @@ enum ExtensionCompatSiteCookies {
 
         /// For an extension that has no mirror: the cookies a mirror wrote into `target` in an earlier session, as `defaults`
         /// remembers them under `key`, are deleted and forgotten; nothing else in `target` is touched. `target` is the set's,
-        /// shared by its extensions: each of `others`, the set's mirrors, writes its own copy of a deleted cookie again.
+        /// shared by its extensions: each of the set's other mirrors writes its own copy of a deleted cookie again. `others`
+        /// is asked once the deletes are done, so a mirror made while they ran is told too.
         /// Nil when none are remembered, else the deletion, which a panel of the extension waits for before its page loads.
-        static func forgetCopies(in target: WKHTTPCookieStore, defaults: UserDefaults, key: String, others: [Mirror])
-            -> Task<Void, Never>? {
+        static func forgetCopies(in target: WKHTTPCookieStore, defaults: UserDefaults, key: String,
+                                 others: @escaping () -> [Mirror]) -> Task<Void, Never>? {
             guard let stored = defaults.stringArray(forKey: key), !stored.isEmpty else { return nil }
             let remembered = Set(stored.map(Key.init))
             return Task {
@@ -173,7 +174,7 @@ enum ExtensionCompatSiteCookies {
                     deleted.insert(Key(cookie))
                 }
                 defaults.removeObject(forKey: key)
-                others.forEach { $0.recopy(deleted) }
+                others().forEach { $0.recopy(deleted) }
             }
         }
 
