@@ -360,7 +360,7 @@ extension ExtensionManager {
     /// loaded-tab budget.
     private func loadAtOnce(_ itemID: UUID) {
         guard let bm = browserManagerRef, let session = bm.tabs.ensureSession(for: itemID) else { return }
-        // Nobody sees the page yet: no certificate question for it until a window shows it.
+        // Nobody sees the page yet: no certificate or password question for it until a window shows it.
         bm.authenticationManager.unseenExtensionTabs.insert(itemID)
         bm.compositorManager.load(session)
     }

@@ -26,7 +26,7 @@ final class AuthenticationManager: NSObject {
     private var pendingCertificateDecisions: [String: [(Bool) -> Void]] = [:]
     /// Tabs an extension opened in the background and loaded at once (`ExtensionManager.loadAtOnce` adds them), until a
     /// window shows one (`BrowserManager.tabActivated`, or a challenge that finds it shown) or it closes (`tabClosed`):
-    /// their certificate questions are refused.
+    /// their certificate and password questions are refused.
     var unseenExtensionTabs: Set<UUID> = []
 
     func attach(browserManager: BrowserManager) {
@@ -118,6 +118,15 @@ final class AuthenticationManager: NSObject {
         return BasicAuthCredentialStore.account(for: space, scope: scope)
     }
 
+    /// False for an extension's background tab that no window has shown yet: a question would come up over the page the
+    /// person is using, or block the app, for a page they never saw. Once a window shows it, it asks as any page does.
+    private func mayAsk(for tab: PageSession) -> Bool {
+        guard unseenExtensionTabs.contains(tab.itemID) else { return true }
+        guard browserManager?.tabs.isVisibleInAnyWindow(tab.itemID) == true else { return false }
+        unseenExtensionTabs.remove(tab.itemID)
+        return true
+    }
+
     // MARK: - Untrusted Certificates
 
     /// Trust on first use: a certificate the user accepted for `host:port` is accepted again,
@@ -141,13 +150,8 @@ final class AuthenticationManager: NSObject {
         if known == fingerprint { return completion(true) }
 
         // Same rule as credential prompts: no alert over a page for another host's resource, nor over one nobody sees.
-        guard Self.isPageHost(space.host, of: tab), tab.activeWebView.canShowDialogs else { return completion(false) }
-        // An extension's background tab that no window has shown yet: the app-modal alert below would block the app for a
-        // page the person never saw. Once a window shows it, it asks as any page does.
-        if unseenExtensionTabs.contains(tab.itemID) {
-            guard browserManager?.tabs.isVisibleInAnyWindow(tab.itemID) == true else { return completion(false) }
-            unseenExtensionTabs.remove(tab.itemID)
-        }
+        guard Self.isPageHost(space.host, of: tab), tab.activeWebView.canShowDialogs, mayAsk(for: tab)
+        else { return completion(false) }
 
         let pendingKey = "\(key) \(fingerprint) \(isPrivate)"
         if pendingCertificateDecisions[pendingKey] != nil {
@@ -188,12 +192,13 @@ final class AuthenticationManager: NSObject {
 
     // MARK: - Basic Auth Prompt
 
+    /// Completes with nil, as a cancelled prompt does, when no prompt may come up for `tab`.
     private func presentBasicCredentialPrompt(
         for challenge: URLAuthenticationChallenge,
         tab: PageSession,
         completion: @escaping (URLCredential?) -> Void
     ) {
-        guard let manager = browserManager else {
+        guard let manager = browserManager, mayAsk(for: tab) else {
             completion(nil)
             return
         }
