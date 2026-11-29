@@ -754,36 +754,51 @@
     };
   }
 
-  // chrome.debugger. Nook knows a tab by its handle, which a probe learns: between beginProbe and endProbe the shim asks
-  // WebKit the tab's zoom, and Nook reports which tab WebKit asked it about. The map stays in this realm's memory and
+  // Which of Nook's tabs a tab id names, asked of Nook's `api`: between its beginProbe and its endProbe the shim asks
+  // WebKit the tab's zoom, and Nook notes which tab WebKit asked it about. Another realm of the extension probing at the
+  // same moment makes Nook answer none, so a tab that exists is asked again after a short random pause, five times at
+  // most. One probe at a time in this realm, the debugger's and the tab groups' alike: two open at once would each see
+  // both tabs, and answer neither. known() answers what was learnt already, or undefined; end(token, exists) ends the
+  // probe and answers what it learnt, or nothing.
+  var probing = Promise.resolve();
+  function probeTab(tabs, tabId, api, known, end) {
+    if (known() !== undefined) return Promise.resolve(known());
+    function once(retries) {
+      if (known() !== undefined) return known();
+      return native(api, 'beginProbe').then(function (token) {
+        var asked = Promise.resolve().then(function () { return tabs.getZoom(tabId); });
+        return asked.then(function () { return true; }, function () { return false; }).then(function (exists) {
+          return end(token, exists).then(function (found) {
+            if (found || !exists || !retries) return found;
+            return new Promise(function (done) { setTimeout(done, 10 + Math.random() * 40); }).then(function () { return once(retries - 1); });
+          });
+        });
+      });
+    }
+    var answer = probing.then(function () { return once(5); });
+    probing = answer.then(null, function () {});
+    return answer;
+  }
+
+  // chrome.debugger. Nook knows a tab by its handle, which a probe learns. The map stays in this realm's memory and
   // nowhere else: a wrong one would drive the wrong tab.
   var debugging = null;
   function debuggerAPI(root) {
     if (debugging) return debugging;
     var tabs = root.tabs, own = g.location.protocol + '//' + g.location.host + '/';
-    var handleOf = {}, tabOf = {}, byTarget = {}, waiting = {}, probes = Promise.resolve();
+    var handleOf = {}, tabOf = {}, byTarget = {}, waiting = {};
 
-    // One probe at a time in this realm. Another realm of the extension probing at the same moment makes Nook answer
-    // null, so null is asked again after a short random pause. Answers the handle, or null when there is no such tab.
+    // Answers the handle, or null when there is no such tab.
     function probe(tabId) {
-      if (handleOf[tabId] !== undefined) return Promise.resolve(handleOf[tabId]);
-      function once(retries) {
-        if (handleOf[tabId] !== undefined) return handleOf[tabId];
-        return native('debugger', 'beginProbe').then(function (token) {
-          var asked = Promise.resolve().then(function () { return tabs.getZoom(tabId); });
-          return asked.then(function () { return true; }, function () { return false; }).then(function (exists) {
-            return native('debugger', 'endProbe', [token]).then(function (handle) {
-              // A tab WebKit could not find was never reported: a handle seen meanwhile is another tab's.
-              if (handle && exists) { handleOf[tabId] = handle; tabOf[handle] = tabId; return handle; }
-              if (!exists || !retries) return null;
-              return new Promise(function (done) { setTimeout(done, 10 + Math.random() * 40); }).then(function () { return once(retries - 1); });
-            });
-          });
+      return probeTab(tabs, tabId, 'debugger', function () { return handleOf[tabId]; }, function (token, exists) {
+        return native('debugger', 'endProbe', [token]).then(function (handle) {
+          // A tab WebKit could not find was never reported: a handle seen meanwhile is another tab's.
+          if (!handle || !exists) return null;
+          handleOf[tabId] = handle;
+          tabOf[handle] = tabId;
+          return handle;
         });
-      }
-      var answer = probes.then(function () { return once(5); });
-      probes = answer.then(null, function () {});
-      return answer;
+      });
     }
     // The tabs a client may name: not the extension's own pages, nor the offscreen document, which sits in no window.
     function listed(tab) { return !!tab && tab.windowId !== -1 && String(tab.url || '').indexOf(own) !== 0; }
@@ -984,6 +999,17 @@
   var NO_GROUP = -1, CURRENT_WINDOW = -2, groupedTabs = [];
   // The extension's grouped tabs, tab id to group, as this context knows them: {of, heard}, or null.
   var mirror = null;
+  // The tab ids this realm located for Nook, which keeps which of its tabs each one names.
+  var located = {};
+  function locateTab(tabs, tabId) {
+    return probeTab(tabs, tabId, 'tabGroups', function () { return located[tabId]; }, function (token, exists) {
+      // A tab WebKit could not find was never reported: its probe ends without the tab id, and ties nothing.
+      return native('tabGroups', 'endProbe', exists ? [token, tabId] : [token]).then(function (tied) {
+        if (tied) located[tabId] = true;
+        return tied;
+      });
+    });
+  }
   function tabGroupsAPI(root) {
     var tabs = root.tabs, groups = root.tabGroups;
     groups.TAB_GROUP_ID_NONE = NO_GROUP;
@@ -1019,6 +1045,10 @@
         if (o.groupId != null) request.groupId = o.groupId;
         return native('tabGroups', 'group', [request]);
       });
+      // Nook marks the group's tabs once it knows which of its tabs they are. Nothing of it holds or fails tabs.group.
+      made.then(function () {
+        ids.forEach(function (id) { locateTab(tabs, id).then(null, function () {}); });
+      }, function () {});
       return settle(root, arguments, made);
     };
     tabs.ungroup = function (tabIds) {

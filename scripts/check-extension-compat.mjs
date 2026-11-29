@@ -1143,15 +1143,28 @@ assert.equal(restarted.run('heard.join(" ")'), '[{"tabId":7},"Network.one"] [{"t
 
 // chrome.tabGroups. Nook keeps an extension's groups, which name its tabs and windows by its own ids, and outlives a
 // shim instance as it outlives the extension's worker. Its events are posted by the check. While `holding`, the
-// memberships wait for release(); the method named `broken` fails once.
+// memberships wait for release(); the method named `broken` fails once. A probe ties a tab id to the one item WebKit
+// asked about while it was open (`tied`); `nulls` answers that many probes false, as another realm probing at the same
+// moment makes Nook answer.
 function groupsNook() {
     return {
-        groups: {}, groupOf: {}, last: 0, asked: [], holding: false, held: [], broken: null,
+        groups: {}, groupOf: {}, last: 0, asked: [], holding: false, held: [], broken: null, probes: {}, made: 0, nulls: 0, tied: {},
         release() { this.holding = false; this.held.splice(0).forEach(f => f()); },
+        sawTab(id) { Object.values(this.probes).forEach(seen => seen.add('item-' + id)); },
         call(method, [first, second]) {
             const ok = value => ({ result: value === undefined ? null : value }), missing = id => ({ error: 'No group with id: ' + id + '.' });
-            this.asked.push(method + ' ' + JSON.stringify([first, second].filter(a => a !== undefined)));
+            // A probe asks nothing about the groups: `asked` leaves it out.
+            if (!/Probe$/.test(method)) this.asked.push(method + ' ' + JSON.stringify([first, second].filter(a => a !== undefined)));
             if (method === this.broken) { this.broken = null; return { error: 'tabGroups.' + method + ' failed' }; }
+            if (method === 'beginProbe') { const token = 'probe-' + ++this.made; this.probes[token] = new Set(); return ok(token); }
+            if (method === 'endProbe') {
+                const seen = this.probes[first];
+                delete this.probes[first];
+                if (this.nulls > 0) { this.nulls--; return ok(false); }
+                if (!seen || seen.size !== 1 || second === undefined) return ok(false);
+                this.tied[second] = [...seen][0];
+                return ok(true);
+            }
             if (method === 'memberships') {
                 const answer = ok(Object.fromEntries(Object.entries(this.groupOf)));
                 return this.holding ? new Promise(done => this.held.push(() => done(answer))) : answer;
@@ -1180,7 +1193,7 @@ const groupedTabs = [
     { id: 9, windowId: 2, url: 'https://c.test/' },
 ];
 // WebKit gives a fresh copy of a tab on every read, and knows nothing of groups.
-const grouping = (nook, { permissions = ['tabGroups'], before = '' } = {}) => load('chrome', 'extension', { permissions, globals: { NOOK_GROUPS: nook, TABS: groupedTabs }, before: `
+const grouping = (nook, { permissions = ['tabGroups'], globals = {}, before = '' } = {}) => load('chrome', 'extension', { permissions, globals: { NOOK_GROUPS: nook, TABS: groupedTabs, ...globals }, before: `
   globalThis.webkitQueries = [];
   const copy = t => t && Object.assign({}, t);
   const known = id => copy(TABS.find(t => t.id === id));
@@ -1197,6 +1210,14 @@ const grouping = (nook, { permissions = ['tabGroups'], before = '' } = {}) => lo
   tabs.create = function () { return reply(arguments, Promise.resolve(known(9))); };
   tabs.update = function (id) { return reply(arguments, Promise.resolve(known(id))); };
   tabs.duplicate = function (id) { return reply(arguments, Promise.resolve(known(id))); };
+  // WebKit asks Nook about the tab whose zoom the extension asks for.
+  tabs.getZoom = function (id) {
+    nook.requests.push('zoom ' + id);
+    if (!known(id)) return reply(arguments, Promise.reject(new Error('Invalid tab identifier ' + id + '.')));
+    NOOK_GROUPS.sawTab(id);
+    if (globalThis.NOOK_DEBUGGER) NOOK_DEBUGGER.sawTab(id);
+    return reply(arguments, Promise.resolve(1));
+  };
   const window = (id, options) => ({ id, focused: id === 1, tabs: options && options.populate ? TABS.filter(t => t.windowId === id).map(copy) : undefined });
   chrome.windows = {
     WINDOW_ID_CURRENT: -2,
@@ -1415,6 +1436,68 @@ const navigatingGroups = grouping(groupNook, { permissions: ['tabGroups', 'webNa
 navigatingGroups.run('chrome.webNavigation.onHistoryStateUpdated.addListener(() => {})');
 await pause(5);
 assert.equal(navigatingGroups.run('nook.ports[0].posted.at(-1).subscribe.join()'), 'webNavigation.onHistoryStateUpdated');
+
+// tabsGroupLocatesTabs: once Nook grouped them, the realm locates each tab of the call it has not located before, with
+// the debugger's probe: tabGroups.beginProbe, the question WebKit tells Nook of, then tabGroups.endProbe with the tab id.
+// Nook keeps which of its tabs that is; tabs.group answers as before, without waiting for it.
+const probeSteps = (shim, from = 0) => shim.run(`nook.requests.slice(${from}).map(r => r.replace('com.gstudios.nook.compat ', ''))
+  .filter(r => /^(zoom |(tabGroups|debugger)\\.(group|beginProbe|endProbe)$)/.test(r)).join()`);
+const locatingNook = groupsNook(), locating = grouping(locatingNook);
+assert.equal(await locating.run('chrome.tabs.group({ tabIds: [7, 8] })'), 1);
+await pause(5);
+assert.equal(probeSteps(locating), 'tabGroups.group,tabGroups.beginProbe,zoom 7,tabGroups.endProbe,tabGroups.beginProbe,zoom 8,tabGroups.endProbe');
+assert.deepEqual(locatingNook.tied, { 7: 'item-7', 8: 'item-8' });
+// A tab located once is not located again in that realm; another realm locates it again.
+let stepsFrom = locating.run('nook.requests.length');
+assert.equal(await locating.run('chrome.tabs.group({ tabIds: [8, 9], groupId: 1 })'), 1);
+await pause(5);
+assert.equal(probeSteps(locating, stepsFrom), 'tabGroups.group,tabGroups.beginProbe,zoom 9,tabGroups.endProbe');
+const relocating = grouping(locatingNook);
+assert.equal(await relocating.run('chrome.tabs.group({ tabIds: [8], groupId: 1 })'), 1);
+await pause(5);
+assert.equal(probeSteps(relocating), 'tabGroups.group,tabGroups.beginProbe,zoom 8,tabGroups.endProbe');
+// A call Nook refuses groups nothing, and locates nothing.
+assert.equal(await refusal(grouping(locatingNook), 'chrome.tabs.group({ tabIds: 7, groupId: 42 })'), 'No group with id: 42.');
+await pause(5);
+assert.equal(locatingNook.made, 4);
+// A false answer, as when another realm probes at the same moment, is asked again after a short pause, five times at most.
+locatingNook.nulls = 2;
+const retried = grouping(locatingNook);
+assert.equal(await retried.run('chrome.tabs.group({ tabIds: [7], groupId: 1 })'), 1);
+await pause(200);
+assert.equal(groupsAsked(retried, 'beginProbe'), 3);
+locatingNook.nulls = 6;
+delete locatingNook.tied[9];
+assert.equal(await retried.run('chrome.tabs.group({ tabIds: [9], groupId: 1 })'), 1);
+await pause(400);
+assert.equal(groupsAsked(retried, 'beginProbe') + ' ' + locatingNook.tied[9], '9 undefined');
+// A tab WebKit cannot find is not asked again, and its probe ends without the tab id: a tab another realm asked about
+// meanwhile is not taken for it.
+const vanished = grouping(locatingNook, { before: `chrome.tabs.getZoom = () => { NOOK_GROUPS.sawTab(8); return Promise.reject(new Error('Invalid tab identifier.')); };` });
+delete locatingNook.tied[7];
+assert.equal(await vanished.run('chrome.tabs.group({ tabIds: [7], groupId: 1 })'), 1);
+await pause(20);
+assert.equal(groupsAsked(vanished, 'beginProbe') + ' ' + groupsAsked(vanished, 'endProbe') + ' ' + locatingNook.tied[7], '1 1 undefined');
+// locatingNeverFailsGroup: a probe Nook fails, or a question WebKit never answers, leaves tabs.group as it was.
+for (const step of ['beginProbe', 'endProbe']) {
+    const failing = grouping(locatingNook);
+    locatingNook.broken = step;
+    assert.equal(await failing.run('chrome.tabs.group({ tabIds: [8], groupId: 1 })'), 1);
+    assert.equal(await failing.run(`new Promise(done => chrome.tabs.group({ tabIds: [8], groupId: 1 }, id => done(id + ' ' + chrome.runtime.lastError)))`), '1 undefined');
+}
+const hanging = grouping(locatingNook, { before: `chrome.tabs.getZoom = () => new Promise(() => {});` });
+assert.equal(await hanging.run('chrome.tabs.group({ tabIds: [8], groupId: 1 })'), 1);
+// probesNeverOverlap: the debugger's probes and the tab groups' run one at a time in a realm, here with questions that
+// take a while: two open at once in a context would each see both tabs, and answer neither.
+const bothNook = groupsNook(), bothDebugger = debuggerNook(groupedTabs);
+const both = grouping(bothNook, { permissions: ['tabGroups', 'debugger'], globals: { NOOK_DEBUGGER: bothDebugger },
+                                  before: `const zoom = tabs.getZoom; tabs.getZoom = id => new Promise(done => setTimeout(done, 10)).then(() => zoom(id));` });
+await both.run(`Promise.all([chrome.tabs.group({ tabIds: [7, 9] }), chrome.debugger.attach({ tabId: 8 }, '1.3')])`);
+await pause(100);
+const opened = probeSteps(both).split(',').filter(step => /Probe$/.test(step));
+assert.equal(opened.length, 6);
+assert.match(opened.join(), /^((tabGroups|debugger)\.beginProbe,\2\.endProbe,?)+$/);
+assert.deepEqual([bothNook.tied, Object.keys(bothDebugger.sessions)], [{ 7: 'item-7', 9: 'item-9' }, ['item-8']]);
 
 // The side panel. Nook hosts the panel page as it hosts the offscreen document, as a tab in no window, and names each
 // open panel. To the extension it is a panel, not a tab (measured on stock 1.7.0: the Claude panel starts only when
