@@ -90,10 +90,11 @@ extension TabsController {
         openFolder(hostID)
     }
 
-    /// Moves a tab to where it would have opened had `opener`'s page opened it (`childTabPosition`): `opener`'s last
-    /// child with nesting on, else right after it. `window` must show `opener`'s space. A tab `TabTree.mayAdopt`
-    /// refuses stays where it is: the opener itself, a tab already in its trail, a folder, a pinned tab, a favorite,
-    /// another space's tab.
+    /// Moves a tab to where it would have opened had `opener`'s page opened it (`childTabPosition`): with nesting on,
+    /// `opener`'s last child (its next sibling at the depth limit); with nesting off, right after the top tab of the
+    /// trail `opener` is in; for a pinned or favorite opener, the top of the Tabs section. `window` must show `opener`'s
+    /// space. A tab `TabTree.mayAdopt` refuses stays where it is: the opener itself, a tab already in its trail, a
+    /// folder, a pinned tab, a favorite, another space's tab, a tab inside a live folder.
     public func adopt(_ itemID: UUID, openedFrom opener: UUID, in window: BrowserWindowState) {
         let source = tree(owner(of: window))
         guard source.mayAdopt(itemID, openedFrom: opener), window.spaceID == source.spaceID(of: opener),
