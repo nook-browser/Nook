@@ -150,7 +150,7 @@ struct SpaceView: View {
                                     TabGroupMarkView(mark: mark, depth: row.depth, joinsAbove: joins.above, joinsBelow: joins.below)
                                 }
                             }
-                            .help(mark?.title ?? "")
+                            .modifier(TabGroupTitle(title: mark?.title))
                             .transition(.asymmetric(
                                 insertion: .identity,
                                 removal: .opacity
@@ -342,6 +342,23 @@ struct SpaceView: View {
         .buttonStyle(NookTabButtonStyle())
         .onHoverTracking { hovering in
             withAnimation(NookDesign.Motion.hover(hovering)) { isNewTabHovering = hovering }
+        }
+    }
+}
+
+/// A tab group's title as its row's tooltip and accessibility help. A row with no mark, or an untitled group's, carries
+/// no tooltip at all; the row's own buttons keep theirs, since an inner view's help wins over this one.
+/// ponytail: the row's view state (hover, a rename in progress) is rebuilt once when a titled mark comes or goes,
+/// which happens when a tab joins or leaves a group.
+private struct TabGroupTitle: ViewModifier {
+    let title: String?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let title, !title.isEmpty {
+            content.help(title)
+        } else {
+            content
         }
     }
 }
