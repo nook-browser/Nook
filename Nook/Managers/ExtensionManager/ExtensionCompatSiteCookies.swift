@@ -168,22 +168,26 @@ enum ExtensionCompatSiteCookies {
             guard let stored = defaults.stringArray(forKey: key), !stored.isEmpty else { return nil }
             let remembered = Set(stored.map(Key.init))
             return Task {
-                var deleted: Set<Key> = []
+                var deleted: [HTTPCookie] = []
                 for cookie in await target.allCookies() where remembered.contains(Key(cookie)) {
                     await target.deleteCookie(cookie)
-                    deleted.insert(Key(cookie))
+                    deleted.append(cookie)
                 }
                 defaults.removeObject(forKey: key)
                 others().forEach { $0.recopy(deleted) }
             }
         }
 
-        /// Cookies of these keys left `target` for another reason than this mirror: its next pass, asked for now, sets its
-        /// own copies of them again. The rest of the copy is left as it is, a cookie the site changed there included.
-        private func recopy(_ keys: Set<Key>) {
-            guard !keys.isEmpty else { return }
-            keys.forEach { seen[$0] = nil }
-            sync()
+        /// Cookies that left `target` for another reason than this mirror: its next pass, asked for now, sets its own copies
+        /// of them again. The rest of the copy is left as it is, a cookie the site changed there included. A panel waiting
+        /// now is answered after a pass that starts after this, at once rather than after the delay: a running pass read
+        /// what it had seen before.
+        func recopy(_ cookies: [HTTPCookie]) {
+            guard !cookies.isEmpty else { return }
+            cookies.forEach { seen[Key($0)] = nil }
+            sync(after: waiters.isEmpty ? Mirror.delay : .zero)
+            // `asked` is now that pass: a new one, or the one that was waiting and has not read anything yet.
+            for (id, waiter) in waiters { waiters[id] = (asked, waiter.then) }
         }
 
         /// The profile store to copy from, or nil to stop: the copy starts clean, so nothing of the sites stays but the new

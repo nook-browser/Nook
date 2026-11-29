@@ -83,6 +83,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesForgottenWithoutAMirror()
         siteCookiesWaitIsBounded()
         siteCookiesForgettingLeavesAnotherExtensionsCopy()
+        siteCookiesRecopyDuringARunningPass()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameQueueIsBounded()
@@ -2873,6 +2874,47 @@ struct ExtensionCompatBridgeCheck {
         precondition(siteCookies(in: target)["session"] == nil, "the first's copy was not deleted")
         values = siteCookieValues(in: target, becoming: ["session": "s1", "prefs": "changed"])
         precondition(values == ["session": "s1", "prefs": "changed"], "after the first's copies went: \(values)")
+    }
+
+    /// siteCookiesRecopyDuringARunningPass: another extension's forget took a copy out of the shared store, and has it
+    /// recopied while a pass runs that a panel waits for. The panel is answered only after a pass that started after the
+    /// recopy, asked for at once: at its answer the copy is back.
+    @MainActor
+    static func siteCookiesRecopyDuringARunningPass() {
+        let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("session", "s1"), in: source)
+        setSiteCookie(siteCookie("other", "o1"), in: source)
+        var hook: (() -> Void)?
+        let mirror = ExtensionCompatSiteCookies.Mirror(
+            into: target.httpCookieStore, defaults: UserDefaults(suiteName: "nook-site-cookies-recopy-\(UUID().uuidString)")!,
+            key: "mirror", log: { _ in hook?() })
+        mirror.hosts = [("claude.ai", true)]
+        mirror.hasAccess = { _ in true }
+        mirror.follow(source, isPrivate: false)
+        let values = siteCookieValues(in: target, becoming: ["session": "s1", "other": "o1"])
+        precondition(values == ["session": "s1", "other": "o1"], "the copy: \(values)")
+        guard let copied = siteCookies(in: target)["session"] else { preconditionFailure("no copy of session") }
+        // Another extension's forget took `session` out of the store; the mirror still has it as seen. The next pass copies
+        // a change of `other`, and as it ends a panel waits and the forget has `session` recopied.
+        deleteSiteCookie("session", in: target)
+        precondition(siteCookies(in: target)["session"] == nil, "the copy was not taken out")
+        setSiteCookie(siteCookie("other", "o2"), in: source)
+        var seen: [String: String]?
+        var recopied = Date()
+        var answeredAfter: TimeInterval = -1
+        hook = { [weak mirror] in
+            hook = nil
+            mirror?.whenCurrent(within: .seconds(5)) { _ in
+                answeredAfter = Date().timeIntervalSince(recopied)
+                target.httpCookieStore.getAllCookies { seen = Dictionary($0.map { ($0.name, $0.value) }, uniquingKeysWith: { a, _ in a }) }
+            }
+            recopied = Date()
+            mirror?.recopy([copied])
+        }
+        mirror.sync(after: .zero)
+        spin(10) { seen != nil }
+        precondition(hook == nil && seen == ["session": "s1", "other": "o2"], "a panel would load with \(seen ?? [:])")
+        precondition(answeredAfter >= 0 && answeredAfter < 0.8, "the pass after the recopy waited \(answeredAfter) s")
     }
 
     /// siteCookiesWaitIsBounded: what a panel waits for answers once: true when it ends in time, false at the limit when it
