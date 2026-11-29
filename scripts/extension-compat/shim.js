@@ -1043,12 +1043,13 @@
         var props = o.createProperties || {};
         var request = { tabIds: ids, windowId: props.windowId !== undefined ? props.windowId : found.length ? found[0].windowId : undefined };
         if (o.groupId != null) request.groupId = o.groupId;
-        return native('tabGroups', 'group', [request]);
+        return native('tabGroups', 'group', [request]).then(function (groupId) {
+          // Nook marks the group's tabs once it knows which of its tabs they are. Nothing of it holds or fails tabs.group,
+          // and nothing waits on the promise it returns, so a refusal the extension leaves uncaught is reported as such.
+          ids.forEach(function (id) { locateTab(tabs, id).then(null, function () {}); });
+          return groupId;
+        });
       });
-      // Nook marks the group's tabs once it knows which of its tabs they are. Nothing of it holds or fails tabs.group.
-      made.then(function () {
-        ids.forEach(function (id) { locateTab(tabs, id).then(null, function () {}); });
-      }, function () {});
       return settle(root, arguments, made);
     };
     tabs.ungroup = function (tabIds) {

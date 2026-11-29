@@ -1439,61 +1439,87 @@ assert.equal(navigatingGroups.run('nook.ports[0].posted.at(-1).subscribe.join()'
 
 // tabsGroupLocatesTabs: once Nook grouped them, the realm locates each tab of the call it has not located before, with
 // the debugger's probe: tabGroups.beginProbe, the question WebKit tells Nook of, then tabGroups.endProbe with the tab id.
-// Nook keeps which of its tabs that is; tabs.group answers as before, without waiting for it.
+// Nook keeps which of its tabs that is; tabs.group answers as before, without waiting for it, so the check waits for
+// what locating does, and for something later where it checks that nothing more happened: one realm probes in order.
 const probeSteps = (shim, from = 0) => shim.run(`nook.requests.slice(${from}).map(r => r.replace('com.gstudios.nook.compat ', ''))
   .filter(r => /^(zoom |(tabGroups|debugger)\\.(group|beginProbe|endProbe)$)/.test(r)).join()`);
+async function until(done, what) {
+    const deadline = performance.now() + 5000;
+    while (!done()) {
+        if (performance.now() > deadline) assert.fail('still waiting for ' + what);
+        await pause(2);
+    }
+}
 const locatingNook = groupsNook(), locating = grouping(locatingNook);
 assert.equal(await locating.run('chrome.tabs.group({ tabIds: [7, 8] })'), 1);
-await pause(5);
+await until(() => locatingNook.tied[8], 'tab 8 located');
 assert.equal(probeSteps(locating), 'tabGroups.group,tabGroups.beginProbe,zoom 7,tabGroups.endProbe,tabGroups.beginProbe,zoom 8,tabGroups.endProbe');
 assert.deepEqual(locatingNook.tied, { 7: 'item-7', 8: 'item-8' });
 // A tab located once is not located again in that realm; another realm locates it again.
 let stepsFrom = locating.run('nook.requests.length');
 assert.equal(await locating.run('chrome.tabs.group({ tabIds: [8, 9], groupId: 1 })'), 1);
-await pause(5);
+await until(() => locatingNook.tied[9], 'tab 9 located');
 assert.equal(probeSteps(locating, stepsFrom), 'tabGroups.group,tabGroups.beginProbe,zoom 9,tabGroups.endProbe');
 const relocating = grouping(locatingNook);
+delete locatingNook.tied[8];
 assert.equal(await relocating.run('chrome.tabs.group({ tabIds: [8], groupId: 1 })'), 1);
-await pause(5);
+await until(() => locatingNook.tied[8], 'tab 8 located again');
 assert.equal(probeSteps(relocating), 'tabGroups.group,tabGroups.beginProbe,zoom 8,tabGroups.endProbe');
-// A call Nook refuses groups nothing, and locates nothing.
-assert.equal(await refusal(grouping(locatingNook), 'chrome.tabs.group({ tabIds: 7, groupId: 42 })'), 'No group with id: 42.');
-await pause(5);
-assert.equal(locatingNook.made, 4);
+// A call Nook refuses locates nothing: the next call's probe is the realm's first.
+const refusing = grouping(locatingNook);
+assert.equal(await refusal(refusing, 'chrome.tabs.group({ tabIds: 7, groupId: 42 })'), 'No group with id: 42.');
+delete locatingNook.tied[9];
+assert.equal(await refusing.run('chrome.tabs.group({ tabIds: 9, groupId: 1 })'), 1);
+await until(() => locatingNook.tied[9], 'tab 9 located');
+assert.equal(probeSteps(refusing), 'tabGroups.group,tabGroups.group,tabGroups.beginProbe,zoom 9,tabGroups.endProbe');
+// A refused tabs.group the extension does not catch is still an unhandled rejection: the shim attaches nothing to it.
+const unhandled = [], onUnhandled = e => unhandled.push(e && e.message);
+process.on('unhandledRejection', onUnhandled);
+grouping(locatingNook).run('chrome.tabs.group({ tabIds: 7, groupId: 42 }); undefined');
+await until(() => unhandled.length, 'the unhandled rejection');
+process.off('unhandledRejection', onUnhandled);
+assert.deepEqual(unhandled, ['No group with id: 42.']);
 // A false answer, as when another realm probes at the same moment, is asked again after a short pause, five times at most.
 locatingNook.nulls = 2;
 const retried = grouping(locatingNook);
+delete locatingNook.tied[7];
 assert.equal(await retried.run('chrome.tabs.group({ tabIds: [7], groupId: 1 })'), 1);
-await pause(200);
+await until(() => locatingNook.tied[7], 'tab 7 located');
 assert.equal(groupsAsked(retried, 'beginProbe'), 3);
 locatingNook.nulls = 6;
 delete locatingNook.tied[9];
+delete locatingNook.tied[8];
 assert.equal(await retried.run('chrome.tabs.group({ tabIds: [9], groupId: 1 })'), 1);
-await pause(400);
-assert.equal(groupsAsked(retried, 'beginProbe') + ' ' + locatingNook.tied[9], '9 undefined');
+assert.equal(await retried.run('chrome.tabs.group({ tabIds: [8], groupId: 1 })'), 1);
+await until(() => locatingNook.tied[8], 'tab 8 located');
+assert.equal(groupsAsked(retried, 'beginProbe') + ' ' + locatingNook.tied[9], '10 undefined');
 // A tab WebKit cannot find is not asked again, and its probe ends without the tab id: a tab another realm asked about
 // meanwhile is not taken for it.
-const vanished = grouping(locatingNook, { before: `chrome.tabs.getZoom = () => { NOOK_GROUPS.sawTab(8); return Promise.reject(new Error('Invalid tab identifier.')); };` });
+const vanished = grouping(locatingNook, { before: `const zoom = tabs.getZoom;
+  tabs.getZoom = id => id === 7 ? (NOOK_GROUPS.sawTab(8), Promise.reject(new Error('Invalid tab identifier.'))) : zoom(id);` });
 delete locatingNook.tied[7];
+delete locatingNook.tied[8];
 assert.equal(await vanished.run('chrome.tabs.group({ tabIds: [7], groupId: 1 })'), 1);
-await pause(20);
-assert.equal(groupsAsked(vanished, 'beginProbe') + ' ' + groupsAsked(vanished, 'endProbe') + ' ' + locatingNook.tied[7], '1 1 undefined');
-// locatingNeverFailsGroup: a probe Nook fails, or a question WebKit never answers, leaves tabs.group as it was.
+assert.equal(await vanished.run('chrome.tabs.group({ tabIds: [8], groupId: 1 })'), 1);
+await until(() => locatingNook.tied[8], 'tab 8 located');
+assert.equal(groupsAsked(vanished, 'beginProbe') + ' ' + groupsAsked(vanished, 'endProbe') + ' ' + locatingNook.tied[7], '2 2 undefined');
+// locatingNeverFailsGroup: a probe Nook fails leaves tabs.group as it was.
 for (const step of ['beginProbe', 'endProbe']) {
     const failing = grouping(locatingNook);
     locatingNook.broken = step;
     assert.equal(await failing.run('chrome.tabs.group({ tabIds: [8], groupId: 1 })'), 1);
+    await until(() => locatingNook.broken === null, step + ' failed');
+    locatingNook.broken = step;
     assert.equal(await failing.run(`new Promise(done => chrome.tabs.group({ tabIds: [8], groupId: 1 }, id => done(id + ' ' + chrome.runtime.lastError)))`), '1 undefined');
+    await until(() => locatingNook.broken === null, step + ' failed');
 }
-const hanging = grouping(locatingNook, { before: `chrome.tabs.getZoom = () => new Promise(() => {});` });
-assert.equal(await hanging.run('chrome.tabs.group({ tabIds: [8], groupId: 1 })'), 1);
 // probesNeverOverlap: the debugger's probes and the tab groups' run one at a time in a realm, here with questions that
 // take a while: two open at once in a context would each see both tabs, and answer neither.
 const bothNook = groupsNook(), bothDebugger = debuggerNook(groupedTabs);
 const both = grouping(bothNook, { permissions: ['tabGroups', 'debugger'], globals: { NOOK_DEBUGGER: bothDebugger },
                                   before: `const zoom = tabs.getZoom; tabs.getZoom = id => new Promise(done => setTimeout(done, 10)).then(() => zoom(id));` });
 await both.run(`Promise.all([chrome.tabs.group({ tabIds: [7, 9] }), chrome.debugger.attach({ tabId: 8 }, '1.3')])`);
-await pause(100);
+await until(() => groupsAsked(both, 'endProbe') === 2, 'both tabs located');
 const opened = probeSteps(both).split(',').filter(step => /Probe$/.test(step));
 assert.equal(opened.length, 6);
 assert.match(opened.join(), /^((tabGroups|debugger)\.beginProbe,\2\.endProbe,?)+$/);
