@@ -79,6 +79,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesPrivateHoldStartsEmpty()
         siteCookiesHoldReleasedBeforeItsPass()
         siteCookiesPrivateHoldDuringARunningPass()
+        siteCookiesForgottenWithoutAMirror()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameQueueIsBounded()
@@ -2785,6 +2786,38 @@ struct ExtensionCompatBridgeCheck {
         precondition(hook == nil && seen == ["elsewhere"], "a private window's page would load with \(seen ?? [])")
         mirror.release()
         spin(1) { false }
+    }
+
+    /// siteCookiesForgottenWithoutAMirror: an extension with no mirror this launch, whose mirror of the last launch left
+    /// copies: exactly those leave the store before a panel loads, another site's cookie and one the extension's pages
+    /// set stay, and nothing is remembered after. With nothing remembered there is no deletion to wait for.
+    @MainActor
+    static func siteCookiesForgottenWithoutAMirror() {
+        typealias M = ExtensionCompatSiteCookies.Mirror
+        let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        let defaults = UserDefaults(suiteName: "nook-site-cookies-forgotten-\(UUID().uuidString)")!
+        precondition(M.forgetCopies(in: target.httpCookieStore, defaults: defaults, key: "mirror") == nil, "nothing remembered")
+        setSiteCookie(siteCookie("session", "s1", httpOnly: true), in: source)
+        setSiteCookie(siteCookie("active", "a1", domain: "claude.ai"), in: source)
+        do {
+            // The last launch: its mirror copied the two and remembers them.
+            let earlier = siteMirror(into: target, defaults: defaults)
+            earlier.follow(source, isPrivate: false)
+            let values = siteCookieValues(in: target, becoming: ["session": "s1", "active": "a1"])
+            precondition(values == ["session": "s1", "active": "a1"], "the earlier copy: \(values)")
+            spin(2) { defaults.stringArray(forKey: "mirror")?.count == 2 }
+        }
+        setSiteCookie(siteCookie("own", "o1"), in: target)
+        setSiteCookie(siteCookie("elsewhere", "x", domain: ".example.com"), in: target)
+        guard let forgetting = M.forgetCopies(in: target.httpCookieStore, defaults: defaults, key: "mirror") else {
+            preconditionFailure("the copies of the last launch are remembered")
+        }
+        var done = false
+        Task { await forgetting.value; done = true }
+        spin(10) { done }
+        let values = siteCookies(in: target).mapValues(\.value)
+        precondition(done && values == ["own": "o1", "elsewhere": "x"], "a panel would load with \(values)")
+        precondition(defaults.stringArray(forKey: "mirror") == nil, "still remembered")
     }
 
     /// hostedFrameQueueIsBounded: before the wrapper page is ready, at most 16 messages wait for the hosted frame, and at

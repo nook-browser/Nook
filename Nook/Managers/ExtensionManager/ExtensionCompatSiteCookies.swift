@@ -146,6 +146,20 @@ enum ExtensionCompatSiteCookies {
             observers.forEach(NotificationCenter.default.removeObserver)
         }
 
+        /// For an extension that has no mirror: the cookies a mirror wrote into `target` in an earlier session, as `defaults`
+        /// remembers them under `key`, are deleted and forgotten; nothing else in `target` is touched. Nil when none are
+        /// remembered, else the deletion, which a panel of the extension waits for before its page loads.
+        static func forgetCopies(in target: WKHTTPCookieStore, defaults: UserDefaults, key: String) -> Task<Void, Never>? {
+            guard let stored = defaults.stringArray(forKey: key), !stored.isEmpty else { return nil }
+            let remembered = Set(stored.map(Key.init))
+            return Task {
+                for cookie in await target.allCookies() where remembered.contains(Key(cookie)) {
+                    await target.deleteCookie(cookie)
+                }
+                defaults.removeObject(forKey: key)
+            }
+        }
+
         /// The profile store to copy from, or nil to stop: the copy starts clean, so nothing of the sites stays but the new
         /// store's cookies, whoever set the rest.
         /// A private store is never read. Nothing changes while the mirror is held. The store is read when the mirror

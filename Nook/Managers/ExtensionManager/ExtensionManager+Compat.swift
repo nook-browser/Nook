@@ -89,9 +89,16 @@ extension ExtensionManager {
             return ExtensionSidePanelHost.shared.open(url, context: context, perTab: tab != nil, manager: self, closed: { [weak self] in
                 closed()
                 self?.followSiteCookieSource()
-            }, ready: { [weak self] window, load in
+            }, ready: { [weak self, weak context] window, load in
+                // A panel asked for before the setup a load queues has run sets it up now: its page waits for the mirror,
+                // or, with none, for the copies an earlier session left to go.
+                let forgetting = self?.siteCookieMirrors[id] == nil ? context.flatMap { self?.mirrorSiteCookies(of: $0) } : nil
                 self?.followSiteCookieSource()
-                guard let self, let mirror = self.siteCookieMirrors[id] else { _ = load(true); return }
+                guard let self, let mirror = self.siteCookieMirrors[id] else {
+                    guard let forgetting else { _ = load(true); return }
+                    Task { await forgetting.value; _ = load(true) }
+                    return
+                }
                 let readsNothing = self.siteCookieSource(of: window).readsNothing
                 if readsNothing, mirror.isHeldOnStore {
                     Self.logger.error("\(id, privacy: .public) side panel not opened: its window reads no profile's cookies while another panel of the extension holds a profile's session")
@@ -329,14 +336,21 @@ extension ExtensionManager {
     /// A store build's pages check the person's session on the sites its `externally_connectable` names, in the set's
     /// store, where nothing signed them in (measured). Those sites' cookies are copied there from the profile a sign-in
     /// would use, for as long as the extension is loaded and may reach them, and followed while a panel of it is open. A
-    /// sideload, even one with a store build's key, gets none.
-    private func mirrorSiteCookies(of context: WKWebExtensionContext) {
+    /// sideload, even one with a store build's key, gets none. With no mirror, what one wrote in an earlier session is
+    /// deleted from the store: the deletion is returned, nil when nothing was left.
+    @discardableResult
+    private func mirrorSiteCookies(of context: WKWebExtensionContext) -> Task<Void, Never>? {
         let id = context.uniqueIdentifier
-        guard context.isLoaded, extensionContexts[id] === context, hasStoreVerifiedChromeID(context),
-              case let hosts = ExtensionCompatSiteCookies.hosts(inManifest: context.webExtension.manifest), !hosts.isEmpty,
-              let store = context.webViewConfiguration?.websiteDataStore
-        else { return }
+        guard context.isLoaded, extensionContexts[id] === context, let store = context.webViewConfiguration?.websiteDataStore
+        else { return nil }
         let key = "ExtensionSiteCookies.\(setID.uuidString).\(id)"
+        guard hasStoreVerifiedChromeID(context),
+              case let hosts = ExtensionCompatSiteCookies.hosts(inManifest: context.webExtension.manifest), !hosts.isEmpty
+        else {
+            // A mirror of an earlier load would copy for an extension that may have none now.
+            siteCookieMirrors[id] = nil
+            return ExtensionCompatSiteCookies.Mirror.forgetCopies(in: store.httpCookieStore, defaults: .standard, key: key)
+        }
         let mirror = siteCookieMirrors[id] ?? ExtensionCompatSiteCookies.Mirror(
             into: store.httpCookieStore, defaults: .standard, key: key,
             log: { Self.logger.debug("\(id, privacy: .public) \($0, privacy: .public)") })
@@ -347,6 +361,7 @@ extension ExtensionManager {
         }
         mirror.sync()
         followSiteCookieSource()
+        return nil
     }
 
     /// The front space or the open panels may have changed. Each mirror copies a profile, never a private one: while a
