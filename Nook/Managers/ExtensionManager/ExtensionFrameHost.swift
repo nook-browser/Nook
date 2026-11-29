@@ -367,8 +367,8 @@ final class ExtensionFrameHost {
             if visible { showed?() }
         }
 
-        /// The panel's view lists this one among its accessibility children while it shows, and nothing else tells a
-        /// client that keeps that list.
+        /// The panel's view lists this one among its accessibility children while it shows. Without this post an
+        /// observer of the app heard nothing when that list changed.
         private func childrenChanged() {
             guard let panelView else { return }
             NSAccessibility.post(element: panelView, notification: .layoutChanged)

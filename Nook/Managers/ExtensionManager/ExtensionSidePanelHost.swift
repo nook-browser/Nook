@@ -470,8 +470,8 @@ final class PanelWebView: WKWebView, KeyboardHolder {
     /// Without this, a walk of the accessibility tree does not reach a hosted site. WebKit answers for its children
     /// through this entry point only, with its own page, so the protocol's `accessibilityChildren()` is never asked.
     // ponytail: listed after the page, whose frame under it stays an empty scroll area, and no hit test of its own:
-    // pointing at a hosted site finds nothing. A hit in a browser window stops above every web view, a tab's page
-    // too; add one here when that changes.
+    // a hit over a hosted site answers with a group above the web views, as one over a tab's page does. Add one
+    // here once a hit reaches a tab's page.
     override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
         let value = super.accessibilityAttributeValue(attribute)
         guard attribute == .children, !hostedViews.isEmpty else { return value }
