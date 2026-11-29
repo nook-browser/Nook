@@ -29,8 +29,9 @@ final class ExtensionCompatTabGroups: ExtensionCompatAPI {
     /// Every mark, after a call or an unload that changed any.
     var marksChanged: (([UUID: Mark]) -> Void)?
     /// The colour the app shows for every mark of a context, by its identifier, in place of its groups' own; nil keeps
-    /// theirs. The extension still reads its groups' own colours. Asked whenever the marks are worked out: a change of
-    /// its answer alone is not noticed.
+    /// theirs. The extension still reads its groups' own colours. Asked whenever the marks are worked out.
+    /// ponytail: a change of what it answers is not noticed until the marks are next worked out, at the next call or
+    /// unload; have the app ask for the marks again if an answer ever changes at run time.
     var tint: ((_ contextID: String) -> String?)?
 
     init(bridge: ExtensionCompatBridge, probe: ExtensionCompatTabProbe) {
