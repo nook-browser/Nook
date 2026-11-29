@@ -17,6 +17,11 @@ import WebKit
 extension ExtensionManager {
     /// The stored form of a granted `nativeMessaging`, as `persistGrantedOptionalPermissions` writes it.
     private static var nativeMessagingGrant: String { String(describing: WKWebExtension.Permission.nativeMessaging) }
+    /// The Claude extension's Chrome Web Store id, which is its context's `uniqueIdentifier`. Its tab groups show in
+    /// Claude's own orange whatever color it gives them: it recolors each group to tell conversations apart in a tab
+    /// strip, a sidebar that nests a conversation's tabs under its first tab does not need that, and one color says
+    /// "Claude".
+    private static let claudeExtensionID = "fcoeoabgfenejglbffodgkkbkcdhcgfn"
 
     func setupCompatBridge() {
         let offscreen = ExtensionCompatOffscreen()
@@ -129,6 +134,7 @@ extension ExtensionManager {
         compatDebugger.setDriven = { [weak self] itemID, on in self?.setDebugged(itemID, on) }
         compatBridge.register(compatDebugger)
         let tabGroups = ExtensionCompatTabGroups(bridge: compatBridge, probe: compatDebugger.probe)
+        tabGroups.tint = { $0 == Self.claudeExtensionID ? "claude" : nil }
         // The tabs this set's extensions grouped, as last told: another set's marks are its own to change.
         // ponytail: a tab that leaves its group and joins one again is placed again, and so is every tab of an extension
         // that unloads (an update, a reload, its set going idle) and then groups its tabs again, even one the person

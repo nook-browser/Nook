@@ -11,7 +11,8 @@ import Foundation
 
 enum TabGroupPalette {
     /// Chrome's tab group colors by the name `tabGroups.Color` gives them: the Google palette shades Chrome draws a
-    /// group in, for light and for dark appearance.
+    /// group in, for light and for dark appearance. Also `claude`, Claude's own orange in both, a name no extension
+    /// sets: the app tints the Claude extension's groups with it.
     /// ponytail: taken from Chromium's group color mixer as it was before the 2023 refresh; compare with today's
     /// Chrome if a color reads wrong.
     private static let colors: [String: (light: String, dark: String)] = [
@@ -24,11 +25,12 @@ enum TabGroupPalette {
         "purple": ("#A142F4", "#C58AF9"),
         "cyan": ("#007B83", "#78D9EC"),
         "orange": ("#FA903E", "#FCAD70"),
+        "claude": ("#D97757", "#D97757"),
     ]
 
     private static let grey = (light: "#5F6368", dark: "#DADCE0")
 
-    /// The `#RRGGBB` of a group color for one appearance; a name Chrome does not have is grey.
+    /// The `#RRGGBB` of a group color for one appearance; a name not listed is grey.
     static func hex(_ name: String, dark: Bool) -> String {
         let pair = colors[name] ?? grey
         return dark ? pair.dark : pair.light

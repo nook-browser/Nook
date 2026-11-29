@@ -16,6 +16,9 @@ struct TabGroupPaletteCheck {
         }
         precondition(TabGroupPalette.hex("orange", dark: false) == "#FA903E")
         precondition(TabGroupPalette.hex("orange", dark: true) == "#FCAD70")
+        // Claude's own orange, one value for both appearances, for the groups the app tints so.
+        precondition(TabGroupPalette.hex("claude", dark: false) == "#D97757")
+        precondition(TabGroupPalette.hex("claude", dark: true) == "#D97757")
         // A name Chrome does not have draws as grey.
         for unknown in ["", "magenta", "Orange", "grey "] {
             precondition(TabGroupPalette.hex(unknown, dark: false) == TabGroupPalette.hex("grey", dark: false), unknown)
