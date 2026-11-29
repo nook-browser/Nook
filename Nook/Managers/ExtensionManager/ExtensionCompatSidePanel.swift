@@ -76,6 +76,12 @@ final class ExtensionCompatSidePanel: ExtensionCompatAPI {
             ?? panels.indices.filter { panels[$0].tab == nil }.max { panels[$0].raised < panels[$1].raised }
     }
 
+    /// Which of one window's panels close when the window runs `windowSet` now: those for the whole window of another
+    /// set, whose extension no longer sees the window. A tab's own goes with its tab.
+    nonisolated static func strayPanels(_ panels: [(tab: UUID?, set: UUID)], windowSet: UUID) -> [Int] {
+        panels.indices.filter { panels[$0].tab == nil && panels[$0].set != windowSet }
+    }
+
     /// A hosted frame's box as the panel's page reports it (CSS pixels of its viewport), in points of the panel's view:
     /// nil unless the state is one of the three, every number is finite, no size is negative, nothing lies beyond
     /// `largest` points once scaled, and the box is at most four times as wide and as tall as the panel's view. The page is the extension's own, but a frame that is no rectangle must never reach

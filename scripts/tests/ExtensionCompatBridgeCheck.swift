@@ -39,6 +39,7 @@ struct ExtensionCompatBridgeCheck {
         sidePanelClosedByPageForgetsIt()
         sidePanelLayoutSide()
         sidePanelShownInAWindow()
+        sidePanelWindowLeavesItsSet()
         consent()
         debuggerSessions()
         debuggerAccess()
@@ -657,6 +658,17 @@ struct ExtensionCompatBridgeCheck {
         // Two panels of one tab: the one opened last.
         precondition(P.shownPanel([(a, 2), (a, 1)], selected: a) == 1)
         precondition(P.shownPanel([(a, 1)], selected: b) == nil && P.shownPanel([], selected: a) == nil)
+    }
+
+    /// sidePanelWindowLeavesItsSet: a window that runs another extension set now closes its panels for the whole window
+    /// of other sets; its own set's stay, and so does a tab's, which goes with its tab.
+    static func sidePanelWindowLeavesItsSet() {
+        typealias P = ExtensionCompatSidePanel
+        let a = UUID(), b = UUID(), tab = UUID()
+        let panels: [(tab: UUID?, set: UUID)] = [(nil, a), (tab, a), (nil, b), (tab, b)]
+        precondition(P.strayPanels(panels, windowSet: b) == [0], "\(P.strayPanels(panels, windowSet: b))")
+        precondition(P.strayPanels(panels, windowSet: a) == [2], "\(P.strayPanels(panels, windowSet: a))")
+        precondition(P.strayPanels([(tab, a)], windowSet: b).isEmpty && P.strayPanels([], windowSet: a).isEmpty)
     }
 
     /// `getLayout` names the side the app docks panels on.

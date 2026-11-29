@@ -344,6 +344,14 @@ final class ExtensionSidePanelHost {
         panels = panels
     }
 
+    /// A window that may run another extension set now closes its panels for the whole window of other sets, as a tab
+    /// that leaves its set closes its own.
+    func windowSetMayHaveChanged(_ window: BrowserWindowState) {
+        let mine = panels.filter { $0.window === window }
+        let set = ExtensionSetRegistry.shared.setID(for: window)
+        ExtensionCompatSidePanel.strayPanels(mine.map { ($0.itemID, $0.set) }, windowSet: set).forEach { close(mine[$0]) }
+    }
+
     // MARK: - Showing
 
     /// The panel `window` shows: its selected tab's before the window's own, as `shownPanel` picks.
