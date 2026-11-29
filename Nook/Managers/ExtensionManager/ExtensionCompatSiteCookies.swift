@@ -67,6 +67,18 @@ enum ExtensionCompatSiteCookies {
         return covers(host, hosts) && url.path.isEmpty && url.query == nil && url.fragment == nil && url.user == nil
     }
 
+    /// Calls `then(true)` once `task` has ended, or `then(false)` if it has not within `limit`: once, whichever comes first.
+    static func whenDone(_ task: Task<Void, Never>, within limit: Duration, _ then: @escaping (Bool) -> Void) {
+        var answered = false
+        let answer = { (done: Bool) in
+            guard !answered else { return }
+            answered = true
+            then(done)
+        }
+        Task { await task.value; answer(true) }
+        Task { try? await Task.sleep(for: limit); answer(false) }
+    }
+
     /// One extension's copy of its sites' cookies in `target`. It follows one source store at a time, never a private
     /// one. A cookie added or changed there is set here, one that went is deleted here, and while the source stays the
     /// same it deletes only cookies it wrote itself and nobody changed since: a cookie the extension's own pages set here

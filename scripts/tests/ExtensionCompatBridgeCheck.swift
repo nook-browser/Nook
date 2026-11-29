@@ -81,6 +81,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesHoldReleasedBeforeItsPass()
         siteCookiesPrivateHoldDuringARunningPass()
         siteCookiesForgottenWithoutAMirror()
+        siteCookiesWaitIsBounded()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameQueueIsBounded()
@@ -2831,6 +2832,20 @@ struct ExtensionCompatBridgeCheck {
         let values = siteCookies(in: target).mapValues(\.value)
         precondition(done && values == ["own": "o1", "elsewhere": "x"], "a panel would load with \(values)")
         precondition(defaults.stringArray(forKey: "mirror") == nil, "still remembered")
+    }
+
+    /// siteCookiesWaitIsBounded: what a panel waits for answers once: true when it ends in time, false at the limit when it
+    /// does not, and nothing more when it ends after that.
+    @MainActor
+    static func siteCookiesWaitIsBounded() {
+        var answers: [Bool] = []
+        ExtensionCompatSiteCookies.whenDone(Task {}, within: .seconds(5)) { answers.append($0) }
+        spin(2) { !answers.isEmpty }
+        precondition(answers == [true], "ended in time: \(answers)")
+        answers = []
+        ExtensionCompatSiteCookies.whenDone(Task { try? await Task.sleep(for: .seconds(1.5)) }, within: .seconds(0.3)) { answers.append($0) }
+        spin(3) { false }
+        precondition(answers == [false], "past the limit: \(answers)")
     }
 
     /// hostedFrameQueueIsBounded: before the wrapper page is ready, at most 16 messages wait for the hosted frame, and at

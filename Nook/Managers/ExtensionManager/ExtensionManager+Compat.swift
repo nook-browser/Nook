@@ -94,18 +94,9 @@ extension ExtensionManager {
                 // or, with none, for the copies an earlier session left to go.
                 let forgetting = self?.siteCookieMirrors[id] == nil ? context.flatMap { self?.mirrorSiteCookies(of: $0) } : nil
                 self?.followSiteCookieSource()
-                guard let self, let mirror = self.siteCookieMirrors[id] else {
-                    guard let forgetting else { _ = load(true); return }
-                    Task { await forgetting.value; _ = load(true) }
-                    return
-                }
+                guard let self else { _ = load(true); return }
                 let readsNothing = self.siteCookieSource(of: window).readsNothing
-                if readsNothing, mirror.isHeldOnStore {
-                    Self.logger.error("\(id, privacy: .public) side panel not opened: its window reads no profile's cookies while another panel of the extension holds a profile's session")
-                    _ = load(false)
-                    return
-                }
-                mirror.whenCurrent(within: .seconds(5)) { current in
+                let settled: (Bool) -> Void = { current in
                     // A panel already gone: nothing to do, nothing to say.
                     guard load(current || !readsNothing), !current else { return }
                     if readsNothing {
@@ -114,6 +105,16 @@ extension ExtensionManager {
                         Self.logger.error("\(id, privacy: .public) side panel loaded with its site cookie copy not yet current after 5 s")
                     }
                 }
+                guard let mirror = self.siteCookieMirrors[id] else {
+                    guard let forgetting else { _ = load(true); return }
+                    return ExtensionCompatSiteCookies.whenDone(forgetting, within: .seconds(5), settled)
+                }
+                if readsNothing, mirror.isHeldOnStore {
+                    Self.logger.error("\(id, privacy: .public) side panel not opened: its window reads no profile's cookies while another panel of the extension holds a profile's session")
+                    _ = load(false)
+                    return
+                }
+                mirror.whenCurrent(within: .seconds(5), settled)
             })
         }
         // Panels dock on the side the developer column uses: the left when the sidebar is on the right.
