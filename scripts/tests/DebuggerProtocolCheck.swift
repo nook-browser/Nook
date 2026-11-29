@@ -91,7 +91,9 @@ struct DebuggerProtocolCheck {
         """
 
     @MainActor static func main() {
-        NSApplication.shared.setActivationPolicy(.accessory)
+        // Launched by the frontmost app, an accessory process that orders a window in soon after launch is
+        // activated by macOS, even with orderBack; a prohibited one is never activated.
+        NSApplication.shared.setActivationPolicy(takesKeyboard ? .accessory : .prohibited)
         Task { @MainActor in
             await run()
             print("DebuggerProtocolCheck passed" + (skipped.isEmpty ? "" : "; without NOOK_CHECKS_KEYBOARD=1 it skipped "
