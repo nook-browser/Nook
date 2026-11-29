@@ -770,8 +770,12 @@
     function once(retries) {
       if (known() !== undefined) return known();
       return native(api, 'beginProbe').then(function (token) {
-        var asked = Promise.resolve().then(function () { return tabs.getZoom(tabId); });
-        if (patience) asked = Promise.race([asked, new Promise(function (done, fail) { setTimeout(fail, patience); })]);
+        var question = Promise.resolve().then(function () { return tabs.getZoom(tabId); }), asked = question;
+        // The timer goes as soon as the question settles: no worker is left with one after every probe.
+        if (patience) asked = new Promise(function (done, fail) {
+          var timer = setTimeout(fail, patience);
+          question.then(function (zoom) { clearTimeout(timer); done(zoom); }, function (e) { clearTimeout(timer); fail(e); });
+        });
         return asked.then(function () { return true; }, function () { return false; }).then(function (exists) {
           return end(token, exists).then(function (found) {
             if (found || !exists || !retries) return found;

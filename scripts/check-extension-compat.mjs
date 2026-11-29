@@ -1525,6 +1525,14 @@ const attached = unanswered.run(`chrome.debugger.attach({ tabId: 7 }, '1.3').the
 assert.equal(await Promise.race([attached, pause(2000).then(() => 'held')]), 'attached');
 assert.equal(probeSteps(unanswered), 'tabGroups.group,tabGroups.beginProbe,zoom 9,tabGroups.endProbe,debugger.beginProbe,zoom 7,debugger.endProbe');
 assert.deepEqual(waitingNook.tied, {});
+// A question answered at once leaves no timer of the locate's pending: the realm's timers of 2 s or more are counted.
+const longTimers = new Set();
+const counted = grouping(groupsNook(), { globals: {
+    setTimeout: (f, ms) => { const t = setTimeout(() => { longTimers.delete(t); f(); }, ms); if (ms >= 2000) longTimers.add(t); return t; },
+    clearTimeout: t => { longTimers.delete(t); clearTimeout(t); } } });
+assert.equal(await counted.run('chrome.tabs.group({ tabIds: [7, 8] })'), 1);
+await until(() => groupsAsked(counted, 'endProbe') === 2, 'both tabs located');
+assert.equal(longTimers.size, 0);
 // probesNeverOverlap: the debugger's probes and the tab groups' run one at a time in a realm, here with questions that
 // take a while: two open at once in a context would each see both tabs, and answer neither.
 const bothNook = groupsNook(), bothDebugger = debuggerNook(groupedTabs);
