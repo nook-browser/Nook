@@ -350,7 +350,8 @@ extension ExtensionManager {
         else {
             // A mirror of an earlier load would copy for an extension that may have none now.
             siteCookieMirrors[id] = nil
-            return ExtensionCompatSiteCookies.Mirror.forgetCopies(in: store.httpCookieStore, defaults: .standard, key: key)
+            return ExtensionCompatSiteCookies.Mirror.forgetCopies(
+                in: store.httpCookieStore, defaults: .standard, key: key, others: Array(siteCookieMirrors.values))
         }
         let mirror = siteCookieMirrors[id] ?? ExtensionCompatSiteCookies.Mirror(
             into: store.httpCookieStore, defaults: .standard, key: key,

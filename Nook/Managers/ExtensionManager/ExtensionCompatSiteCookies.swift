@@ -159,17 +159,30 @@ enum ExtensionCompatSiteCookies {
         }
 
         /// For an extension that has no mirror: the cookies a mirror wrote into `target` in an earlier session, as `defaults`
-        /// remembers them under `key`, are deleted and forgotten; nothing else in `target` is touched. Nil when none are
-        /// remembered, else the deletion, which a panel of the extension waits for before its page loads.
-        static func forgetCopies(in target: WKHTTPCookieStore, defaults: UserDefaults, key: String) -> Task<Void, Never>? {
+        /// remembers them under `key`, are deleted and forgotten; nothing else in `target` is touched. `target` is the set's,
+        /// shared by its extensions: each of `others`, the set's mirrors, writes its own copy of a deleted cookie again.
+        /// Nil when none are remembered, else the deletion, which a panel of the extension waits for before its page loads.
+        static func forgetCopies(in target: WKHTTPCookieStore, defaults: UserDefaults, key: String, others: [Mirror])
+            -> Task<Void, Never>? {
             guard let stored = defaults.stringArray(forKey: key), !stored.isEmpty else { return nil }
             let remembered = Set(stored.map(Key.init))
             return Task {
+                var deleted: Set<Key> = []
                 for cookie in await target.allCookies() where remembered.contains(Key(cookie)) {
                     await target.deleteCookie(cookie)
+                    deleted.insert(Key(cookie))
                 }
                 defaults.removeObject(forKey: key)
+                others.forEach { $0.recopy(deleted) }
             }
+        }
+
+        /// Cookies of these keys left `target` for another reason than this mirror: its next pass, asked for now, sets its
+        /// own copies of them again. The rest of the copy is left as it is, a cookie the site changed there included.
+        private func recopy(_ keys: Set<Key>) {
+            guard !keys.isEmpty else { return }
+            keys.forEach { seen[$0] = nil }
+            sync()
         }
 
         /// The profile store to copy from, or nil to stop: the copy starts clean, so nothing of the sites stays but the new

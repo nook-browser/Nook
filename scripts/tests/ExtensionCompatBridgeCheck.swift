@@ -82,6 +82,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesPrivateHoldDuringARunningPass()
         siteCookiesForgottenWithoutAMirror()
         siteCookiesWaitIsBounded()
+        siteCookiesForgettingLeavesAnotherExtensionsCopy()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameQueueIsBounded()
@@ -2810,7 +2811,7 @@ struct ExtensionCompatBridgeCheck {
         typealias M = ExtensionCompatSiteCookies.Mirror
         let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
         let defaults = UserDefaults(suiteName: "nook-site-cookies-forgotten-\(UUID().uuidString)")!
-        precondition(M.forgetCopies(in: target.httpCookieStore, defaults: defaults, key: "mirror") == nil, "nothing remembered")
+        precondition(M.forgetCopies(in: target.httpCookieStore, defaults: defaults, key: "mirror", others: []) == nil, "nothing remembered")
         setSiteCookie(siteCookie("session", "s1", httpOnly: true), in: source)
         setSiteCookie(siteCookie("active", "a1", domain: "claude.ai"), in: source)
         do {
@@ -2823,7 +2824,7 @@ struct ExtensionCompatBridgeCheck {
         }
         setSiteCookie(siteCookie("own", "o1"), in: target)
         setSiteCookie(siteCookie("elsewhere", "x", domain: ".example.com"), in: target)
-        guard let forgetting = M.forgetCopies(in: target.httpCookieStore, defaults: defaults, key: "mirror") else {
+        guard let forgetting = M.forgetCopies(in: target.httpCookieStore, defaults: defaults, key: "mirror", others: []) else {
             preconditionFailure("the copies of the last launch are remembered")
         }
         var done = false
@@ -2832,6 +2833,42 @@ struct ExtensionCompatBridgeCheck {
         let values = siteCookies(in: target).mapValues(\.value)
         precondition(done && values == ["own": "o1", "elsewhere": "x"], "a panel would load with \(values)")
         precondition(defaults.stringArray(forKey: "mirror") == nil, "still remembered")
+    }
+
+    /// siteCookiesForgettingLeavesAnotherExtensionsCopy: two extensions of one set copy into its one store; the first has no
+    /// mirror this launch and its last launch's copies go. The second's copy under the same key is back after its next
+    /// pass, and a cookie its site changed in the copy under another key stays as changed.
+    @MainActor
+    static func siteCookiesForgettingLeavesAnotherExtensionsCopy() {
+        typealias M = ExtensionCompatSiteCookies.Mirror
+        let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        let defaults = UserDefaults(suiteName: "nook-site-cookies-shared-\(UUID().uuidString)")!
+        setSiteCookie(siteCookie("session", "s1"), in: source)
+        setSiteCookie(siteCookie("prefs", "p1", domain: ".example.com"), in: source)
+        do {
+            // The first extension's mirror of the last launch; its site is claude.ai only.
+            let earlier = M(into: target.httpCookieStore, defaults: defaults, key: "first", log: { _ in })
+            earlier.hosts = [("claude.ai", true)]
+            earlier.hasAccess = { _ in true }
+            earlier.follow(source, isPrivate: false)
+            spin(5) { defaults.stringArray(forKey: "first")?.count == 1 }
+        }
+        let second = M(into: target.httpCookieStore, defaults: defaults, key: "second", log: { _ in })
+        second.hosts = [("claude.ai", true), ("example.com", true)]
+        second.hasAccess = { _ in true }
+        second.follow(source, isPrivate: false)
+        var values = siteCookieValues(in: target, becoming: ["session": "s1", "prefs": "p1"])
+        precondition(values == ["session": "s1", "prefs": "p1"], "the second's copy: \(values)")
+        setSiteCookie(siteCookie("prefs", "changed", domain: ".example.com"), in: target)
+        guard let forgetting = M.forgetCopies(in: target.httpCookieStore, defaults: defaults, key: "first", others: [second]) else {
+            preconditionFailure("the first's copies of the last launch are remembered")
+        }
+        var done = false
+        Task { await forgetting.value; done = true }
+        spin(10) { done }
+        precondition(siteCookies(in: target)["session"] == nil, "the first's copy was not deleted")
+        values = siteCookieValues(in: target, becoming: ["session": "s1", "prefs": "changed"])
+        precondition(values == ["session": "s1", "prefs": "changed"], "after the first's copies went: \(values)")
     }
 
     /// siteCookiesWaitIsBounded: what a panel waits for answers once: true when it ends in time, false at the limit when it
