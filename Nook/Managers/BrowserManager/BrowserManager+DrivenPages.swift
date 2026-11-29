@@ -42,8 +42,14 @@ extension BrowserManager {
 
 extension NSView {
     /// False in a driven page's panel: that window is off screen and never key, so a sheet or panel begun there could
-    /// never be answered. Every presenter then answers at once, as it does for an agent page.
-    var canShowDialogs: Bool { !(window is DrivenPagePanel) }
+    /// never be answered. False too for a driven page's view in no window: a browser window let go of it and its panel
+    /// takes it back on a later turn (`DrivenPagePanel.viewLeftWindow`); nobody sees the page meanwhile. Every presenter
+    /// then answers at once, as it does for an agent page. A windowless view of a tab that is not driven may still ask.
+    var canShowDialogs: Bool {
+        if window is DrivenPagePanel { return false }
+        guard window == nil, let itemID = (self as? FocusableWKWebView)?.owningSession?.itemID else { return true }
+        return !DrivenPagePanel.isDriven(itemID)
+    }
 }
 
 /// A driven page's window while no browser window shows it: off screen, borderless, non-activating, never key or

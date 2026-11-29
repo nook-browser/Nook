@@ -194,7 +194,8 @@ final class AuthenticationManager: NSObject {
     // MARK: - Basic Auth Prompt
 
     /// Completes with nil, as a cancelled prompt does, when no prompt may come up for `tab`: one nobody has seen, or a
-    /// driven page in its off-screen panel, where the dialog would come up over the page the person is using.
+    /// driven page no browser window shows (`canShowDialogs`), where the dialog would come up over the page the person
+    /// is using.
     private func presentBasicCredentialPrompt(
         for challenge: URLAuthenticationChallenge,
         tab: PageSession,
