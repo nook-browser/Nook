@@ -128,7 +128,7 @@ extension ExtensionManager {
         compatDebugger.page = { [weak self] itemID, context in self?.debuggerPage(itemID, for: context) }
         compatDebugger.setDriven = { [weak self] itemID, on in self?.setDebugged(itemID, on) }
         compatBridge.register(compatDebugger)
-        compatBridge.register(ExtensionCompatTabGroups(bridge: compatBridge))
+        compatBridge.register(ExtensionCompatTabGroups(bridge: compatBridge, probe: compatDebugger.probe))
 
         // A service worker's WebSocket, which WebKit would freeze (measured). The shim opens one port per socket.
         let sockets = ExtensionCompatWebSocket()

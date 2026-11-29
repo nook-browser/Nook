@@ -6,8 +6,9 @@
 //  `chrome.tabGroups`: Nook draws no tab groups, so an extension that asks for them gets groups
 //  kept here for it, in memory, with ids, titles, colours and members, and nothing is shown. Tab
 //  and window ids are the extension's own numbers, which Nook only stores. Every context of the
-//  extension sees the same groups, and they go when it unloads. Foundation and WebKit only, so the
-//  bridge's check compiles this file as it is.
+//  extension sees the same groups, and they go when it unloads. The shim locates each grouped tab with
+//  the probe the debugger uses, and the app is told its group as a mark on the tab's item. Foundation
+//  and WebKit only, so the bridge's check compiles this file as it is.
 //
 
 import Foundation
@@ -20,9 +21,36 @@ final class ExtensionCompatTabGroups: ExtensionCompatAPI {
 
     /// Sends an event to one extension: through the bridge, except in the harness.
     var emit: (_ event: String, _ arguments: [Any], _ context: WKWebExtensionContext) -> Void
+    private let probe: ExtensionCompatTabProbe
 
-    init(bridge: ExtensionCompatBridge) {
+    /// A grouped tab as the app shows it: its group's title and colour, and `head`, the item of the group's
+    /// earliest-joined member whose item is known, which may be the tab itself.
+    struct Mark: Equatable { let title: String; let color: String; let head: UUID? }
+    /// Every mark, after a call or an unload that changed any.
+    var marksChanged: (([UUID: Mark]) -> Void)?
+
+    init(bridge: ExtensionCompatBridge, probe: ExtensionCompatTabProbe) {
+        self.probe = probe
         emit = { [weak bridge] event, arguments, context in bridge?.emit(event, arguments, to: context) }
+    }
+
+    /// One mark per item of a grouped tab whose item is known. When two contexts mark one item, the context whose
+    /// identifier sorts first wins.
+    func marks() -> [UUID: Mark] {
+        var marks: [UUID: Mark] = [:]
+        for (key, state) in states.sorted(by: { $0.key < $1.key }) {
+            let tied = items[key] ?? [:]
+            let members = state.groupOf.compactMap { tab, id in tied[tab].map { (item: $0, id: id, order: state.joined[tab] ?? 0) } }
+            var heads: [Int: UUID] = [:]
+            for member in members.sorted(by: { $0.order < $1.order }) {
+                let head = heads[member.id] ?? member.item
+                heads[member.id] = head
+                if marks[member.item] == nil, let group = state.groups[member.id] {
+                    marks[member.item] = Mark(title: group.title, color: group.color, head: head)
+                }
+            }
+        }
+        return marks
     }
 
     /// Whether a group's title matches a query's pattern, as Chrome matches it: `*` any run of characters, none
@@ -69,15 +97,21 @@ final class ExtensionCompatTabGroups: ExtensionCompatAPI {
         let windowId: Int
         var info: [String: Any] { ["id": id, "title": title, "color": color, "collapsed": collapsed, "windowId": windowId] }
     }
-    /// One extension's groups, and the group of each of its grouped tabs. A group always has a member.
+    /// One extension's groups, the group of each of its grouped tabs, and when each joined it. A group always has a member.
     private struct State {
         var groups: [Int: Group] = [:]
         var groupOf: [Int: Int] = [:]
+        var joined: [Int: Int] = [:]
     }
     /// By context identifier.
     private var states: [String: State] = [:]
+    /// By context identifier, the item of each tab id a probe located. Apart from `states`: a tab keeps its item while
+    /// it is in no group.
+    private var items: [String: [Int: UUID]] = [:]
     /// Ids are never reused within a run, whichever extension made the group.
     private var lastID = 0
+    /// Counts every join, so that a group's members have an order.
+    private var joins = 0
 
     static let noGroup = -1
 
@@ -86,6 +120,8 @@ final class ExtensionCompatTabGroups: ExtensionCompatAPI {
     func call(_ method: String, _ arguments: [Any], from context: WKWebExtensionContext,
               reply: @escaping (Result<Any?, ExtensionCompatError>) -> Void) {
         let key = context.uniqueIdentifier
+        let marked = marks()
+        defer { tell(since: marked) }
         var state = states[key] ?? State()
         var events: [(String, [Any])] = []
         /// The group `value` names, or nil after answering with Chrome's refusal.
@@ -159,9 +195,22 @@ final class ExtensionCompatTabGroups: ExtensionCompatAPI {
         case "members":
             let id = arguments.first as? Int
             result = state.groupOf.filter { $0.value == id }.map(\.key).sorted()
+        case "beginProbe":
+            result = probe.begin(for: key)
+        case "endProbe":
+            // The extension learns only whether its tab was found; the item stays here. With no tab id the probe only ends.
+            let item = (arguments.first as? String).flatMap { probe.end($0, for: key) }
+            let tab = arguments.dropFirst().first as? Int
+            if let item, let tab { items[key, default: [:]][tab] = item }
+            result = item != nil && tab != nil
         case "tabClosed":
             // A closed tab is no update to tell of; only a group it leaves empty is.
-            if let tab = arguments.first as? Int, let old = state.groupOf.removeValue(forKey: tab) {
+            let tab = arguments.first as? Int
+            if let tab {
+                items[key]?[tab] = nil
+                state.joined[tab] = nil
+            }
+            if let tab, let old = state.groupOf.removeValue(forKey: tab) {
                 dropIfEmpty(old, in: &state, events: &events)
             }
             result = nil
@@ -175,7 +224,16 @@ final class ExtensionCompatTabGroups: ExtensionCompatAPI {
 
     /// The extension is gone, and there is no one left to tell.
     func contextUnloaded(_ context: WKWebExtensionContext) {
+        let marked = marks()
         states[context.uniqueIdentifier] = nil
+        items[context.uniqueIdentifier] = nil
+        tell(since: marked)
+    }
+
+    /// The app hears of the marks when they changed, and only then.
+    private func tell(since before: [UUID: Mark]) {
+        let now = marks()
+        if now != before { marksChanged?(now) }
     }
 
     // MARK: - Members
@@ -186,6 +244,8 @@ final class ExtensionCompatTabGroups: ExtensionCompatAPI {
         for tab in tabs where state.groupOf[tab] != group {
             if let old = state.groupOf[tab] { left.append(old) }
             state.groupOf[tab] = group
+            joins += 1
+            state.joined[tab] = group == nil ? nil : joins
             events.append(("tabGroups.memberChanged", [tab, group ?? Self.noGroup]))
         }
         left.forEach { dropIfEmpty($0, in: &state, events: &events) }

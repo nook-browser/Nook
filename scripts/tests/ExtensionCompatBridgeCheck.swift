@@ -48,6 +48,7 @@ struct ExtensionCompatBridgeCheck {
         debuggerCaptureEvents()
         debuggerCommandOrder()
         tabGroups()
+        tabGroupMarks()
         socketEchoesTextAndBinary()
         socketCarriesCloseCodes()
         socketSendsOriginAndProtocol()
@@ -1381,7 +1382,7 @@ struct ExtensionCompatBridgeCheck {
         let package = testExtension(["manifest_version": 3, "name": "Groups", "version": "1.0",
                                      "background": ["service_worker": "sw.js"], "permissions": ["tabGroups"]])
         let a = WKWebExtensionContext(for: package), b = WKWebExtensionContext(for: package)
-        let groups = ExtensionCompatTabGroups(bridge: ExtensionCompatBridge())
+        let groups = ExtensionCompatTabGroups(bridge: ExtensionCompatBridge(), probe: ExtensionCompatTabProbe())
         precondition(groups.name == "tabGroups" && groups.permission == "tabGroups")
         var events: [(event: String, args: [Any], context: String)] = []
         groups.emit = { events.append(($0, $1, $2.uniqueIdentifier)) }
@@ -1526,6 +1527,133 @@ struct ExtensionCompatBridgeCheck {
         precondition(value("group", [["tabIds": [11], "windowId": 1]]) as? Int == 8)
         groups.contextUnloaded(b)
         precondition(ids(value("query", [[String: Any]()], from: b)) == [])
+    }
+
+    /// `tabGroups` tells the app which of its tabs an extension grouped: a probe ties the extension's tab id to the tab's
+    /// item, and each grouped tab with a known item has a mark, its group's title and colour and the group's head, the
+    /// item of its earliest-joined member with a known item.
+    @MainActor
+    static func tabGroupMarks() {
+        typealias Reply = Result<Any?, ExtensionCompatError>
+        typealias Mark = ExtensionCompatTabGroups.Mark
+        let package = testExtension(["manifest_version": 3, "name": "Marks", "version": "1.0",
+                                     "background": ["service_worker": "sw.js"], "permissions": ["tabGroups", "debugger"]])
+        let a = WKWebExtensionContext(for: package), b = WKWebExtensionContext(for: package)
+        let debugger = ExtensionCompatDebugger(bridge: ExtensionCompatBridge())
+        let groups = ExtensionCompatTabGroups(bridge: ExtensionCompatBridge(), probe: debugger.probe)
+        var clock = Date()
+        debugger.probe.now = { clock }
+        var events: [String] = []
+        groups.emit = { event, _, _ in events.append(event) }
+        var told: [[UUID: Mark]] = []
+        groups.marksChanged = { told.append($0) }
+
+        func value(_ method: String, _ args: [Any], from context: WKWebExtensionContext = a) -> Any? {
+            var answers: [Reply] = []
+            groups.call(method, args, from: context) { answers.append($0) }
+            precondition(answers.count == 1, "\(method) \(args): \(answers.count) answers")
+            return try? answers[0].get()
+        }
+        /// Locates tab id `tab` through a probe during which WebKit asked about `seen`.
+        func locate(_ tab: Int, seeing seen: [UUID], from context: WKWebExtensionContext = a, after wait: TimeInterval = 0) -> Any? {
+            let token = value("beginProbe", [], from: context) as? String ?? ""
+            seen.forEach { debugger.sawTab($0, in: context) }
+            clock += wait
+            return value("endProbe", [token, tab], from: context)
+        }
+        /// Told since the last look: the whole map, once.
+        func toldOnce(_ expected: [UUID: Mark]) -> Bool {
+            defer { told = [] }
+            return told == [expected] && groups.marks() == expected
+        }
+        let x = UUID(), y = UUID(), z = UUID(), v = UUID(), w = UUID()
+
+        // endProbeTies: true for one item seen; the item itself never reaches the extension.
+        precondition(locate(1, seeing: [x]) as? Bool == true)
+        // Two items seen, a stale token, and another context's token answer false and tie nothing.
+        precondition(locate(2, seeing: [y, z]) as? Bool == false)
+        precondition(locate(2, seeing: [y], after: 2.1) as? Bool == false)
+        let token = value("beginProbe", [], from: b) as? String ?? ""
+        debugger.sawTab(y, in: b)
+        precondition(value("endProbe", [token, 2]) as? Bool == false)
+        // The probe is shared: the debugger resolves it for no other context either, and it still serves its own.
+        var answered: [Reply] = []
+        debugger.call("endProbe", [token], from: a) { answered.append($0) }
+        precondition(answered.count == 1 && (try? answered[0].get()) as? String == nil)
+        precondition(value("endProbe", [token, 2], from: b) as? Bool == true)
+        precondition(groups.marks().isEmpty && told.isEmpty && events.isEmpty)
+
+        // markedWithGroup: a grouped tab with a tie has its group's title and colour, and is its own head; a grouped tab
+        // with no tie, tab 2 of this context, has no mark.
+        precondition(value("group", [["tabIds": [1, 2], "windowId": 1]]) as? Int == 1)
+        precondition(toldOnce([x: Mark(title: "", color: "grey", head: x)]))
+        // An update of title or colour changes the mark, told once.
+        _ = value("update", [1, ["title": "Claude", "color": "orange"]])
+        precondition(toldOnce([x: Mark(title: "Claude", color: "orange", head: x)]))
+        _ = value("update", [1, ["color": "yellow"]])
+        let claude = { (head: UUID) in Mark(title: "Claude", color: "yellow", head: head) }
+        precondition(toldOnce([x: claude(x)]))
+        // A call that changes no mark tells nothing: collapsing, an update to the same values, reads, a refusal.
+        _ = value("update", [1, ["collapsed": true]])
+        _ = value("update", [1, ["title": "Claude", "color": "yellow"]])
+        _ = value("query", [[String: Any]()])
+        _ = value("groupsOf", [[1, 2]])
+        _ = value("move", [1, ["index": 0]])
+        precondition(value("group", [["tabIds": [9], "groupId": 99, "windowId": 1]]) == nil)
+        precondition(told.isEmpty)
+
+        // headIsEarliestJoined: tab 2 joined after tab 1; once located it is marked, with tab 1's item as head.
+        precondition(locate(2, seeing: [y]) as? Bool == true)
+        precondition(toldOnce([x: claude(x), y: claude(x)]))
+        // A tie of a tab in no group marks nothing; joining later, the tab does not lead.
+        precondition(locate(3, seeing: [z]) as? Bool == true && told.isEmpty)
+        precondition(value("group", [["tabIds": [3], "groupId": 1, "windowId": 1]]) as? Int == 1)
+        precondition(toldOnce([x: claude(x), y: claude(x), z: claude(x)]))
+        // The head moves to the next member when it leaves, ungrouped or closed.
+        _ = value("ungroup", [[1]])
+        precondition(toldOnce([y: claude(y), z: claude(y)]))
+        _ = value("tabClosed", [2])
+        precondition(toldOnce([z: claude(z)]))
+        // A closed tab's tie goes: grouped again, its id names no item.
+        _ = value("group", [["tabIds": [2], "groupId": 1, "windowId": 1]])
+        precondition(told.isEmpty && groups.marks() == [z: claude(z)])
+        // The earliest-joined member with no known item is no head; once located, it leads.
+        precondition(value("group", [["tabIds": [5, 6], "windowId": 1]]) as? Int == 2 && told.isEmpty)
+        precondition(locate(6, seeing: [w]) as? Bool == true)
+        precondition(toldOnce([z: claude(z), w: Mark(title: "", color: "grey", head: w)]))
+        precondition(locate(5, seeing: [v]) as? Bool == true)
+        precondition(toldOnce([z: claude(z), w: Mark(title: "", color: "grey", head: v), v: Mark(title: "", color: "grey", head: v)]))
+
+        // A context with no group left keeps its ties.
+        _ = value("ungroup", [[2, 3, 5, 6]])
+        precondition(toldOnce([:]))
+        precondition(value("group", [["tabIds": [3], "windowId": 1]]) as? Int == 3)
+        precondition(toldOnce([z: Mark(title: "", color: "grey", head: z)]))
+
+        // contextUnloaded: the context's marks and ties go, told once; an unload that changes no mark tells nothing.
+        groups.contextUnloaded(a)
+        precondition(toldOnce([:]))
+        precondition(value("group", [["tabIds": [3], "windowId": 1]]) as? Int == 4)
+        precondition(told.isEmpty && groups.marks().isEmpty)
+        groups.contextUnloaded(a)
+        precondition(value("group", [["tabIds": [3], "windowId": 1]]) as? Int == 5 && told.isEmpty)
+
+        // Two contexts mark one item: the context whose identifier sorts first wins, and the other's shows once it goes.
+        // Context b's tab 2 was tied to y above.
+        precondition(value("group", [["tabIds": [2, 7], "windowId": 1]], from: b) as? Int == 6)
+        _ = value("update", [6, ["title": "theirs", "color": "blue"]], from: b)
+        precondition(locate(7, seeing: [z], from: b) as? Bool == true)
+        let theirs = Mark(title: "theirs", color: "blue", head: y), ours = Mark(title: "", color: "grey", head: z)
+        precondition(groups.marks() == [y: theirs, z: theirs])
+        told = []
+        let aFirst = a.uniqueIdentifier < b.uniqueIdentifier
+        precondition(locate(3, seeing: [z]) as? Bool == true)
+        precondition(groups.marks() == [y: theirs, z: aFirst ? ours : theirs] && told.count == (aFirst ? 1 : 0))
+        told = []
+        groups.contextUnloaded(aFirst ? a : b)
+        precondition(toldOnce(aFirst ? [y: theirs, z: theirs] : [z: ours]))
+        groups.contextUnloaded(aFirst ? b : a)
+        precondition(toldOnce([:]))
     }
 
     // MARK: - WebSocket
