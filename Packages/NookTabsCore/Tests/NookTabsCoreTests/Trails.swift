@@ -136,6 +136,42 @@ struct TrailTests {
         checkInvariants(f.tree)
     }
 
+    @Test func adoptionMovesOnlyAnotherTabOfTheOpenersTabsSection() {
+        var f = Fixture()
+        let tabs = Parent.tabs(spaceID: f.spaceA)
+        let opener = f.tab("opener", in: tabs)
+        let loose = f.tab("loose", in: tabs)
+        let child = f.tab("child", in: .folder(itemID: opener))
+        let grand = f.tab("grand", in: .folder(itemID: child))
+        let folder = f.folder("folder", in: tabs)
+        let inFolder = f.tab("in folder", in: .folder(itemID: folder))
+        let pinned = f.tab("pinned", in: .pinned(spaceID: f.spaceA))
+        let pinnedFolder = f.folder("pinned folder", in: .pinned(spaceID: f.spaceA))
+        let inPinnedFolder = f.tab("in pinned folder", in: .folder(itemID: pinnedFolder))
+        let favorite = f.tab("fav", in: .favorites(spaceID: f.spaceA))
+        let otherSpace = f.tab("other", in: .tabs(spaceID: f.spaceB))
+
+        #expect(f.tree.mayAdopt(loose, openedFrom: opener))
+        // A tab in a folder of the Tabs section is a tab of that section too.
+        #expect(f.tree.mayAdopt(inFolder, openedFrom: opener))
+        // A pinned tab or a favorite may open the tab: it lands where `childTabPosition` puts it.
+        #expect(f.tree.mayAdopt(loose, openedFrom: pinned))
+        #expect(f.tree.mayAdopt(loose, openedFrom: favorite))
+
+        #expect(!f.tree.mayAdopt(opener, openedFrom: opener), "the opener itself")
+        #expect(!f.tree.mayAdopt(child, openedFrom: opener), "already in the trail")
+        #expect(!f.tree.mayAdopt(grand, openedFrom: opener), "deeper in the trail")
+        #expect(!f.tree.mayAdopt(opener, openedFrom: grand), "the opener sits in the tab's own trail")
+        #expect(!f.tree.mayAdopt(folder, openedFrom: opener), "a folder")
+        #expect(!f.tree.mayAdopt(pinned, openedFrom: opener), "a pinned tab")
+        #expect(!f.tree.mayAdopt(inPinnedFolder, openedFrom: opener), "a tab in a pinned folder")
+        #expect(!f.tree.mayAdopt(favorite, openedFrom: opener), "a favorite")
+        #expect(!f.tree.mayAdopt(otherSpace, openedFrom: opener), "another space's tab")
+        #expect(!f.tree.mayAdopt(loose, openedFrom: folder), "a folder opens nothing")
+        #expect(!f.tree.mayAdopt(loose, openedFrom: UUID()), "an opener that is no item")
+        #expect(!f.tree.mayAdopt(UUID(), openedFrom: opener), "a tab that is no item")
+    }
+
     @Test func rowsShowTrailsWhileOpen() {
         var f = Fixture()
         let tabs = Parent.tabs(spaceID: f.spaceA)

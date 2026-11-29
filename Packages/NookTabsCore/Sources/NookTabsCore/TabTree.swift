@@ -138,6 +138,15 @@ public struct TabTree: Codable, Equatable, Sendable {
         return hostID
     }
 
+    /// Whether tab `id` may move to where a tab opened from tab `opener`'s page would go: it is another tab of the Tabs
+    /// section of `opener`'s space, outside `opener`'s trail, and `opener` is not in its own trail (that move is a cycle).
+    /// A pinned tab or a favorite never moves; either may be the opener.
+    public func mayAdopt(_ id: UUID, openedFrom opener: UUID) -> Bool {
+        guard id != opener, item(id)?.isFolder == false, item(opener)?.isFolder == false,
+              case .tabs(let spaceID)? = section(of: id), spaceID == self.spaceID(of: opener) else { return false }
+        return !subtree(of: opener).contains(id) && !subtree(of: id).contains(opener)
+    }
+
     /// The loose tabs of a space's Tabs section that Clear closes: all but the trails holding a
     /// `keeping` tab. A kept tab outside this section keeps nothing.
     public func tabsToClear(in spaceID: UUID, keeping: [UUID]) -> [UUID] {

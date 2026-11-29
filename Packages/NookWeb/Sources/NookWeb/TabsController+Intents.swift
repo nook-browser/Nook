@@ -90,6 +90,18 @@ extension TabsController {
         openFolder(hostID)
     }
 
+    /// Moves a tab to where it would have opened had `opener`'s page opened it (`childTabPosition`): `opener`'s last
+    /// child with nesting on, else right after it. `window` must show `opener`'s space. A tab `TabTree.mayAdopt`
+    /// refuses stays where it is: the opener itself, a tab already in its trail, a folder, a pinned tab, a favorite,
+    /// another space's tab.
+    public func adopt(_ itemID: UUID, openedFrom opener: UUID, in window: BrowserWindowState) {
+        let source = tree(owner(of: window))
+        guard source.mayAdopt(itemID, openedFrom: opener), window.spaceID == source.spaceID(of: opener),
+              let position = childTabPosition(in: window, opener: opener) else { return }
+        move(itemID, to: position.0, after: position.1)
+        if tree(owner(of: window)).item(itemID)?.parent == position.0 { revealTrail(position.0) }
+    }
+
     // MARK: - Detached Pages
 
     /// A page outside the tree, for Peek or a mini window. It loads at once, runs the same
