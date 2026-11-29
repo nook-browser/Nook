@@ -3,8 +3,8 @@
 //  TabGroupPalette.swift
 //  Nook
 //
-//  The colors an extension's tab group mark takes in the sidebar. Foundation only, so
-//  `scripts/tests/TabGroupPaletteCheck.swift` can compile and check it.
+//  How an extension's tab group mark is drawn in the sidebar: its colors, and which rows' bars join. Foundation
+//  only, so `scripts/tests/TabGroupPaletteCheck.swift` can compile and check it.
 //
 
 import Foundation
@@ -32,5 +32,15 @@ enum TabGroupPalette {
     static func hex(_ name: String, dark: Bool) -> String {
         let pair = colors[name] ?? grey
         return dark ? pair.dark : pair.light
+    }
+}
+
+enum TabGroupRun {
+    /// Whether the bar of row `index` joins the bars of the rows above and below it: a run of neighbouring rows with
+    /// an equal mark draws one bar, and a row with no mark or another group's ends it.
+    /// ponytail: two groups with the same title and color join as one; tell them apart by group if that ever matters.
+    static func joins<Mark: Equatable>(_ marks: [Mark?], at index: Int) -> (above: Bool, below: Bool) {
+        guard let mark = marks[index] else { return (false, false) }
+        return (index > 0 && marks[index - 1] == mark, index + 1 < marks.count && marks[index + 1] == mark)
     }
 }

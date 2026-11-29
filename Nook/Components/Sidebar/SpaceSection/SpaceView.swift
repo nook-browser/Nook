@@ -32,7 +32,6 @@ struct SpaceView: View {
     @State private var isUserScrolling = false
     @State private var showsScrollIndicator = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
 
     init(spaceID: UUID, isActive: Bool, isSidebarHovered: Binding<Bool>) {
         self.spaceID = spaceID
@@ -116,6 +115,8 @@ struct SpaceView: View {
         let isSource = dragSession.isDragging && dragSession.sourceZone == zone
         let isDestination = position != nil || (isSource && dragSession.dropPosition == nil && dragSession.activeZone == zone)
         let boundary = position.map { $0.index + ($0.placement == .after ? 1 : 0) }
+        // A folder is no tab, and the split pair's one row stands for two tabs: neither draws a mark.
+        let marks: [TabGroupMark?] = rows.map { $0.item.isFolder || $0.id == split?.anchorID ? nil : tabs.groupMarks[$0.item.id] }
         let preview = TabReorderPreview(
             rows: rows, draggedID: dragSession.draggedItem?.tabId ?? spaceID,
             destinationBoundary: boundary, sourceInThisSection: isSource,
@@ -139,13 +140,15 @@ struct SpaceView: View {
             VStack(spacing: 0) {
                 let content = Group {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                        // Neither a folder nor the split pair's row is a tab an extension could group.
-                        let mark = row.item.isFolder || row.id == split?.anchorID ? nil : tabs.groupMarks[row.item.id]
+                        let mark = marks[index]
                         rowView(row, zone: zone, split: split, isDropTarget: position == DropPosition(zone: zone, index: index, placement: .into))
                             .padding(.leading, CGFloat(row.depth) * NookDesign.Spacing.folderIndent)
                             // Over the padded row, so the bars of a trail's tabs line up whatever their depth.
                             .overlay(alignment: .leading) {
-                                if let mark { groupMark(mark, depth: row.depth) }
+                                if let mark {
+                                    let joins = TabGroupRun.joins(marks, at: index)
+                                    TabGroupMarkView(mark: mark, depth: row.depth, joinsAbove: joins.above, joinsBelow: joins.below)
+                                }
                             }
                             .help(mark?.title ?? "")
                             .transition(.asymmetric(
@@ -219,25 +222,6 @@ struct SpaceView: View {
     /// Leading inset of a drop line. The overlay spans the row including its depth padding.
     private var dropLineIndent: CGFloat {
         CGFloat(dragSession.dropDepth) * NookDesign.Spacing.folderIndent
-    }
-
-    /// An extension's tab group on a tab's row: a bar in the group's color just outside the section's leading edge, as
-    /// tall as the row's stride so neighbors' bars join, and a faint wash of that color over the tab that fades out
-    /// three quarters of the way across.
-    private func groupMark(_ mark: TabGroupMark, depth: Int) -> some View {
-        let color = Color(hex: TabGroupPalette.hex(mark.color, dark: colorScheme == .dark))
-        return ZStack(alignment: .leading) {
-            NookDesign.Radius.shape(NookDesign.Tab.radius)
-                .fill(LinearGradient(colors: [color.opacity(NookDesign.Surface.groupWashOpacity), .clear],
-                                     startPoint: .leading, endPoint: UnitPoint(x: 0.75, y: 0.5)))
-                .padding(.vertical, NookDesign.Tab.verticalInset)
-                .padding(.leading, CGFloat(depth) * NookDesign.Spacing.folderIndent)
-            Rectangle()
-                .fill(color)
-                .frame(width: NookDesign.Tab.groupMarkWidth)
-                .offset(x: -(NookDesign.Spacing.xs + NookDesign.Tab.groupMarkWidth))
-        }
-        .allowsHitTesting(false)
     }
 
     private var dropLine: some View {
@@ -359,5 +343,38 @@ struct SpaceView: View {
         .onHoverTracking { hovering in
             withAnimation(NookDesign.Motion.hover(hovering)) { isNewTabHovering = hovering }
         }
+    }
+}
+
+/// An extension's tab group on a tab's row: a bar in the group's color just outside the section's leading edge, and a
+/// faint wash of that color over the tab that fades out three quarters of the way across. Neighbouring rows of one
+/// group draw one bar: where it joins the row above or below it spans the row's whole stride, and where a run ends it
+/// stops at the tab's edge, rounded, so two groups one above the other show a gap. Its own view, so only a marked row
+/// reads the appearance.
+private struct TabGroupMarkView: View {
+    let mark: TabGroupMark
+    let depth: Int
+    let joinsAbove: Bool
+    let joinsBelow: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let color = Color(hex: TabGroupPalette.hex(mark.color, dark: colorScheme == .dark))
+        let end = NookDesign.Tab.groupMarkWidth / 2
+        ZStack(alignment: .leading) {
+            NookDesign.Radius.shape(NookDesign.Tab.radius)
+                .fill(LinearGradient(colors: [color.opacity(NookDesign.Surface.groupWashOpacity), .clear],
+                                     startPoint: .leading, endPoint: UnitPoint(x: 0.75, y: 0.5)))
+                .padding(.vertical, NookDesign.Tab.verticalInset)
+                .padding(.leading, CGFloat(depth) * NookDesign.Spacing.folderIndent)
+            UnevenRoundedRectangle(topLeadingRadius: joinsAbove ? 0 : end, bottomLeadingRadius: joinsBelow ? 0 : end,
+                                   bottomTrailingRadius: joinsBelow ? 0 : end, topTrailingRadius: joinsAbove ? 0 : end)
+                .fill(color)
+                .frame(width: NookDesign.Tab.groupMarkWidth)
+                .padding(.top, joinsAbove ? 0 : NookDesign.Tab.verticalInset)
+                .padding(.bottom, joinsBelow ? 0 : NookDesign.Tab.verticalInset)
+                .offset(x: -(NookDesign.Spacing.xs + NookDesign.Tab.groupMarkWidth))
+        }
+        .allowsHitTesting(false)
     }
 }

@@ -21,6 +21,13 @@ struct TabGroupPaletteCheck {
             precondition(TabGroupPalette.hex(unknown, dark: false) == TabGroupPalette.hex("grey", dark: false), unknown)
             precondition(TabGroupPalette.hex(unknown, dark: true) == TabGroupPalette.hex("grey", dark: true), unknown)
         }
+        // A run of neighbouring rows with an equal mark draws one bar; a row without a mark, or another group, ends it.
+        let rows: [String?] = ["claude", "claude", "claude", "mcp", nil, "mcp", "mcp"]
+        let joins = rows.indices.map { TabGroupRun.joins(rows, at: $0) }
+        precondition(joins.map(\.above) == [false, true, true, false, false, false, true], "above: \(joins.map(\.above))")
+        precondition(joins.map(\.below) == [true, true, false, false, false, true, false], "below: \(joins.map(\.below))")
+        precondition(TabGroupRun.joins(["claude"], at: 0) == (false, false), "a lone row")
+        precondition(TabGroupRun.joins([String?.none, nil], at: 0) == (false, false), "rows without a mark never join")
         print("TabGroupPaletteCheck passed")
     }
 }
