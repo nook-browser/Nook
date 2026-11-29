@@ -32,6 +32,7 @@ struct SpaceView: View {
     @State private var isUserScrolling = false
     @State private var showsScrollIndicator = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
     init(spaceID: UUID, isActive: Bool, isSidebarHovered: Binding<Bool>) {
         self.spaceID = spaceID
@@ -138,8 +139,15 @@ struct SpaceView: View {
             VStack(spacing: 0) {
                 let content = Group {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                        // Neither a folder nor the split pair's row is a tab an extension could group.
+                        let mark = row.item.isFolder || row.id == split?.anchorID ? nil : tabs.groupMarks[row.item.id]
                         rowView(row, zone: zone, split: split, isDropTarget: position == DropPosition(zone: zone, index: index, placement: .into))
                             .padding(.leading, CGFloat(row.depth) * NookDesign.Spacing.folderIndent)
+                            // Over the padded row, so the bars of a trail's tabs line up whatever their depth.
+                            .overlay(alignment: .leading) {
+                                if let mark { groupMark(mark, depth: row.depth) }
+                            }
+                            .help(mark?.title ?? "")
                             .transition(.asymmetric(
                                 insertion: .identity,
                                 removal: .opacity
@@ -211,6 +219,25 @@ struct SpaceView: View {
     /// Leading inset of a drop line. The overlay spans the row including its depth padding.
     private var dropLineIndent: CGFloat {
         CGFloat(dragSession.dropDepth) * NookDesign.Spacing.folderIndent
+    }
+
+    /// An extension's tab group on a tab's row: a bar in the group's color just outside the section's leading edge, as
+    /// tall as the row's stride so neighbors' bars join, and a faint wash of that color over the tab that fades out
+    /// three quarters of the way across.
+    private func groupMark(_ mark: TabGroupMark, depth: Int) -> some View {
+        let color = Color(hex: TabGroupPalette.hex(mark.color, dark: colorScheme == .dark))
+        return ZStack(alignment: .leading) {
+            NookDesign.Radius.shape(NookDesign.Tab.radius)
+                .fill(LinearGradient(colors: [color.opacity(NookDesign.Surface.groupWashOpacity), .clear],
+                                     startPoint: .leading, endPoint: UnitPoint(x: 0.75, y: 0.5)))
+                .padding(.vertical, NookDesign.Tab.verticalInset)
+                .padding(.leading, CGFloat(depth) * NookDesign.Spacing.folderIndent)
+            Rectangle()
+                .fill(color)
+                .frame(width: NookDesign.Tab.groupMarkWidth)
+                .offset(x: -(NookDesign.Spacing.xs + NookDesign.Tab.groupMarkWidth))
+        }
+        .allowsHitTesting(false)
     }
 
     private var dropLine: some View {

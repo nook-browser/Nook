@@ -58,6 +58,8 @@ public final class TabsController {
     public internal(set) var agentItemID: UUID?
     /// DevMCP tool calls running now; the sidebar's agent row pulses while it is above zero.
     public var agentCallsInFlight = 0
+    /// The tabs an extension put in a tab group, by item id: the sidebar marks their rows. The app sets it.
+    public private(set) var groupMarks: [UUID: TabGroupMark] = [:]
     /// The agent's page changed or lost its window; the app keeps it rendering.
     @ObservationIgnored public var onAgentPage: ((PageSession) -> Void)?
     /// The app's support folder, set at startup. Look It Up's pages live under it (`LookupStore`).
@@ -768,5 +770,22 @@ public final class TabsController {
             device.windows.append(record)
         }
         save()
+    }
+
+    /// Sets `groupMarks`; the same marks again change nothing the sidebar observes.
+    public func setGroupMarks(_ marks: [UUID: TabGroupMark]) {
+        if marks != groupMarks { groupMarks = marks }
+    }
+}
+
+/// An extension's tab group as the sidebar marks its tabs: the group's title (may be empty) and its color as Chrome
+/// names it (grey, blue, red, yellow, green, pink, purple, cyan, orange).
+public struct TabGroupMark: Equatable, Sendable {
+    public let title: String
+    public let color: String
+
+    public init(title: String, color: String) {
+        self.title = title
+        self.color = color
     }
 }
