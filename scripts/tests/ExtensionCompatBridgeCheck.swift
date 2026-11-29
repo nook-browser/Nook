@@ -1636,24 +1636,47 @@ struct ExtensionCompatBridgeCheck {
         precondition(value("group", [["tabIds": [3], "windowId": 1]]) as? Int == 4)
         precondition(told.isEmpty && groups.marks().isEmpty)
         groups.contextUnloaded(a)
-        precondition(value("group", [["tabIds": [3], "windowId": 1]]) as? Int == 5 && told.isEmpty)
+        precondition(told.isEmpty)
+
+        // headIsByJoinOrder: join order, not tab id, picks the head. Tab 5 joins before tab 4 and leads; tab 1, grouped
+        // elsewhere before both, joins last when it moves in, and does not lead; once tab 5 leaves, tab 4 leads.
+        precondition(locate(1, seeing: [x]) as? Bool == true && locate(4, seeing: [w]) as? Bool == true)
+        precondition(locate(5, seeing: [v]) as? Bool == true)
+        precondition(value("group", [["tabIds": [1], "windowId": 1]]) as? Int == 5)
+        precondition(value("group", [["tabIds": [5], "windowId": 1]]) as? Int == 6)
+        precondition(value("group", [["tabIds": [4], "groupId": 6, "windowId": 1]]) as? Int == 6)
+        let plain = { (head: UUID) in Mark(title: "", color: "grey", head: head) }
+        precondition(groups.marks() == [x: plain(x), v: plain(v), w: plain(v)])
+        precondition(value("group", [["tabIds": [1], "groupId": 6, "windowId": 1]]) as? Int == 6)
+        precondition(groups.marks() == [v: plain(v), w: plain(v), x: plain(v)])
+        _ = value("ungroup", [[5]])
+        precondition(groups.marks() == [w: plain(w), x: plain(w)])
+        groups.contextUnloaded(a)
+        groups.contextUnloaded(b)
+        told = []
 
         // Two contexts mark one item: the context whose identifier sorts first wins, and the other's shows once it goes.
-        // Context b's tab 2 was tied to y above.
-        precondition(value("group", [["tabIds": [2, 7], "windowId": 1]], from: b) as? Int == 6)
-        _ = value("update", [6, ["title": "theirs", "color": "blue"]], from: b)
-        precondition(locate(7, seeing: [z], from: b) as? Bool == true)
-        let theirs = Mark(title: "theirs", color: "blue", head: y), ours = Mark(title: "", color: "grey", head: z)
-        precondition(groups.marks() == [y: theirs, z: theirs])
-        told = []
-        let aFirst = a.uniqueIdentifier < b.uniqueIdentifier
-        precondition(locate(3, seeing: [z]) as? Bool == true)
-        precondition(groups.marks() == [y: theirs, z: aFirst ? ours : theirs] && told.count == (aFirst ? 1 : 0))
-        told = []
-        groups.contextUnloaded(aFirst ? a : b)
-        precondition(toldOnce(aFirst ? [y: theirs, z: theirs] : [z: ours]))
-        groups.contextUnloaded(aFirst ? b : a)
-        precondition(toldOnce([:]))
+        // Both orders, with the identifiers set.
+        for (ownID, otherID) in [("marks-1", "marks-2"), ("marks-4", "marks-3")] {
+            let own = WKWebExtensionContext(for: package), other = WKWebExtensionContext(for: package)
+            own.uniqueIdentifier = ownID
+            other.uniqueIdentifier = otherID
+            precondition(own.uniqueIdentifier == ownID && other.uniqueIdentifier == otherID)
+            precondition(locate(2, seeing: [y], from: other) as? Bool == true && locate(7, seeing: [z], from: other) as? Bool == true)
+            let theirGroup = value("group", [["tabIds": [2, 7], "windowId": 1]], from: other) as? Int ?? 0
+            _ = value("update", [theirGroup, ["title": "theirs", "color": "blue"]], from: other)
+            let theirs = Mark(title: "theirs", color: "blue", head: y), ours = Mark(title: "", color: "grey", head: z)
+            precondition(groups.marks() == [y: theirs, z: theirs])
+            told = []
+            let ownFirst = ownID < otherID
+            precondition(value("group", [["tabIds": [3], "windowId": 1]], from: own) != nil && locate(3, seeing: [z], from: own) as? Bool == true)
+            precondition(groups.marks() == [y: theirs, z: ownFirst ? ours : theirs] && told.count == (ownFirst ? 1 : 0))
+            told = []
+            groups.contextUnloaded(ownFirst ? own : other)
+            precondition(toldOnce(ownFirst ? [y: theirs, z: theirs] : [z: ours]))
+            groups.contextUnloaded(ownFirst ? other : own)
+            precondition(toldOnce([:]))
+        }
     }
 
     // MARK: - WebSocket
