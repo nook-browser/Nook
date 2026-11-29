@@ -344,12 +344,14 @@ final class ExtensionSidePanelHost {
         panels = panels
     }
 
-    /// A window that may run another extension set now closes its panels for the whole window of other sets, as a tab
-    /// that leaves its set closes its own.
+    /// A window that may run another extension set now closes its panels for the whole window of other sets, and those of
+    /// tabs that now run another set where they are (their profile changed set), as a tab that leaves its set closes its own.
     func windowSetMayHaveChanged(_ window: BrowserWindowState) {
+        let registry = ExtensionSetRegistry.shared
         let mine = panels.filter { $0.window === window }
-        let set = ExtensionSetRegistry.shared.setID(for: window)
-        ExtensionCompatSidePanel.strayPanels(mine.map { ($0.itemID, $0.set) }, windowSet: set).forEach { close(mine[$0]) }
+        let stray = ExtensionCompatSidePanel.strayPanels(mine.map { ($0.itemID, $0.set) }, windowSet: registry.setID(for: window))
+        let tabsGone = ExtensionCompatSidePanel.panelsOfTabsInAnotherSet(mine.map { ($0.set, $0.itemID.map(registry.setID(forItem:))) })
+        (stray + tabsGone).forEach { close(mine[$0]) }
     }
 
     // MARK: - Showing

@@ -40,6 +40,7 @@ struct ExtensionCompatBridgeCheck {
         sidePanelLayoutSide()
         sidePanelShownInAWindow()
         sidePanelWindowLeavesItsSet()
+        sidePanelTabChangedSetInPlace()
         consent()
         debuggerSessions()
         debuggerAccess()
@@ -671,6 +672,18 @@ struct ExtensionCompatBridgeCheck {
         precondition(P.strayPanels(panels, windowSet: b) == [0], "\(P.strayPanels(panels, windowSet: b))")
         precondition(P.strayPanels(panels, windowSet: a) == [2], "\(P.strayPanels(panels, windowSet: a))")
         precondition(P.strayPanels([(tab, a)], windowSet: b).isEmpty && P.strayPanels([], windowSet: a).isEmpty)
+    }
+
+    /// sidePanelTabChangedSetInPlace: a tab's panel closes once its tab runs another set where it is (its profile went
+    /// Separate, or back); one whose tab kept its set stays, whatever space the window shows; one for the whole window is
+    /// left to `strayPanels`.
+    static func sidePanelTabChangedSetInPlace() {
+        typealias P = ExtensionCompatSidePanel
+        let a = UUID(), b = UUID()
+        precondition(P.panelsOfTabsInAnotherSet([(a, a), (b, b)]).isEmpty, "set unchanged")
+        precondition(P.panelsOfTabsInAnotherSet([(a, a), (a, b), (b, a)]) == [1, 2], "\(P.panelsOfTabsInAnotherSet([(a, a), (a, b), (b, a)]))")
+        precondition(P.panelsOfTabsInAnotherSet([(a, nil), (b, nil)]).isEmpty, "a panel for the whole window")
+        precondition(P.panelsOfTabsInAnotherSet([]).isEmpty)
     }
 
     /// `getLayout` names the side the app docks panels on.
