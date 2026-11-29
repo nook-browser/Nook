@@ -188,8 +188,10 @@ struct TrailTests {
         #expect(!f.tree.mayAdopt(inLive, openedFrom: opener), "a live folder's tab")
         #expect(f.tree.mayAdopt(underLiveTab, openedFrom: opener), "a tab in a trail under a live folder's tab")
         #expect(f.tree.mayAdopt(inPlain, openedFrom: opener), "a plain folder's tab")
-        // A live folder's tab may still be the opener.
-        #expect(f.tree.mayAdopt(inPlain, openedFrom: inLive))
+        // A head a live folder holds opens nothing here: a refresh that drops its row closes its whole trail with it.
+        #expect(!f.tree.mayAdopt(inPlain, openedFrom: inLive), "a head that is a live folder's tab")
+        #expect(!f.tree.mayAdopt(inPlain, openedFrom: underLiveTab), "a head in a trail under a live folder's tab")
+        #expect(f.tree.mayAdopt(opener, openedFrom: inPlain), "a head in an ordinary folder")
     }
 
     @Test func rowsShowTrailsWhileOpen() {
