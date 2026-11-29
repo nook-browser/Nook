@@ -128,7 +128,26 @@ extension ExtensionManager {
         compatDebugger.page = { [weak self] itemID, context in self?.debuggerPage(itemID, for: context) }
         compatDebugger.setDriven = { [weak self] itemID, on in self?.setDebugged(itemID, on) }
         compatBridge.register(compatDebugger)
-        compatBridge.register(ExtensionCompatTabGroups(bridge: compatBridge, probe: compatDebugger.probe))
+        let tabGroups = ExtensionCompatTabGroups(bridge: compatBridge, probe: compatDebugger.probe)
+        // The tabs this set's extensions grouped, as last told: another set's marks are its own to change.
+        var marked = Set<UUID>()
+        tabGroups.marksChanged = { [weak self] marks in
+            guard let self, let tabs = self.browserManagerRef?.tabs else { return }
+            Self.logger.debug("tab group marks: \(marks.count, privacy: .public)")
+            let placements = TabGroupPlacement.newlyPlaced(marks.mapValues(\.head), after: marked)
+            tabs.setGroupMarks(tabs.groupMarks.filter { !marked.contains($0.key) }
+                .merging(marks.mapValues { TabGroupMark(title: $0.title, color: $0.color) }) { $1 })
+            marked = Set(marks.keys)
+            // A tab that joins goes where it would have opened from the head's page, in the window showing the head.
+            // ponytail: tabs that join in one change land in id order, not their sidebar order; sort them by display
+            // order if extensions often group several tabs Nook had already tied.
+            for (item, head) in placements {
+                guard let space = tabs.spaceID(of: head), let window = self.adapter(for: head)?.hostWindow,
+                      window.spaceID == space else { continue }
+                tabs.adopt(item, openedFrom: head, in: window)
+            }
+        }
+        compatBridge.register(tabGroups)
 
         // A service worker's WebSocket, which WebKit would freeze (measured). The shim opens one port per socket.
         let sockets = ExtensionCompatWebSocket()
