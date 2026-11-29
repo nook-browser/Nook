@@ -86,6 +86,13 @@ enum ExtensionCompatSiteCookies {
     /// clean: every cookie of the sites here that the new source does not have goes, whoever set it; so does a hold for a
     /// window that reads nothing, once, though nothing moved. A cookie of any other site is dropped as soon as it is read,
     /// and one in `target` is never touched. Counts may be logged, never a name or a value.
+    ///
+    /// A copy carries no SameSite attribute and is the source's cookie in every other one. The site is framed in an
+    /// extension page, so to WebKit every request of that frame is cross-site and a cookie with SameSite Lax or Strict is
+    /// not sent: with the session's cookies copied as they were, the frame said it was signed out, and with the same
+    /// cookies copied without the attribute it was signed in (measured). Chrome counts a page of an extension that has host
+    /// access to a site as same-site with it; WebKit has no such rule and no public switch. Copy the attribute again once
+    /// WebKit treats an extension page's frame of a site the extension may access as same-site, or offers a switch for it.
     final class Mirror: NSObject, WKHTTPCookieStoreObserver {
         private struct Key: Hashable {
             let name: String, domain: String, path: String
@@ -101,8 +108,23 @@ enum ExtensionCompatSiteCookies {
             let value: String, expires: Date?, secure: Bool, httpOnly: Bool, sameSite: String?
             init(_ cookie: HTTPCookie) {
                 (value, expires, secure, httpOnly) = (cookie.value, cookie.expiresDate, cookie.isSecure, cookie.isHTTPOnly)
-                sameSite = cookie.sameSitePolicy?.rawValue
+                sameSite = Mirror.sameSite(of: cookie)?.rawValue
             }
+        }
+
+        /// The SameSite attribute of `cookie`, Lax or Strict, else nil: a store reads a cookie set without one back as
+        /// "none" (measured).
+        nonisolated private static func sameSite(of cookie: HTTPCookie) -> HTTPCookieStringPolicy? {
+            [HTTPCookieStringPolicy.sameSiteLax, .sameSiteStrict].first { $0 == cookie.sameSitePolicy }
+        }
+
+        /// `cookie` without its SameSite attribute and with every other one as it was: through a store its properties keep
+        /// the domain, host-only or not, the path, Secure, HttpOnly and the expiry or its absence (measured). Nil if they
+        /// make no cookie.
+        nonisolated private static func withoutSameSite(_ cookie: HTTPCookie) -> HTTPCookie? {
+            guard var properties = cookie.properties else { return nil }
+            properties[.sameSitePolicy] = nil
+            return HTTPCookie(properties: properties)
         }
 
         /// The extension's hosts, as `hosts(inManifest:)` reads them. Set before `follow`, and `sync` after a change.
@@ -123,9 +145,9 @@ enum ExtensionCompatSiteCookies {
         private var cleanNext = false
         /// Whether changes in the source are read as they come: only while held, as a panel needs its session current.
         private var isFollowing = false
-        /// The cookies in scope of the store the last pass read (`copied`), as it read them.
+        /// The cookies in scope of the store the last pass read (`copied`), as it read them, SameSite included.
         private var seen: [Key: Copy] = [:]
-        /// What this mirror wrote. The keys outlive a relaunch, the copies do not (nil).
+        /// What this mirror wrote, as it wrote it: without SameSite. The keys outlive a relaunch, the copies do not (nil).
         private var written: [Key: Copy?] = [:]
         private var queue: Task<Void, Never>?
         private var waiting = false
@@ -296,8 +318,9 @@ enum ExtensionCompatSiteCookies {
             let gone = Set(written.keys).subtracting(now.keys)
             seen = now.mapValues(Copy.init)
             for (key, cookie) in changed {
-                await target.setCookie(cookie)
-                written[key] = .some(Copy(cookie))
+                let copy = Mirror.withoutSameSite(cookie) ?? cookie
+                await target.setCookie(copy)
+                written[key] = .some(Copy(copy))
             }
             var deleted = 0
             if clean || !gone.isEmpty {

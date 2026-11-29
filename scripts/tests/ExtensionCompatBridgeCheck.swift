@@ -84,6 +84,7 @@ struct ExtensionCompatBridgeCheck {
         siteCookiesWaitIsBounded()
         siteCookiesForgettingLeavesAnotherExtensionsCopy()
         siteCookiesRecopyDuringARunningPass()
+        siteCookiesCopiesCarryNoSameSite()
         hostedFrameBoxRefusesWhatIsNoRectangle()
         hostedFrameQueryEncodesPlus()
         hostedFrameQueueIsBounded()
@@ -2261,20 +2262,43 @@ struct ExtensionCompatBridgeCheck {
 
     /// A cookie for a test store.
     static func siteCookie(_ name: String, _ value: String, domain: String = ".claude.ai", httpOnly: Bool = false,
-                           expires: Date? = nil) -> HTTPCookie {
+                           expires: Date? = nil, sameSite: HTTPCookieStringPolicy? = nil) -> HTTPCookie {
         var properties: [HTTPCookiePropertyKey: Any] = [.name: name, .value: value, .domain: domain, .path: "/", .secure: "TRUE"]
         if httpOnly { properties[HTTPCookiePropertyKey("HttpOnly")] = "TRUE" }
         if let expires { properties[.expires] = expires }
+        if let sameSite { properties[.sameSitePolicy] = sameSite.rawValue }
         return HTTPCookie(properties: properties)!
+    }
+
+    /// The cookies of a store.
+    @MainActor
+    static func siteCookieList(in store: WKWebsiteDataStore) -> [HTTPCookie] {
+        var all: [HTTPCookie]?
+        store.httpCookieStore.getAllCookies { all = $0 }
+        spin(10) { all != nil }
+        return all ?? []
     }
 
     /// The cookies of a store, by name.
     @MainActor
     static func siteCookies(in store: WKWebsiteDataStore) -> [String: HTTPCookie] {
-        var all: [HTTPCookie]?
-        store.httpCookieStore.getAllCookies { all = $0 }
-        spin(10) { all != nil }
-        return Dictionary((all ?? []).map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        Dictionary(siteCookieList(in: store).map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+    }
+
+    /// Whether a cookie read from a store carries a SameSite attribute: one set without it reads back as "none" (measured).
+    static func hasSameSite(_ cookie: HTTPCookie?) -> Bool {
+        cookie?.sameSitePolicy == .sameSiteLax || cookie?.sameSitePolicy == .sameSiteStrict
+    }
+
+    /// The attributes in which two cookies differ, SameSite left out.
+    static func attributesDiffering(_ a: HTTPCookie?, _ b: HTTPCookie?) -> [String] {
+        func attributes(_ cookie: HTTPCookie?) -> [String: String] {
+            var found: [String: String] = [:]
+            for (key, value) in cookie?.properties ?? [:] where key != .sameSitePolicy { found[key.rawValue] = "\(value)" }
+            return found
+        }
+        let x = attributes(a), y = attributes(b)
+        return Set(x.keys).union(y.keys).filter { x[$0] != y[$0] }.sorted()
     }
 
     @MainActor
@@ -2915,6 +2939,64 @@ struct ExtensionCompatBridgeCheck {
         spin(10) { seen != nil }
         precondition(hook == nil && seen == ["session": "s1", "other": "o2"], "a panel would load with \(seen ?? [:])")
         precondition(answeredAfter >= 0 && answeredAfter < 0.8, "the pass after the recopy waited \(answeredAfter) s")
+    }
+
+    /// A mirror of the sites of claude.ai that counts the passes that wrote, and waits for the copy to be current.
+    @MainActor
+    static func countingSiteMirror(into target: WKWebsiteDataStore, _ wrote: @escaping () -> Void)
+        -> (mirror: ExtensionCompatSiteCookies.Mirror, settled: () -> Void) {
+        let mirror = ExtensionCompatSiteCookies.Mirror(
+            into: target.httpCookieStore, defaults: UserDefaults(suiteName: "nook-site-cookies-samesite-\(UUID().uuidString)")!,
+            key: "mirror", log: { _ in wrote() })
+        mirror.hosts = [("claude.ai", true)]
+        mirror.hasAccess = { _ in true }
+        return (mirror, { [weak mirror] in
+            var current: Bool?
+            mirror?.whenCurrent(within: .seconds(10)) { current = $0 }
+            spin(10) { current != nil }
+            precondition(current == true, "the copy was not current within 10 s")
+        })
+    }
+
+    /// siteCookiesCopiesCarryNoSameSite: the site is framed in an extension page, which WebKit takes for another site, so a
+    /// copy carries no SameSite attribute, and in every other one it is the source's cookie: HttpOnly, Secure, the expiry,
+    /// a host-only domain and a session cookie's lack of an expiry stay. The source keeps its attribute; a pass with
+    /// nothing changed writes nothing; a copy nobody changed goes when its cookie leaves the source.
+    @MainActor
+    static func siteCookiesCopiesCarryNoSameSite() {
+        let source = WKWebsiteDataStore.nonPersistent(), target = WKWebsiteDataStore.nonPersistent()
+        setSiteCookie(siteCookie("lax", "l1", httpOnly: true, expires: Date() + 3600, sameSite: .sameSiteLax), in: source)
+        setSiteCookie(siteCookie("strict", "s1", domain: "claude.ai", httpOnly: true, sameSite: .sameSiteStrict), in: source)
+        var wrote = 0
+        let (mirror, settled) = countingSiteMirror(into: target) { wrote += 1 }
+        mirror.hold(source, isPrivate: false)
+        settled()
+        let original = siteCookies(in: source), copied = siteCookieList(in: target)
+        precondition(copied.map(\.name).sorted() == ["lax", "strict"], "copy: \(copied.map(\.name).sorted())")
+        for copy in copied {
+            precondition(hasSameSite(original[copy.name]), "\(copy.name): the source lost its attribute")
+            precondition(!hasSameSite(copy), "\(copy.name): the copy carries SameSite \(copy.sameSitePolicy?.rawValue ?? "")")
+            let differing = attributesDiffering(copy, original[copy.name])
+            precondition(differing.isEmpty, "\(copy.name): the copy differs in \(differing)")
+        }
+        precondition(copied.first { $0.name == "strict" }?.isSessionOnly == true, "a session cookie stays one")
+        // Nothing changed: once every pass due has run, another one writes nothing.
+        spin(0.3) { false }
+        settled()
+        let quiet = wrote
+        mirror.sync(after: .zero)
+        settled()
+        precondition(wrote == quiet, "\(wrote - quiet) passes wrote with nothing changed")
+        // Their cookies leave the source: the copies, which nobody changed, go too.
+        deleteSiteCookie("lax", in: source)
+        deleteSiteCookie("strict", in: source)
+        spin(0.3) { false }
+        settled()
+        let left = siteCookies(in: target).keys.sorted()
+        precondition(left.isEmpty, "copies nobody changed stayed: \(left)")
+        mirror.release()
+        mirror.follow(nil, isPrivate: false)
+        spin(0.5) { false }
     }
 
     /// siteCookiesWaitIsBounded: what a panel waits for answers once: true when it ends in time, false at the limit when it
