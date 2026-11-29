@@ -1513,6 +1513,18 @@ for (const step of ['beginProbe', 'endProbe']) {
     assert.equal(await failing.run(`new Promise(done => chrome.tabs.group({ tabIds: [8], groupId: 1 }, id => done(id + ' ' + chrome.runtime.lastError)))`), '1 undefined');
     await until(() => locatingNook.broken === null, step + ' failed');
 }
+// abandonedLocate: a question WebKit never answers holds neither tabs.group nor the realm's probes. Past Nook's probe
+// lifetime, after which its token is stale anyway, the locate ends its probe without the tab id, and the debugger's
+// probe that waited behind it runs. Here the realm's timers of 2 s or more take 20 ms.
+const waitingNook = groupsNook(), waitingDebugger = debuggerNook(groupedTabs);
+const unanswered = grouping(waitingNook, { permissions: ['tabGroups', 'debugger'],
+                                    globals: { NOOK_DEBUGGER: waitingDebugger, setTimeout: (f, ms) => setTimeout(f, ms >= 2000 ? 20 : ms) },
+                                    before: `const zoom = tabs.getZoom; tabs.getZoom = id => id === 9 ? (nook.requests.push('zoom 9'), new Promise(() => {})) : zoom(id);` });
+assert.equal(await unanswered.run('chrome.tabs.group({ tabIds: [9] })'), 1);
+const attached = unanswered.run(`chrome.debugger.attach({ tabId: 7 }, '1.3').then(() => 'attached')`);
+assert.equal(await Promise.race([attached, pause(2000).then(() => 'held')]), 'attached');
+assert.equal(probeSteps(unanswered), 'tabGroups.group,tabGroups.beginProbe,zoom 9,tabGroups.endProbe,debugger.beginProbe,zoom 7,debugger.endProbe');
+assert.deepEqual(waitingNook.tied, {});
 // probesNeverOverlap: the debugger's probes and the tab groups' run one at a time in a realm, here with questions that
 // take a while: two open at once in a context would each see both tabs, and answer neither.
 const bothNook = groupsNook(), bothDebugger = debuggerNook(groupedTabs);

@@ -760,14 +760,18 @@
   // same moment makes Nook answer none, so a tab that exists is asked again after a short random pause, five times at
   // most. One probe at a time in this realm, the debugger's and the tab groups' alike: two open at once would each see
   // both tabs, and answer neither. known() answers what was learnt already, or undefined; end(token, exists) ends the
-  // probe and answers what it learnt, or nothing.
+  // probe and answers what it learnt, or nothing. Past `patience` ms, when given, an unsettled question counts as one
+  // WebKit could not answer, so that it cannot hold the realm's probes for good.
   var probing = Promise.resolve();
-  function probeTab(tabs, tabId, api, known, end) {
+  // Nook's probe lifetime: a token older than this answers nothing anyway.
+  var PROBE_LIFETIME = 2000;
+  function probeTab(tabs, tabId, api, known, end, patience) {
     if (known() !== undefined) return Promise.resolve(known());
     function once(retries) {
       if (known() !== undefined) return known();
       return native(api, 'beginProbe').then(function (token) {
         var asked = Promise.resolve().then(function () { return tabs.getZoom(tabId); });
+        if (patience) asked = Promise.race([asked, new Promise(function (done, fail) { setTimeout(fail, patience); })]);
         return asked.then(function () { return true; }, function () { return false; }).then(function (exists) {
           return end(token, exists).then(function (found) {
             if (found || !exists || !retries) return found;
@@ -1009,7 +1013,7 @@
         if (tied) located[tabId] = true;
         return tied;
       });
-    });
+    }, PROBE_LIFETIME);
   }
   function tabGroupsAPI(root) {
     var tabs = root.tabs, groups = root.tabGroups;
