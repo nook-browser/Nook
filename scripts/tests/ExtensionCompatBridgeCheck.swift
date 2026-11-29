@@ -790,7 +790,7 @@ struct ExtensionCompatBridgeCheck {
         var events: [(event: String, args: [Any], context: String)] = []
         debugger.emit = { events.append(($0, $1, $2.uniqueIdentifier)) }
         var clock = Date()
-        debugger.now = { clock }
+        debugger.probe.now = { clock }
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
         let swapped = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
         view.loadHTMLString("<p>page</p>", baseURL: nil)

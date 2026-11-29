@@ -36,7 +36,8 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
     var setDriven: (UUID, Bool) -> Void = { _, _ in }
     /// Sends an event to one extension: through the bridge, except in the harness.
     var emit: (_ event: String, _ arguments: [Any], _ context: WKWebExtensionContext) -> Void
-    var now: () -> Date = Date.init
+    /// Shared with the tab groups, whose shim probes in the same chain.
+    let probe = ExtensionCompatTabProbe()
 
     init(bridge: ExtensionCompatBridge) {
         emit = { [weak bridge] event, arguments, context in bridge?.emit(event, arguments, to: context) }
@@ -46,7 +47,6 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
     static let versions: Set = ["1.0", "1.1", "1.2", "1.3"]
     /// Commands that run one after another in a session, in the order they arrived.
     static let inputMethods: Set = ["Input.dispatchKeyEvent", "Input.dispatchMouseEvent", "Input.insertText"]
-    static let probeLifetime: TimeInterval = 2
 
     @MainActor private final class Session {
         let contextID: String
@@ -74,7 +74,6 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
     /// By item id: one client per tab, whichever extension holds it.
     private var sessions: [UUID: Session] = [:]
     private var commands = 0
-    private var probes: [String: (contextID: String, started: Date, seen: Set<UUID>)] = [:]
 
     // MARK: - Rules
 
@@ -162,19 +161,9 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
         func fail(_ message: String) { reply(.failure(ExtensionCompatError(message))) }
         switch method {
         case "beginProbe":
-            let now = now()
-            probes = probes.filter { now.timeIntervalSince($0.value.started) < Self.probeLifetime }
-            let token = UUID().uuidString
-            probes[token] = (id, now, [])
-            reply(.success(token))
+            reply(.success(probe.begin(for: id)))
         case "endProbe":
-            guard let token = arguments.first as? String, let probe = probes[token], probe.contextID == id else {
-                return reply(.success(nil))
-            }
-            probes[token] = nil
-            let fresh = now().timeIntervalSince(probe.started) < Self.probeLifetime
-            // Two tabs seen is no answer: the extension asked about another tab meanwhile.
-            reply(.success(fresh && probe.seen.count == 1 ? probe.seen.first?.uuidString : nil))
+            reply(.success((arguments.first as? String).flatMap { probe.end($0, for: id) }?.uuidString))
         case "attach":
             let version = arguments.dropFirst().first as? String ?? ""
             // Chrome's order: the tab first, so an extension refused it does not learn whether another is attached.
@@ -203,7 +192,7 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
     /// The extension is gone, and there is no one left to tell.
     func contextUnloaded(_ context: WKWebExtensionContext) {
         let id = context.uniqueIdentifier
-        probes = probes.filter { $0.value.contextID != id }
+        probe.forget(id)
         for (itemID, session) in sessions where session.contextID == id { end(itemID, reason: nil) }
     }
 
@@ -211,8 +200,7 @@ final class ExtensionCompatDebugger: ExtensionCompatAPI {
 
     /// WebKit asked about this tab for the extension: the answer to its open probes.
     func sawTab(_ itemID: UUID, in context: WKWebExtensionContext) {
-        let id = context.uniqueIdentifier
-        for (token, probe) in probes where probe.contextID == id { probes[token]?.seen.insert(itemID) }
+        probe.saw(itemID, for: context.uniqueIdentifier)
     }
 
     func tabClosed(_ itemID: UUID) { end(itemID, reason: "target_closed") }
