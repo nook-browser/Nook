@@ -1677,6 +1677,33 @@ struct ExtensionCompatBridgeCheck {
             groups.contextUnloaded(ownFirst ? other : own)
             precondition(toldOnce([:]))
         }
+
+        // tint: the app's colour for every mark of a context it answers for, in place of its groups' own, which the
+        // extension still reads; another context's marks keep their group's colour. A tinted context's colour update
+        // then changes no mark and tells nothing; a title update still does.
+        let tinted = WKWebExtensionContext(for: package), untinted = WKWebExtensionContext(for: package)
+        tinted.uniqueIdentifier = "tint-a"
+        untinted.uniqueIdentifier = "tint-b"
+        groups.tint = { $0 == "tint-a" ? "x" : nil }
+        precondition(locate(1, seeing: [x], from: tinted) as? Bool == true && locate(2, seeing: [y], from: untinted) as? Bool == true)
+        let ourGroup = value("group", [["tabIds": [1], "windowId": 1]], from: tinted) as? Int ?? 0
+        precondition(groups.marks() == [x: Mark(title: "", color: "x", head: x)])
+        let theirGroup = value("group", [["tabIds": [2], "windowId": 1]], from: untinted) as? Int ?? 0
+        _ = value("update", [ourGroup, ["title": "Claude", "color": "orange"]], from: tinted)
+        _ = value("update", [theirGroup, ["color": "blue"]], from: untinted)
+        let untintedMark = Mark(title: "", color: "blue", head: y)
+        precondition(groups.marks() == [x: Mark(title: "Claude", color: "x", head: x), y: untintedMark])
+        precondition((value("get", [ourGroup], from: tinted) as? [String: Any])?["color"] as? String == "orange")
+        told = []
+        _ = value("update", [ourGroup, ["color": "red"]], from: tinted)
+        precondition(told.isEmpty && groups.marks() == [x: Mark(title: "Claude", color: "x", head: x), y: untintedMark])
+        precondition((value("get", [ourGroup], from: tinted) as? [String: Any])?["color"] as? String == "red")
+        _ = value("update", [ourGroup, ["title": "Claude 2"]], from: tinted)
+        precondition(toldOnce([x: Mark(title: "Claude 2", color: "x", head: x), y: untintedMark]))
+        groups.tint = nil
+        groups.contextUnloaded(tinted)
+        groups.contextUnloaded(untinted)
+        told = []
     }
 
     // MARK: - WebSocket

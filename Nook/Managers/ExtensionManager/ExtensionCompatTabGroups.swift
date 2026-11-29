@@ -28,6 +28,10 @@ final class ExtensionCompatTabGroups: ExtensionCompatAPI {
     struct Mark: Equatable { let title: String; let color: String; let head: UUID? }
     /// Every mark, after a call or an unload that changed any.
     var marksChanged: (([UUID: Mark]) -> Void)?
+    /// The colour the app shows for every mark of a context, by its identifier, in place of its groups' own; nil keeps
+    /// theirs. The extension still reads its groups' own colours. Asked whenever the marks are worked out: a change of
+    /// its answer alone is not noticed.
+    var tint: ((_ contextID: String) -> String?)?
 
     init(bridge: ExtensionCompatBridge, probe: ExtensionCompatTabProbe) {
         self.probe = probe
@@ -40,13 +44,14 @@ final class ExtensionCompatTabGroups: ExtensionCompatAPI {
         var marks: [UUID: Mark] = [:]
         for (key, state) in states.sorted(by: { $0.key < $1.key }) {
             let tied = items[key] ?? [:]
+            let tinted = tint?(key)
             let members = state.groupOf.compactMap { tab, id in tied[tab].map { (item: $0, id: id, order: state.joined[tab] ?? 0) } }
             var heads: [Int: UUID] = [:]
             for member in members.sorted(by: { $0.order < $1.order }) {
                 let head = heads[member.id] ?? member.item
                 heads[member.id] = head
                 if marks[member.item] == nil, let group = state.groups[member.id] {
-                    marks[member.item] = Mark(title: group.title, color: group.color, head: head)
+                    marks[member.item] = Mark(title: group.title, color: tinted ?? group.color, head: head)
                 }
             }
         }
