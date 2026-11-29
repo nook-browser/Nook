@@ -69,11 +69,13 @@ final class ExtensionCompatSidePanel: ExtensionCompatAPI {
 
     // MARK: - A frame the app hosts for a panel (`ExtensionFrameHost`)
 
-    /// Which of one window's panels, oldest first, it shows: the selected tab's own, the one opened last, before one for
-    /// the whole window; of those, the one opened or focused last (the larger `raised`).
+    /// Which of one window's panels, oldest first, it shows: the selected tab's own before one for the whole window; of
+    /// those, the one opened or focused last (the larger `raised`).
     nonisolated static func shownPanel(_ panels: [(tab: UUID?, raised: Int)], selected: UUID?) -> Int? {
-        panels.lastIndex { $0.tab != nil && $0.tab == selected }
-            ?? panels.indices.filter { panels[$0].tab == nil }.max { panels[$0].raised < panels[$1].raised }
+        func last(of tab: UUID?) -> Int? {
+            panels.indices.filter { panels[$0].tab == tab }.max { panels[$0].raised < panels[$1].raised }
+        }
+        return selected.flatMap { last(of: $0) } ?? last(of: nil)
     }
 
     /// Which of one window's panels close when the window runs `windowSet` now: those for the whole window of another

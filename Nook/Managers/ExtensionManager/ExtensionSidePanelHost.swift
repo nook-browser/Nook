@@ -36,7 +36,7 @@ final class ExtensionSidePanelHost {
         fileprivate let delegate: PanelDelegate
         /// Takes first responder the first time it shows, as a panel the person just opened does.
         fileprivate var isNew = true
-        /// When it was last opened or focused: of a window's panels for the whole window, the last raised shows.
+        /// When it was last opened or focused: of one tab's panels, or of a window's own, the last raised shows.
         fileprivate(set) var raised = 0
         /// Set by the column that last took the page; one that is leaving never takes it back.
         var holder = 0
@@ -372,8 +372,8 @@ final class ExtensionSidePanelHost {
         }
     }
 
-    /// Brings the panel's page keyboard focus while it shows. It selects no tab. A panel for the whole window that another
-    /// one hid comes in front of it, its page as it was, and takes the keyboard once its column shows it.
+    /// Brings the panel's page keyboard focus while it shows. It selects no tab. A panel that another one of its tab or
+    /// window hid comes in front of it, its page as it was, and takes the keyboard once its column shows it.
     func focus(_ panel: Panel) {
         raises += 1
         panel.raised = raises
