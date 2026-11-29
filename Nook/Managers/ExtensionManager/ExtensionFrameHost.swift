@@ -283,7 +283,9 @@ final class ExtensionFrameHost {
             view.uiDelegate = nil
             view.configuration.userContentController.removeAllScriptMessageHandlers()
             view.stopLoading()
+            let listed = !view.isHidden
             view.removeFromSuperview()
+            if listed { childrenChanged() }
         }
 
         // Both pages are untrusted input here: every field is checked for its kind and its size before it is used.
@@ -361,7 +363,15 @@ final class ExtensionFrameHost {
             guard view.isHidden == visible else { return }
             if !visible { hiding?() }
             view.isHidden = !visible
+            childrenChanged()
             if visible { showed?() }
+        }
+
+        /// The panel's view lists this one among its accessibility children while it shows, and nothing else tells a
+        /// client that keeps that list.
+        private func childrenChanged() {
+            guard let panelView else { return }
+            NSAccessibility.post(element: panelView, notification: .layoutChanged)
         }
 
         private func toWrapper(_ detail: [String: Any]) {

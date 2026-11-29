@@ -467,10 +467,11 @@ final class PanelWebView: WKWebView, KeyboardHolder {
     /// The sites this page's frames host: views over the page, which WebKit does not list among the page's children.
     private var hostedViews: [NSView] { subviews.filter { $0 is WKWebView && !$0.isHidden } }
 
-    /// Without this, assistive technology finds nothing where a hosted site shows. WebKit answers for its children
-    /// through this entry point only, so the protocol's `accessibilityChildren()` would never be asked.
-    // ponytail: no hit test of its own. A hit in a browser window was seen to stop at a group above the web views, a
-    // tab's page included, so one here could not be tried.
+    /// Without this, a walk of the accessibility tree does not reach a hosted site. WebKit answers for its children
+    /// through this entry point only, with its own page, so the protocol's `accessibilityChildren()` is never asked.
+    // ponytail: listed after the page, whose frame under it stays an empty scroll area, and no hit test of its own:
+    // pointing at a hosted site finds nothing. A hit in a browser window stops above every web view, a tab's page
+    // too; add one here when that changes.
     override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
         let value = super.accessibilityAttributeValue(attribute)
         guard attribute == .children, !hostedViews.isEmpty else { return value }
