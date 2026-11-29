@@ -968,6 +968,9 @@ struct TabCompositorWrapper: NSViewRepresentable {
     }
 
     private func webView(for session: PageSession, windowId: UUID) -> WKWebView {
+        // Every way a browser window shows a page ends here (selected, a split pane, a window's first selection): the
+        // person has seen it, so its certificate and password questions ask again.
+        browserManager.authenticationManager.unseenExtensionTabs.remove(session.itemID)
         // One view per window: the session's primary in the first window, clones elsewhere.
         guard let coordinator = browserManager.webViewCoordinator else { return session.activeWebView }
         return coordinator.createWebView(for: session, in: windowId)

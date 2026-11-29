@@ -133,7 +133,6 @@ extension BrowserManager: TabEventObserver {
     }
 
     func tabActivated(new session: PageSession, previous: PageSession?) {
-        authenticationManager.unseenExtensionTabs.remove(session.itemID)
         zoomManager.showZoomLevel(for: session.webView)
         let extensions = ExtensionSetRegistry.shared.manager(for: session)
         extensions?.notifyTabActivated(new: session, previous: previous)

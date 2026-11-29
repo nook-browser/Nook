@@ -25,8 +25,9 @@ final class AuthenticationManager: NSObject {
     /// Connections waiting on a certificate alert that is already up, so one page load asks once.
     private var pendingCertificateDecisions: [String: [(Bool) -> Void]] = [:]
     /// Tabs an extension opened in the background and loaded at once (`ExtensionManager.loadAtOnce` adds them), until a
-    /// window shows one (`BrowserManager.tabActivated`, or a challenge that finds it shown) or it closes (`tabClosed`):
-    /// their certificate and password questions are refused.
+    /// browser window shows one (its page view goes into the window, `TabCompositorWrapper.webView(for:windowId:)`, or a
+    /// challenge finds it selected or in a split pane) or it closes (`tabClosed`): their certificate and password
+    /// questions are refused. Loaded out of any window, or in a driven page's off-screen panel, it stays unseen.
     var unseenExtensionTabs: Set<UUID> = []
 
     func attach(browserManager: BrowserManager) {
