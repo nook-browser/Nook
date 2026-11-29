@@ -53,14 +53,21 @@ struct CommittedAddressCheck {
     @MainActor static func sameDocumentChangeKeepsCommittedOrigin() async {
         _ = NSApplication.shared
         let page = serve(), pending = serve()
-        while page.state != .ready || pending.state != .ready { try? await Task.sleep(for: .milliseconds(20)) }
+        while page.state != .ready || pending.state != .ready {
+            for listener in [page, pending] {
+                if case .failed(let error) = listener.state { preconditionFailure("a fixture server failed: \(error)") }
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
         let origin = "http://127.0.0.1:\(page.port!.rawValue)"
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300), configuration: configuration)
         let loaded = Loaded()
         view.navigationDelegate = loaded
-        await loaded.load(URL(string: origin + "/a")!, in: view)
+        if let error = await loaded.load(URL(string: origin + "/a")!, in: view) {
+            preconditionFailure("the fixture did not load: \(error)")
+        }
         var committed = loaded.committed
         precondition(committed?.absoluteString == origin + "/a", "\(String(describing: committed))")
 
@@ -108,16 +115,22 @@ struct CommittedAddressCheck {
 
 @MainActor
 final class Loaded: NSObject, WKNavigationDelegate {
-    private var continuation: CheckedContinuation<Void, Never>?
+    private var continuation: CheckedContinuation<Error?, Never>?
     /// The address at the last commit, as PageSession reads it.
     var committed: URL?
     var provisionalStarts = 0
 
-    func load(_ url: URL, in view: WKWebView) async {
+    /// Nil once the load finished, else why it failed.
+    func load(_ url: URL, in view: WKWebView) async -> Error? {
         await withCheckedContinuation { continuation in
             self.continuation = continuation
             view.load(URLRequest(url: url))
         }
+    }
+
+    private func end(_ error: Error?) {
+        continuation?.resume(returning: error)
+        continuation = nil
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -128,8 +141,9 @@ final class Loaded: NSObject, WKNavigationDelegate {
         committed = webView.backForwardList.currentItem?.url ?? webView.url
     }
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        continuation?.resume()
-        continuation = nil
-    }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { end(nil) }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { end(error) }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { end(error) }
 }
