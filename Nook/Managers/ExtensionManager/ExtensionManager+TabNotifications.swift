@@ -86,6 +86,8 @@ extension ExtensionManager {
     /// A window that switched to another set's space is closed to this set; one that switched to
     /// this set's space is announced, focused if it is the active window, with its selected tab.
     func windowSetMayHaveChanged(_ window: BrowserWindowState) {
+        // The front profile may have changed, and a space with no page selects no tab that would say so.
+        followSiteCookieSource()
         guard let controller = extensionController else { return }
         let runsHere = ExtensionSetRegistry.shared.setID(for: window) == setID
         if !runsHere, let adapter = windowAdapters.removeValue(forKey: window.id) {
@@ -115,6 +117,7 @@ extension ExtensionManager {
     }
 
     private func windowBecameMain(_ nsWindow: NSWindow?) {
+        followSiteCookieSource()
         guard let nsWindow, let controller = extensionController, let bm = browserManagerRef else { return }
         guard let window = bm.windowRegistry?.allWindows.first(where: { $0.window === nsWindow }) else {
             // A mini window: its page becomes the active tab of the window hosting it.

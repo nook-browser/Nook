@@ -48,6 +48,8 @@ final class ExtensionCompatBridge {
         var events: Set<String> = []
         /// The background's own port, as against a popup's or a page's.
         var isBackground = false
+        /// Its first message was a subscription, so it is an event port for good.
+        var subscribed = false
         init(_ port: WKWebExtension.MessagePort) { self.port = port }
     }
     /// Open event ports by context identifier: the background, and any page with a listener.
@@ -57,6 +59,25 @@ final class ExtensionCompatBridge {
     private var queued: [String: [(event: String, message: [String: Any], at: Date)]] = [:]
     /// Contexts the app has described. One it has not is treated as holding the channel alone.
     private var known: Set<String> = []
+    /// Why a context loaded, which WebKit cannot tell: it fires `runtime.onInstalled` with reason "install" for every load
+    /// after its controller's first five seconds, an enable among them (measured). The shim asks before it hands
+    /// the extension that event. Remove when WebKit tells an enable and a start from an install.
+    enum Load {
+        case install, launch, enable
+        /// Over an installed version, which may be the same one.
+        case update(from: String)
+
+        /// What the shim is told.
+        var answer: [String: Any] {
+            switch self {
+            case .install: ["kind": "install"]
+            case .launch: ["kind": "launch"]
+            case .enable: ["kind": "enable"]
+            case .update(let from): ["kind": "update", "previousVersion": from]
+            }
+        }
+    }
+    private var loads: [String: Load] = [:]
     /// Contexts whose `nativeMessaging` permission is Nook's addition and not the extension's own.
     private var ownedChannels: Set<String> = []
     /// Of those, the ones the person later granted `nativeMessaging` at the extension's request.
@@ -65,6 +86,8 @@ final class ExtensionCompatBridge {
     var askForNativeMessaging: ((WKWebExtensionContext, @escaping (Bool) -> Void) -> Void)?
     /// Tells the app the grant changed, so it survives a relaunch.
     var nativeMessagingGrantChanged: ((WKWebExtensionContext, Bool) -> Void)?
+    /// Told after the APIs here when an extension unloads, so that the app lets go of what it holds for it too.
+    var unloaded: ((WKWebExtensionContext) -> Void)?
 
     func register(_ api: ExtensionCompatAPI) { apis[api.name] = api }
 
@@ -82,9 +105,10 @@ final class ExtensionCompatBridge {
 
     /// `ownsChannel`: Nook added `nativeMessaging` to this package for the bridge alone.
     /// `nativeMessagingGranted`: the person granted it since, at the extension's own request.
-    func contextLoaded(_ context: WKWebExtensionContext, ownsChannel: Bool, nativeMessagingGranted: Bool) {
+    func contextLoaded(_ context: WKWebExtensionContext, ownsChannel: Bool, nativeMessagingGranted: Bool, load: Load) {
         let id = context.uniqueIdentifier
         known.insert(id)
+        loads[id] = load
         if ownsChannel { ownedChannels.insert(id) } else { ownedChannels.remove(id) }
         if ownsChannel && nativeMessagingGranted { granted.insert(id) } else { granted.remove(id) }
     }
@@ -96,8 +120,10 @@ final class ExtensionCompatBridge {
         lazy[id] = nil
         queued[id] = nil
         known.remove(id)
+        loads[id] = nil
         ownedChannels.remove(id)
         granted.remove(id)
+        unloaded?(context)
     }
 
     /// True when the only native messaging this extension may do is with the bridge: its
@@ -124,6 +150,9 @@ final class ExtensionCompatBridge {
             // A failure on its way to a callback: only WebKit can set `runtime.lastError`, and it does for this reply.
             let text = String(((request["args"] as? [Any])?.first as? String ?? "").prefix(500))
             return reply(nil, NSError(domain: "NookExtensionCompat", code: 1, userInfo: [NSLocalizedDescriptionKey: text]))
+        }
+        if name == "nook", method == "load" {
+            return reply(["result": loads[context.uniqueIdentifier].map { $0.answer as Any } ?? NSNull()], nil)
         }
         if name == "nook" {
             if let answer = channel(method, context, later: { reply(["result": $0], nil) }) { reply(["result": answer], nil) }
@@ -175,16 +204,22 @@ final class ExtensionCompatBridge {
 
     // MARK: - Events
 
-    /// A `connectNative` to `applicationID`. The extension posts `{subscribe: [event names], lazy}`,
-    /// `lazy` from a background that may be put to sleep; Nook posts `{event, args}`.
+    /// A `connectNative` to `applicationID`. Its first message says which kind of port it is: for events
+    /// the extension posts `{subscribe: [event names], lazy}`, `lazy` from a background that may be put to
+    /// sleep, and Nook posts `{event, args}`; `{socket: {url, protocols}}` is a WebSocket of the worker's.
     func connect(_ port: WKWebExtension.MessagePort, for context: WKWebExtensionContext) {
         let id = context.uniqueIdentifier
         let listener = Listener(port)
         listeners[id, default: []].append(listener)
         port.messageHandler = { [weak self, weak context, weak listener] message, _ in
             MainActor.assumeIsolated {
-                guard let self, let context, let listener, let body = message as? [String: Any],
-                      let names = body["subscribe"] as? [String] else { return }
+                guard let self, let context, let listener, let body = message as? [String: Any] else { return }
+                if !listener.subscribed, let request = body["socket"] {
+                    self.listeners[id]?.removeAll { $0 === listener }
+                    return self.socket(listener.port, request, for: context)
+                }
+                guard let names = body["subscribe"] as? [String] else { return }
+                listener.subscribed = true
                 listener.events = Set(names)
                 listener.isBackground = body["lazy"] as? Bool == true
                 if listener.isBackground { self.lazy[id] = listener.events }
@@ -199,6 +234,18 @@ final class ExtensionCompatBridge {
                 if let context { self.apis.values.forEach { $0.listenersChanged(context) } }
             }
         }
+    }
+
+    /// Hands a socket's port to `ExtensionCompatWebSocket`, which holds it while the socket lives.
+    private func socket(_ port: WKWebExtension.MessagePort, _ request: Any, for context: WKWebExtensionContext) {
+        guard let sockets = apis[ExtensionCompatWebSocket.apiName] as? ExtensionCompatWebSocket else { return port.disconnect() }
+        let socket = sockets.open(request, for: context, post: { port.sendMessage($0) { _ in } }, end: { last in
+            guard let last else { return port.disconnect() }
+            // The last message first: a port that goes before it arrives reads as a dropped connection.
+            port.sendMessage(last) { _ in port.disconnect() }
+        })
+        port.messageHandler = { [weak socket] message, _ in MainActor.assumeIsolated { socket?.receive(message) } }
+        port.disconnectHandler = { [weak socket] _ in MainActor.assumeIsolated { socket?.portGone() } }
     }
 
     /// True while a page of the extension listens, or its background did when it last ran.

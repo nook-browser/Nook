@@ -540,11 +540,16 @@ public class DownloadManager: NSObject {
             return nil
         }
         Self.setQuarantineAttribute(on: destination)
+        return listCompletedFile(destination, size: Int64(data.count), originalURL: originalURL, from: window, origin: origin)
+    }
 
+    /// Lists a file already written, such as an extension's download, as a finished download.
+    @discardableResult
+    func listCompletedFile(_ destination: URL, size: Int64, originalURL: URL, from window: NSWindow?, origin: DownloadOrigin) -> Download {
         let saved = Download(download: nil, originalURL: originalURL, suggestedFilename: destination.lastPathComponent, origin: origin)
         saved.destinationURL = destination
-        saved.fileSize = Int64(data.count)
-        saved.downloadedBytes = Int64(data.count)
+        saved.fileSize = size
+        saved.downloadedBytes = size
         saved.progress = 1
         saved.sourceWindow = window
         saved.launchPoint = window?.mouseLocationOutsideOfEventStream

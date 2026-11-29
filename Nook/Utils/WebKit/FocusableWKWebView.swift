@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 
 // Simple subclass to ensure clicking a webview focuses its tab in the app state
 @MainActor
-final class FocusableWKWebView: WKWebView, SessionWebView {
+final class FocusableWKWebView: WKWebView, SessionWebView, KeyboardHolder {
     weak var owningSession: PageSession?
     var contextMenuBridge: WebContextMenuBridge?
     nonisolated private static let imageContentTypes: [UTType] = [
@@ -29,6 +29,8 @@ final class FocusableWKWebView: WKWebView, SessionWebView {
     override func mouseDown(with event: NSEvent) {
         // Store Option key state for Peek functionality
         owningSession?.isOptionKeyDown = event.modifierFlags.contains(.option)
+        // A debugger client's click selects no tab, takes no first responder and drags no window.
+        if isDriverInput(event) { return super.mouseDown(with: event) }
 
         owningSession?.activate()
         // Ensure this webview becomes first responder so it can receive menu events
@@ -93,6 +95,7 @@ final class FocusableWKWebView: WKWebView, SessionWebView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        if isDriverInput(event) { return super.rightMouseDown(with: event) }
         owningSession?.activate()
         // Ensure this webview becomes first responder so willOpenMenu gets called
         if window?.firstResponder != self {
@@ -101,8 +104,18 @@ final class FocusableWKWebView: WKWebView, SessionWebView {
         super.rightMouseDown(with: event)
     }
 
+    /// DebuggerProtocol hands a driven page its events directly, so AppKit is dispatching another one.
+    private func isDriverInput(_ event: NSEvent) -> Bool {
+        event !== NSApp.currentEvent && owningSession.map { DrivenPagePanel.isDriven($0.itemID) } == true
+    }
+
     /// Never while hidden under the person's page as the agent's: it would take their typing.
     override var acceptsFirstResponder: Bool { !(superview is AgentPageHostView || superview is LookupReaderHostView) }
+
+    /// A page's own `focus()` takes no keyboard from a side panel.
+    override func becomeFirstResponder() -> Bool {
+        ExtensionSidePanelHost.shared.keyboard.mayBecomeFirstResponder(self) && super.becomeFirstResponder()
+    }
 
     // A page under the error page takes no keys: Space would start a video nobody can see.
     override func keyDown(with event: NSEvent) {
@@ -126,10 +139,12 @@ final class FocusableWKWebView: WKWebView, SessionWebView {
     }
 
     /// The agent's page leaving a window (the person left the Agent space) goes back under
-    /// their page, once the compositor has finished moving views.
+    /// their page, and a driven page to its panel, once the compositor has finished moving views.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window == nil, let session = owningSession, session.isAgentPage, !session.isQuiet else { return }
+        guard window == nil else { return }
+        DrivenPagePanel.viewLeftWindow(self)
+        guard let session = owningSession, session.isAgentPage, !session.isQuiet else { return }
         DispatchQueue.main.async { [weak session] in
             guard let session else { return }
             session.controller?.onAgentPage?(session)

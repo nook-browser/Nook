@@ -10,8 +10,8 @@ import NookWeb
 
 /// Unloads pages no window shows: idle timeout, loaded-page budget, memory pressure and app
 /// backgrounding, per the tab management mode. Visible panes, audible media, picture-in-picture,
-/// capture, pinned tabs and favorites are exempt. A hidden page gives up its back/forward page
-/// cache first, pinned or not.
+/// capture, pages a debugger drives, pinned tabs and favorites are exempt. A hidden page gives up
+/// its back/forward page cache first, pinned or not.
 @MainActor
 class TabCompositorManager: ObservableObject {
     private static let log = Logger(
@@ -195,7 +195,8 @@ class TabCompositorManager: ObservableObject {
     /// Shared eligibility for automatic eviction and bulk hidden-page unloading. A user
     /// unloading one page deliberately bypasses this policy.
     func canUnloadInactive(_ session: PageSession) -> Bool {
-        guard let tabs, !session.isUnloaded, !tabs.isOnScreen(session.itemID) else { return false }
+        guard let tabs, !session.isUnloaded, !tabs.isOnScreen(session.itemID),
+              !DrivenPagePanel.isDriven(session.itemID) else { return false }
         // A silent video nobody can see is not a reason to keep a page: news sites loop muted
         // clips forever. Audible media and picture-in-picture are.
         if session.hasPiPActive || session.hasPlayingAudio || session.hasAudioContent {

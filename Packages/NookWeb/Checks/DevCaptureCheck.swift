@@ -3,21 +3,299 @@
 //  DevCaptureCheck.swift
 //  Nook
 //
-//  Ring buffers, cursors, batch parsing and the per-frame rate cap behind the DevPanel and DevMCP.
+//  Ring buffers, cursors, batch parsing and the per-frame rate cap behind the DevPanel and DevMCP,
+//  what `onEntry` hears for chrome.debugger, and the capture a debugger client forces on one view.
 //
 //    swiftc -parse-as-library Packages/NookWeb/Sources/NookWeb/DevTools/DevLog.swift \
 //           Packages/NookWeb/Sources/NookWeb/DevTools/DevEntries.swift \
 //           Packages/NookWeb/Sources/NookWeb/DevTools/DevCapture.swift \
 //           Packages/NookWeb/Sources/NookWeb/DevTools/DevPick.swift \
 //           Packages/NookWeb/Sources/NookWeb/DevTools/DevPerf.swift \
+//           Packages/NookWeb/Sources/NookWeb/DevTools/DevCaptureScript.swift \
+//           Packages/NookWeb/Sources/NookWeb/DevTools/DevPickerScript.swift \
+//           Packages/NookBlocker/Sources/NookBlocker/WKUserScript+NookOwned.swift \
 //           Packages/NookWeb/Checks/DevCaptureCheck.swift -o /tmp/devcapture && /tmp/devcapture
 //
 
-import Foundation
+import AppKit
+import WebKit
 
 @main
 struct DevCaptureCheck {
-    @MainActor static func main() {
+    @MainActor static func main() async {
+        buffersAndParsing()
+        onEntryFires()
+        noBodiesWithoutDeveloperMode()
+        await forcedCaptureWithoutDeveloperMode()
+        await forcedCaptureReadsNoBodies()
+        await captureSurvivesHandlerReAdded()
+        await firstEventIsPrompt()
+        await nextLineWaitsOnlyTheRest()
+        await burstIsStillBatched()
+        print("DevCaptureCheck passed")
+        exit(0)
+    }
+
+    /// `onEntry` hears each console line as logged, repeats included, and each request when it starts and when it
+    /// ends or fails; a Resource Timing row is started and done at once. A body, or a message past the rate cap, is
+    /// not heard.
+    @MainActor static func onEntryFires() {
+        let capture = DevCapture(now: { 0 })
+        var heard: [String] = []
+        capture.onEntry = { entry in
+            switch entry {
+            case .console(let line):
+                heard.append("console \(line.level) \(line.message) \(line.location ?? "-")")
+            case .network(let request, let started):
+                heard.append("\(started ? "start" : "change") \(request.key ?? "-") \(request.state.rawValue) \(request.status ?? 0)")
+            }
+        }
+        capture.ingest([
+            ["k": "c", "level": "log", "msg": "hi"],
+            ["k": "c", "level": "log", "msg": "hi"],
+            ["k": "c", "level": "uncaught", "msg": "boom", "at": "https://a.test/app.js:3"],
+            ["k": "n", "id": "f1", "phase": "start", "kind": "fetch", "method": "POST", "url": "https://a.test/api"],
+            ["k": "n", "id": "f1", "phase": "end", "status": 201],
+            ["k": "n", "id": "f1", "phase": "body", "resB": "{}"],
+            ["k": "n", "id": "x1", "phase": "start", "kind": "xhr", "method": "GET", "url": "https://a.test/b"],
+            ["k": "n", "id": "x1", "phase": "fail", "err": "Network error"],
+            ["k": "n", "id": "r1", "phase": "res", "kind": "script", "url": "https://cdn.test/a.js", "status": 200],
+            ["k": "p", "t": "fcp", "time": 300],
+        ], frameURL: nil)
+        precondition(heard == [
+            "console log hi -", "console log hi -", "console uncaught boom https://a.test/app.js:3",
+            "start f1 pending 0", "change f1 done 201",
+            "start x1 pending 0", "change x1 failed 0",
+            "start r1 done 200",
+        ], "\(heard)")
+        precondition(capture.console.items.first?.repeatCount == 2, "the panel still folds repeats")
+
+        heard = []
+        capture.ingest((0..<250).map { ["k": "c", "level": "log", "msg": "x\($0)"] as [String: Any] }, frameURL: nil)
+        precondition(heard.count == DevCapture.perFrameLimit - 10, "only admitted messages are heard: \(heard.count)")
+    }
+
+    /// Bodies are kept only while Developer Mode is on: once it is off, the bodies a page's script still posts (a document
+    /// loaded with them while a debugger client keeps the capture) are dropped, and the rest of each request is kept.
+    @MainActor static func noBodiesWithoutDeveloperMode() {
+        let capture = DevCapture(now: { 0 })
+        func post(_ id: String) {
+            capture.ingest([
+                ["k": "n", "id": id, "phase": "start", "kind": "fetch", "method": "POST", "url": "https://a.test/\(id)", "reqB": "sent"],
+                ["k": "n", "id": id, "phase": "end", "status": 200, "resB": "answer"],
+                ["k": "n", "id": id, "phase": "body", "resB": "streamed"],
+            ], frameURL: nil)
+        }
+        post("on")
+        capture.keepsBodies = false
+        post("off")
+        let on = capture.network.items.first { $0.key == "on" }, off = capture.network.items.first { $0.key == "off" }
+        precondition(on?.requestBody == "sent" && on?.responseBody == "streamed", "with Developer Mode on: \(String(describing: on))")
+        precondition(off?.state == .done && off?.status == 200 && off?.method == "POST", "the request itself: \(String(describing: off))")
+        precondition(off?.requestBody == nil && off?.responseBody == nil,
+                     "kept with Developer Mode off: \(String(describing: off?.requestBody)) \(String(describing: off?.responseBody))")
+    }
+
+    /// Developer Mode puts the capture script in the shared configuration. A debugger client forces it on one view
+    /// instead, and on the document that view already shows; forced off, no capture script is left for the next one.
+    @MainActor static func forcedCaptureWithoutDeveloperMode() async {
+        _ = NSApplication.shared
+        let capture = DevCapture()
+        var lines: [String] = []
+        capture.onEntry = { if case .console(let line) = $0 { lines.append(line.message) } }
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let feed = Feed(capture)
+        view.configuration.userContentController.add(feed, name: DevCaptureScript.handlerName)
+        let loaded = Loaded()
+        view.navigationDelegate = loaded
+        func hasScript() -> Bool {
+            view.configuration.userContentController.userScripts.contains { $0.source.hasPrefix(DevCaptureScript.marker) }
+        }
+        func wait(for line: String, seconds: TimeInterval = 3) async -> Bool {
+            let deadline = Date() + seconds
+            while !lines.contains(line), Date() < deadline { try? await Task.sleep(for: .milliseconds(50)) }
+            return lines.contains(line)
+        }
+
+        await loaded.load("<p>loaded before the client came</p>", in: view)
+        _ = try? await view.evaluateJavaScript("console.log('unforced'); 1")
+        let unforced = await wait(for: "unforced", seconds: 1)
+        precondition(!hasScript() && !unforced, "nothing captures before it is forced")
+
+        DevCaptureScript.setForced(true, in: view)
+        precondition(hasScript())
+        _ = try? await view.evaluateJavaScript("console.log('current'); 1")
+        let current = await wait(for: "current")
+        precondition(current, "the document shown already is captured")
+        await loaded.load("<script>console.log('next')</script>", in: view)
+        let next = await wait(for: "next")
+        precondition(next, "the next document is captured")
+        // Forcing twice installs once.
+        DevCaptureScript.setForced(true, in: view)
+        precondition(view.configuration.userContentController.userScripts.filter { $0.source.hasPrefix(DevCaptureScript.marker) }.count == 1)
+
+        DevCaptureScript.setForced(false, in: view)
+        precondition(!hasScript(), "no capture script stays once the client is gone")
+        await loaded.load("<script>console.log('after')</script>", in: view)
+        let after = await wait(for: "after", seconds: 1)
+        precondition(!after, "the next document is not captured")
+    }
+
+    /// A debugger client's capture reads no bodies, Developer Mode's does: the same fetch has none in the one and its body
+    /// in the other, and Developer Mode turned on while a client is attached brings bodies to the next document.
+    @MainActor static func forcedCaptureReadsNoBodies() async {
+        _ = NSApplication.shared
+        let capture = DevCapture()
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let controller = view.configuration.userContentController
+        let feed = Feed(capture)
+        controller.add(feed, name: DevCaptureScript.handlerName)
+        let loaded = Loaded()
+        view.navigationDelegate = loaded
+        // The row once the fetch has ended, and a body had time to follow in a later batch.
+        func fetched(_ text: String) async -> DevNetworkEntry? {
+            await loaded.load("<script>fetch('data:text/plain,\(text)').then(r => r.text())</script>", in: view)
+            let deadline = Date() + 3
+            while Date() < deadline, capture.network.items.last(where: { $0.url.hasSuffix(text) })?.state != .done {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            try? await Task.sleep(for: .milliseconds(600))
+            return capture.network.items.last { $0.url.hasSuffix(text) && $0.state == .done }
+        }
+        DevCaptureScript.setForced(true, in: view)
+        let quiet = await fetched("quiet")
+        precondition(quiet != nil && quiet?.responseBody == nil, "a client's capture: \(String(describing: quiet?.responseBody))")
+        // What Developer Mode turned on does.
+        DevCaptureScript.setInstalled(true, in: controller)
+        precondition(controller.userScripts.filter { $0.source.hasPrefix(DevCaptureScript.marker) }.count == 1, "one capture script")
+        let shown = await fetched("shown")
+        precondition(shown?.responseBody == "shown", "Developer Mode's capture: \(String(describing: shown?.responseBody))")
+    }
+
+    /// A page Developer Mode captures already, or one a client detached from, still has the script when a client
+    /// attaches: PageSession then registers its handler anew, and the page's lines must reach that one.
+    @MainActor static func captureSurvivesHandlerReAdded() async {
+        let capture = DevCapture()
+        var lines: [String] = []
+        capture.onEntry = { if case .console(let line) = $0 { lines.append(line.message) } }
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let controller = view.configuration.userContentController
+        let feed = Feed(capture)
+        controller.add(feed, name: DevCaptureScript.handlerName)
+        DevCaptureScript.setInstalled(true, in: controller)
+        let loaded = Loaded()
+        view.navigationDelegate = loaded
+        await loaded.load("<p>captured from the start</p>", in: view)
+        func logged(_ line: String, seconds: TimeInterval = 3) async -> Bool {
+            _ = try? await view.evaluateJavaScript("console.log('\(line)'); 1")
+            let deadline = Date() + seconds
+            while !lines.contains(line), Date() < deadline { try? await Task.sleep(for: .milliseconds(50)) }
+            return lines.contains(line)
+        }
+        let before = await logged("before")
+        precondition(before, "Developer Mode's capture works")
+
+        // What attachDevCaptureHandler does, then the forced capture.
+        controller.removeScriptMessageHandler(forName: DevCaptureScript.handlerName)
+        controller.add(feed, name: DevCaptureScript.handlerName)
+        DevCaptureScript.setForced(true, in: view)
+        let after = await logged("after")
+        precondition(after, "the page's lines reach the handler registered anew")
+
+        // Detached (handler gone), then attached again in the same document.
+        controller.removeScriptMessageHandler(forName: DevCaptureScript.handlerName)
+        let gone = await logged("gone", seconds: 1)
+        precondition(!gone)
+        controller.add(feed, name: DevCaptureScript.handlerName)
+        DevCaptureScript.setForced(true, in: view)
+        let again = await logged("again")
+        precondition(again, "a client attaching again hears the same document")
+    }
+
+    /// A page capturing into `capture` through `feed`, as PageSession hosts it.
+    @MainActor static func capturing() async -> (WKWebView, DevCapture, Feed) {
+        let capture = DevCapture()
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let feed = Feed(capture)
+        view.configuration.userContentController.add(feed, name: DevCaptureScript.handlerName)
+        DevCaptureScript.setInstalled(true, in: view.configuration.userContentController)
+        let loaded = Loaded()
+        view.navigationDelegate = loaded
+        await loaded.load("<p>captured</p>", in: view)
+        return (view, capture, feed)
+    }
+
+    /// The first line after a quiet spell is posted at once, not on the batch timer: measured, a debugger client's
+    /// `read_console_messages` right after a `console.log` found nothing. From the log to `onEntry`, median of 20.
+    @MainActor static func firstEventIsPrompt() async {
+        let (view, capture, _) = await capturing()
+        var heard: [String: Date] = [:]
+        capture.onEntry = { if case .console(let line) = $0, heard[line.message] == nil { heard[line.message] = Date() } }
+        var took: [Double] = []
+        for i in 0..<20 {
+            try? await Task.sleep(for: .seconds(1))
+            let line = "prompt \(i)", sent = Date()
+            _ = try? await view.evaluateJavaScript("console.log('\(line)'); 1")
+            while heard[line] == nil, Date() < sent + 2 { try? await Task.sleep(for: .milliseconds(1)) }
+            took.append((heard[line] ?? sent + 2).timeIntervalSince(sent) * 1000)
+        }
+        let sorted = took.sorted(), median = (sorted[9] + sorted[10]) / 2
+        print("console.log after a quiet second to onEntry, ms: \(took.map { Int($0.rounded()) }), median \(Int(median.rounded()))")
+        precondition(median <= 50, "the first line after a quiet second took \(median) ms (median of 20)")
+    }
+
+    /// A line logged 150 ms after one that was posted at once waits only for the rest of those 250 ms: it arrives about
+    /// 100 ms after it was logged, where waiting a whole 250 ms made it about 250 ms. Median of 5, from the gap between
+    /// the two arrivals.
+    @MainActor static func nextLineWaitsOnlyTheRest() async {
+        let (view, capture, _) = await capturing()
+        var heard: [String: Date] = [:]
+        capture.onEntry = { if case .console(let line) = $0, heard[line.message] == nil { heard[line.message] = Date() } }
+        var late: [Double] = []
+        for i in 0..<5 {
+            try? await Task.sleep(for: .seconds(1))
+            let first = "posted \(i)", next = "next \(i)", sent = Date()
+            _ = try? await view.evaluateJavaScript("console.log('\(first)'); setTimeout(() => console.log('\(next)'), 150); 1")
+            while heard[next] == nil, Date() < sent + 2 { try? await Task.sleep(for: .milliseconds(1)) }
+            late.append(((heard[next] ?? sent + 2).timeIntervalSince(heard[first] ?? sent)) * 1000 - 150)
+        }
+        let median = late.sorted()[2]
+        print("a line 150 ms after a post, from its log to onEntry, ms: \(late.map { Int($0.rounded()) }), median \(Int(median.rounded()))")
+        precondition(median < 200, "a line 150 ms after a post arrived \(median) ms after it was logged (median of 5)")
+    }
+
+    /// Lines that follow within the batch window still go together: a loop of 200 in one or two posts, a line every 5 ms
+    /// in a handful, and none lost.
+    @MainActor static func burstIsStillBatched() async {
+        let (view, _, feed) = await capturing()
+        func arrived(_ count: Int) async -> Bool {
+            let deadline = Date() + 3
+            while feed.lines < count, Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
+            try? await Task.sleep(for: .milliseconds(300))
+            return feed.lines == count
+        }
+        try? await Task.sleep(for: .seconds(1))
+        feed.posts = 0
+        _ = try? await view.evaluateJavaScript("for (let i = 0; i < 200; i++) console.log('burst ' + i); 1")
+        let burst = await arrived(200)
+        precondition(burst && feed.lost == 0 && feed.posts <= 2, "200 lines: \(feed.lines) in \(feed.posts) posts, \(feed.lost) lost")
+        try? await Task.sleep(for: .seconds(1))
+        feed.posts = 0
+        feed.lines = 0
+        // From here: a hidden page's own interval timers are throttled to a few a second (measured).
+        let streamed = Date()
+        for i in 0..<120 {
+            _ = try? await view.evaluateJavaScript("console.log('tick \(i)'); 1")
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        // One post at once, then one per 250 ms while the lines keep coming: a loaded machine streams them more slowly.
+        let batches = Int(Date().timeIntervalSince(streamed) / 0.25) + 2
+        let ticks = await arrived(120)
+        precondition(ticks && feed.lost == 0 && feed.posts <= batches,
+                     "a line every 5 ms: \(feed.lines) lines in \(feed.posts) posts, \(batches) at most")
+    }
+
+    @MainActor static func buffersAndParsing() {
         // Ring buffer: oldest go first, the drop is counted, ids stay stable.
         var log = DevLog<DevConsoleEntry>(capacity: 3)
         for i in 0..<5 { log.append(DevConsoleEntry(level: "log", message: "m\(i)")) }
@@ -167,7 +445,38 @@ struct DevCaptureCheck {
         precondition(capture.blocked.items.isEmpty && capture.pageRules == nil && capture.perf.isEmpty)
         precondition(capture.console.items.isEmpty && capture.network.items.isEmpty)
         precondition(capture.errorCount == 0 && capture.droppedMessages == 0)
+    }
+}
 
-        print("DevCaptureCheck passed")
+/// The page's capture handler, as PageSession registers it: batches go to the capture.
+@MainActor
+final class Feed: NSObject, WKScriptMessageHandler {
+    let capture: DevCapture
+    /// Batches posted, the console lines in them, and the count of lines the script's queue refused.
+    var posts = 0, lines = 0, lost = 0
+    init(_ capture: DevCapture) { self.capture = capture }
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        let batch = message.body as? [[String: Any]] ?? []
+        posts += 1
+        lines += batch.filter { $0["k"] as? String == "c" }.count
+        lost += batch.compactMap { $0["k"] as? String == "d" ? $0["n"] as? Int : nil }.reduce(0, +)
+        capture.ingest(message.body, frameURL: nil)
+    }
+}
+
+@MainActor
+final class Loaded: NSObject, WKNavigationDelegate {
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func load(_ html: String, in web: WKWebView) async {
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            web.loadHTMLString(html, baseURL: URL(string: "https://example.test/"))
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        continuation?.resume()
+        continuation = nil
     }
 }

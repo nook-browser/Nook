@@ -3,6 +3,8 @@
 # NookTabsCore package tests, the Rust crate tests and the node scripts.
 #   scripts/run-checks.sh [name ...]   only the checks whose name contains one of the words
 #   NOOK_CHECKS_LOCAL=1                also run the checks that cannot run unattended
+#   NOOK_CHECKS_KEYBOARD=1             also run the cases that take this Mac's keyboard for a few seconds
+#                                      (DebuggerProtocolCheck's key-window and native-menu cases)
 #   NOOK_CHECKS_JOBS=n                 parallel compiles (default: one per core)
 # Each Swift check's command comes from the swiftc line in its header comment; only the output
 # path is rewritten, and the compiles run in parallel before the checks run one at a time.

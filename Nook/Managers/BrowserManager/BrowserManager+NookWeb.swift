@@ -28,9 +28,10 @@ extension BrowserManager: WebViewProvider {
         webViewCoordinator?.getAllWebViews(for: itemID) ?? []
     }
 
-    /// Every unload comes through here, so a sidebar showing the page lets go of it first.
+    /// Every unload comes through here, so a sidebar showing the page, or a debugger driving it, lets go of it first.
     func releaseWebViews(for session: PageSession) {
         exitSidebarPiP(showing: session.itemID)
+        releaseDrivenPage(session)
         webViewCoordinator?.removeAllWebViews(for: session)
     }
 
@@ -148,8 +149,10 @@ extension BrowserManager: TabEventObserver {
     }
 
     func tabClosed(itemID: UUID) {
+        authenticationManager.unseenExtensionTabs.remove(itemID)
         lookupManager.tabClosed(itemID)
         ExtensionSetRegistry.shared.loadedManagers.forEach { $0.notifyTabClosed(itemID: itemID) }
+        ExtensionSidePanelHost.shared.tabClosed(itemID)
         exitSidebarPiP(showing: itemID)
     }
 
@@ -158,6 +161,7 @@ extension BrowserManager: TabEventObserver {
         for manager in ExtensionSetRegistry.shared.loadedManagers {
             manager.notifyTabMoved(itemID: itemID, from: oldIndex, in: oldWindow, pinnedChanged: pinnedChanged)
         }
+        ExtensionSidePanelHost.shared.tabMoved(itemID)
     }
 
     func tabPropertiesChanged(_ session: PageSession, properties: WKWebExtension.TabChangedProperties) {
@@ -291,7 +295,7 @@ extension BrowserManager: AlertPresenter {
     ) {
         let alert = pageDialog(
             host: host, fallbackTitle: "JavaScript Alert", message: message, suppressible: onSuppress != nil)
-        guard let window = webView.window else { return completion() }
+        guard webView.canShowDialogs, let window = webView.window else { return completion() }
         alert.beginSheetModal(for: window) { _ in
             if alert.suppressionButton?.state == .on { onSuppress?() }
             completion()
@@ -305,7 +309,7 @@ extension BrowserManager: AlertPresenter {
         let alert = pageDialog(
             host: host, fallbackTitle: "JavaScript Confirm", message: message, suppressible: onSuppress != nil)
         alert.addButton(withTitle: "Cancel")
-        guard let window = webView.window else { return completion(false) }
+        guard webView.canShowDialogs, let window = webView.window else { return completion(false) }
         alert.beginSheetModal(for: window) {
             if alert.suppressionButton?.state == .on { onSuppress?() }
             completion($0 == .alertFirstButtonReturn)
@@ -321,7 +325,7 @@ extension BrowserManager: AlertPresenter {
         alert.informativeText = detail
         alert.addButton(withTitle: allowTitle)
         alert.addButton(withTitle: denyTitle)
-        guard let window = webView.window else { return completion(false) }
+        guard webView.canShowDialogs, let window = webView.window else { return completion(false) }
         alert.beginSheetModal(for: window) { completion($0 == .alertFirstButtonReturn) }
     }
 
@@ -335,7 +339,7 @@ extension BrowserManager: AlertPresenter {
         let textField = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
         textField.stringValue = defaultText ?? ""
         alert.accessoryView = textField
-        guard let window = webView.window else { return completion(nil) }
+        guard webView.canShowDialogs, let window = webView.window else { return completion(nil) }
         alert.beginSheetModal(for: window) {
             if alert.suppressionButton?.state == .on { onSuppress?() }
             completion($0 == .alertFirstButtonReturn ? textField.stringValue : nil)
@@ -346,6 +350,7 @@ extension BrowserManager: AlertPresenter {
         allowsMultipleSelection: Bool, allowsDirectories: Bool, over webView: WKWebView,
         completion: @escaping ([URL]?) -> Void
     ) {
+        guard webView.canShowDialogs else { return completion(nil) }
         let openPanel = NSOpenPanel()
         openPanel.allowsMultipleSelection = allowsMultipleSelection
         openPanel.canChooseDirectories = allowsDirectories
@@ -354,6 +359,8 @@ extension BrowserManager: AlertPresenter {
         openPanel.title = "Choose File"
         openPanel.prompt = "Choose"
         DispatchQueue.main.async {
+            // Asked again: the view may have moved to a driven page's panel since.
+            guard webView.canShowDialogs else { return completion(nil) }
             let finish: (NSApplication.ModalResponse) -> Void = { response in
                 completion(response == .OK ? openPanel.urls : nil)
             }

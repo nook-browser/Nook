@@ -118,7 +118,8 @@ struct ExtensionLibraryView: View {
                         isPinned: settings.pinnedExtensionIDs.contains(ext.id),
                         browserManager: browserManager,
                         windowState: windowState,
-                        settings: settings
+                        settings: settings,
+                        onDismiss: onDismiss
                     )
                 }
                 Button(action: openWebStore) {
@@ -360,6 +361,7 @@ private struct ExtensionGridItem: View {
     let browserManager: BrowserManager
     let windowState: BrowserWindowState
     let settings: NookSettingsService
+    let onDismiss: () -> Void
 
     @State private var isHovering = false
     @State private var badgeText: String?
@@ -437,7 +439,8 @@ private struct ExtensionGridItem: View {
         }
 
         let adapter = ExtensionSetRegistry.shared.manager(for: windowState).actionAdapter(in: windowState)
-        ExtensionSetRegistry.shared.manager(for: windowState).performAction(ctx, for: adapter)
+        // A popup stays with the menu, as before; a side panel or the extension alone leaves the page in view.
+        if !ExtensionSetRegistry.shared.manager(for: windowState).performAction(ctx, for: adapter) { onDismiss() }
     }
 
     private func refreshBadge() {

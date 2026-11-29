@@ -127,10 +127,11 @@ final class ExtensionSetRegistry {
     }
 
     /// A window that now shows a space in another set leaves the old set's view of windows and
-    /// joins the new one's.
+    /// joins the new one's; the old set's side panels for the whole window close.
     func windowSpaceChanged(_ window: BrowserWindowState) {
         closeStrayTabs()
         for manager in loadedManagers { manager.windowSetMayHaveChanged(window) }
+        ExtensionSidePanelHost.shared.windowSetMayHaveChanged(window)
         _ = manager(for: window).windowAdapter(for: window)
     }
 

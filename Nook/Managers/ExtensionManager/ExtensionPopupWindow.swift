@@ -48,6 +48,7 @@ final class ExtensionPopupWindow: NSObject, WKWebExtensionWindow, NSWindowDelega
 
         webView.isInspectable = true
         let delegate = PopupUIDelegate(webView: webView)
+        delegate.extensionName = title
         uiDelegate = delegate
         webView.uiDelegate = delegate
         PopupClipboardHandler.install(on: webView, retainedBy: .shared)
@@ -126,6 +127,9 @@ final class ExtensionPopupWindow: NSObject, WKWebExtensionWindow, NSWindowDelega
 /// `url(for:)` has to answer from the moment the load starts.
 final class ExtensionPopupTab: NSObject, WKWebExtensionTab {
     private unowned let popup: ExtensionPopupWindow
+    /// Tells the debugger's probe WebKit asked about this tab, by an id that names no page.
+    var sawTab: ((UUID, WKWebExtensionContext) -> Void)?
+    private let probeID = UUID()
 
     init(popup: ExtensionPopupWindow) {
         self.popup = popup
@@ -143,6 +147,11 @@ final class ExtensionPopupTab: NSObject, WKWebExtensionTab {
     func isPrivate(for extensionContext: WKWebExtensionContext) -> Bool { false }
 
     func isSelected(for extensionContext: WKWebExtensionContext) -> Bool { true }
+
+    func zoomFactor(for extensionContext: WKWebExtensionContext) -> Double {
+        sawTab?(probeID, extensionContext)
+        return Double(popup.webView.pageZoom)
+    }
 
     func close(for extensionContext: WKWebExtensionContext, completionHandler: @escaping (Error?) -> Void) {
         popup.window.performClose(nil)

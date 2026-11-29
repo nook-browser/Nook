@@ -44,11 +44,18 @@ public final class PageSession: NSObject, Identifiable {
     @ObservationIgnored public internal(set) weak var detachedWindow: BrowserWindowState?
     /// The tab whose page opened this popup, so a guarded one passes its guard on when the popup becomes a tab.
     @ObservationIgnored var popupOpenerID: UUID?
+    /// Another page opened this one (`window.open`), so while it is blank it has that page's origin.
+    public var hasOpener: Bool { isPopupHost || popupOpenerID != nil }
     /// Runs when the page calls `window.close()`, so Peek or the mini window can close.
     @ObservationIgnored public var onClose: (() -> Void)?
     /// Asked about each main-frame address before it loads. True ends the navigation there:
     /// an extension's sign-in flow stops at its redirect address, which is never loaded.
     @ObservationIgnored public var navigationInterceptor: ((URL) -> Bool)?
+    /// Asked first about each JavaScript alert, confirm and prompt. True takes the dialog: the browser shows
+    /// nothing, and `respond` answers the page. A debugger client takes them so.
+    @ObservationIgnored public var interceptDialog: ((PageDialog) -> Bool)?
+    /// Runs when the page's WebContent process ended and Nook gives up starting it again.
+    @ObservationIgnored public var onProcessGone: (() -> Void)?
     public var isDetached: Bool { detachedProfile != nil }
     /// A background reader page for Look It Up: quiet in every way an agent page is, and it
     /// opens no popup and starts no download.
@@ -64,6 +71,9 @@ public final class PageSession: NSObject, Identifiable {
 
     /// Last committed URL (or the URL being loaded when nothing has committed yet).
     public var url: URL
+    /// The address of the document the primary view shows, from its main-frame commit; nil until one commits,
+    /// while the view shows its initial empty document. Never an address still loading, as `url` can be.
+    @ObservationIgnored public internal(set) var committedURL: URL?
     public var title: String
     public var favicon: SwiftUI.Image
     /// A page the ad blocker stopped from loading. The blocked-page card shows while it is set.
@@ -282,8 +292,10 @@ public final class PageSession: NSObject, Identifiable {
 
     public var isUnloaded: Bool { primaryWebView == nil }
 
-    /// Console and network log while Developer Mode is on; nil otherwise.
+    /// Console and network log while Developer Mode is on or capture is forced; nil otherwise.
     public internal(set) var devCapture: DevCapture?
+    /// A debugger client wants the console and network log whatever Developer Mode says.
+    @ObservationIgnored var captureForced = false
 
     /// The existing web view. Never creates one.
     public var webView: WKWebView? { primaryWebView }
@@ -534,6 +546,7 @@ public final class PageSession: NSObject, Identifiable {
         coordinator?.releaseWebViews(for: self)
         if let primary, !primaryIsPooled { cleanupClone(primary) }
         primaryWebView = nil
+        committedURL = nil
         // WebKit only supplies the original popup navigation. A replacement view must load the
         // saved URL through the normal setup path.
         isPopupHost = false

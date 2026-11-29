@@ -157,7 +157,8 @@ extension ExtensionManager {
             guard wasLoaded, let self, let entity = self.fetchEntity(id: legacyID),
                   let webExtension = try? await WKWebExtension(resourceBaseURL: package) else { return }
             do {
-                try self.registerContext(for: entity, webExtension: webExtension)
+                // The copy that ran before comes back: nothing was installed.
+                try self.registerContext(for: entity, webExtension: webExtension, load: .enable)
             } catch {
                 Self.logger.error("Failed to load extension '\(entity.name, privacy: .public)': \(error.localizedDescription, privacy: .public)")
             }

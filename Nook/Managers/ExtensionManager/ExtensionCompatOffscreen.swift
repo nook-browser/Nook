@@ -16,17 +16,35 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
     let permission: String? = "offscreen"
 
     /// WebKit delivers runtime messages only to pages it knows: the background, popups and tabs.
-    /// The document is a tab in no window, announced to its own extension and to no other.
-    private final class HiddenTab: NSObject, WKWebExtensionTab {
+    /// The document is a tab in no window, announced to its own extension and to no other. A side panel is one too.
+    final class HiddenTab: NSObject, WKWebExtensionTab {
         weak var view: WKWebView?
         let owner: String
-        init(view: WKWebView, owner: String) { self.view = view; self.owner = owner }
+        /// Names no page, so the debugger's probe never takes this tab for another.
+        let id = UUID()
+        let sawTab: (UUID, WKWebExtensionContext) -> Void
+        /// The offscreen document's tab reports itself pinned, a side panel's does not: the shim tells the two apart by
+        /// `sender.tab.pinned`, which comes with each message and port. The shim removes a windowless
+        /// sender's tab in the extension's pages and worker; the marker still shows in `tabs.get` of the tab's id, which
+        /// answers it pinned, and in a content script's `sender.tab`, which the shim leaves as WebKit gives it.
+        let isOffscreenDocument: Bool
+        init(view: WKWebView, owner: String, isOffscreenDocument: Bool = false, sawTab: @escaping (UUID, WKWebExtensionContext) -> Void) {
+            self.view = view
+            self.owner = owner
+            self.isOffscreenDocument = isOffscreenDocument
+            self.sawTab = sawTab
+        }
         private func mine(_ context: WKWebExtensionContext) -> WKWebView? { context.uniqueIdentifier == owner ? view : nil }
         func webView(for context: WKWebExtensionContext) -> WKWebView? { mine(context) }
         func window(for context: WKWebExtensionContext) -> (any WKWebExtensionWindow)? { nil }
         func url(for context: WKWebExtensionContext) -> URL? { mine(context)?.url }
         func isLoadingComplete(for context: WKWebExtensionContext) -> Bool { view?.isLoading == false }
         func isSelected(for context: WKWebExtensionContext) -> Bool { false }
+        func isPinned(for context: WKWebExtensionContext) -> Bool { isOffscreenDocument }
+        func zoomFactor(for context: WKWebExtensionContext) -> Double {
+            sawTab(id, context)
+            return Double(view?.pageZoom ?? 1)
+        }
     }
 
     @MainActor
@@ -38,10 +56,10 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
         let id = UUID().uuidString
         /// Answers `createDocument` once the page has loaded or failed.
         var loaded: ((Result<Any?, ExtensionCompatError>) -> Void)?
-        init(view: WKWebView, url: URL, context: WKWebExtensionContext) {
+        init(view: WKWebView, url: URL, context: WKWebExtensionContext, sawTab: @escaping (UUID, WKWebExtensionContext) -> Void) {
             self.view = view
             self.url = url
-            self.tab = HiddenTab(view: view, owner: context.uniqueIdentifier)
+            self.tab = HiddenTab(view: view, owner: context.uniqueIdentifier, isOffscreenDocument: true, sawTab: sawTab)
             self.context = context
         }
     }
@@ -52,6 +70,8 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
 
     /// The package's compatibility shim, which the document runs first as every other context does.
     var shimSource: ((WKWebExtensionContext) -> String?)?
+    /// Told when WebKit asks a document's tab its zoom: the debugger's probe must hear of every tab.
+    var sawTab: ((UUID, WKWebExtensionContext) -> Void)?
 
     /// The live document's view, for the harness and for diagnostics.
     func view(for context: WKWebExtensionContext) -> WKWebView? { documents[context.uniqueIdentifier]?.view }
@@ -114,11 +134,14 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
         }
         // AUDIO_PLAYBACK is a reason to have one of these, and nobody can click in it.
         configuration.mediaTypesRequiringUserActionForPlayback = []
+        // WebKit suspends a page in no window by default, and the document's timers stopped (measured). This copy's
+        // preferences are its own: the extension's other pages keep WebKit's policy.
+        configuration.preferences.inactiveSchedulingPolicy = .none
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 1024, height: 768), configuration: configuration)
         view.navigationDelegate = self
         view.uiDelegate = self
         view.isInspectable = true
-        let document = Document(view: view, url: url, context: context)
+        let document = Document(view: view, url: url, context: context) { [weak self] in self?.sawTab?($0, $1) }
         document.loaded = reply
         documents[id] = document
         // The context's own call, where the controller's would tell every extension of the tab.
@@ -178,6 +201,11 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
         decisionHandler(url.scheme == document.url.scheme && url.host == document.url.host ? .allow : .cancel)
     }
 
+    /// The document's web process ended: it is closed as `closeDocument` closes it, so the extension can make it again.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        closeDocument(of: webView)
+    }
+
     // MARK: - WKUIDelegate
 
     /// A page nobody can see does not get the camera or the microphone.
@@ -189,6 +217,10 @@ final class ExtensionCompatOffscreen: NSObject, ExtensionCompatAPI, WKNavigation
 
     /// `window.close()` in the document closes it, as in Chrome.
     func webViewDidClose(_ webView: WKWebView) {
+        closeDocument(of: webView)
+    }
+
+    private func closeDocument(of webView: WKWebView) {
         guard let key = documents.first(where: { $0.value.view === webView })?.key,
               let document = documents.removeValue(forKey: key) else { return }
         close(document)

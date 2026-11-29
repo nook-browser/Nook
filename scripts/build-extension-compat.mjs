@@ -35,6 +35,9 @@ const BRIDGED = {
     management: { permission: 'management', extra: [] },
     identity: { permission: 'identity', extra: [] },
     sidePanel: { permission: 'sidePanel', extra: ['close', 'getLayout'] },
+    debugger: { permission: 'debugger', extra: [] },
+    tabGroups: { permission: 'tabGroups', extra: [] },
+    downloads: { permission: 'downloads', extra: [] },
 };
 // Events Nook fires in a namespace WebKit has, each with the permission it needs.
 const BRIDGED_EVENTS = {
@@ -63,7 +66,8 @@ function block(name) {
         const line = lines[i];
         if (line.startsWith('declare namespace') || line === '}') { break; }
         const opened = /^  export namespace ([\w.]+) \{/.exec(line);
-        if (opened) { ns = found[opened[1]] = { functions: new Set(), events: new Set(), enums: {}, settings: {} }; continue; }
+        // A name that is a reserved word carries an underscore, as `_debugger`.
+        if (opened) { ns = found[opened[1].replace(/^_/, '')] = { functions: new Set(), events: new Set(), enums: {}, settings: {} }; continue; }
         if (line === '  }') { ns = null; continue; }
         const member = ns && /^    export (function|const|type) ([A-Za-z_$][\w$]*)/.exec(line);
         if (!member) { continue; }
@@ -155,6 +159,11 @@ expect(tables.bridged.notifications.functions.includes('create') && tables.bridg
 expect(tables.bridged.management.functions.includes('getAll') && tables.bridged.management.events.includes('onDisabled'), 'management');
 expect(tables.bridged.identity.functions.includes('launchWebAuthFlow') && tables.bridged.identity.functions.includes('getRedirectURL'), 'identity');
 expect(tables.bridged.sidePanel.functions.includes('setPanelBehavior') && tables.bridged.sidePanel.functions.includes('open'), 'sidePanel');
+expect(tables.bridged.debugger.functions.includes('sendCommand') && tables.bridged.debugger.events.includes('onDetach'), 'debugger');
+expect(tables.bridged.tabGroups.functions.includes('update') && tables.bridged.tabGroups.events.includes('onUpdated') &&
+       tables.bridged.tabGroups.enums.Color?.ORANGE === 'orange', 'tabGroups');
+expect(tables.bridged.downloads.functions.includes('download') && tables.bridged.downloads.functions.includes('search') &&
+       tables.bridged.downloads.events.includes('onChanged') && tables.bridged.downloads.enums.State?.COMPLETE === 'complete', 'downloads');
 for (const event of Object.keys(BRIDGED_EVENTS)) { expect(tables.events.includes(event), event); }
 for (const token of ['__NOOK_TABLES__', '__NOOK_IDENTITY__', '__NOOK_OWNS_CHANNEL__', '__NOOK_BACKGROUND_SHIM__', "'__NOOK_EMPTY_SCRIPTS__'", '__CHROME_MAJOR__', '__FIREFOX_MAJOR__']) {
     expect(shim.includes(token), `${token} in the template`);

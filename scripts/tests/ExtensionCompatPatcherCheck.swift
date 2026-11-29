@@ -218,12 +218,48 @@ struct ExtensionCompatPatcherCheck {
         precondition(ExtensionCompatPatcher.addedPermissions(packageAt: declaredRoot).isEmpty)
         precondition(read(declaredRoot, "nook_compat.js") == "owns:false as:chrome")
 
-        // No API the bridge answers, no channel.
+        // No API the bridge answers and no service worker, no channel: a background page keeps WebKit's own WebSocket.
         var plain: [String: Any] = ["permissions": ["storage", "tabs"]]
         let plainRoot = try package("plain", ["readme.txt": ""])
         precondition(!patch(&plain, plainRoot, shim: channelShim))
         precondition(plain["permissions"] as? [String] == ["storage", "tabs"])
         precondition(read(plainRoot, "nook_compat.js") == "owns:false as:chrome")
+        var paged: [String: Any] = ["background": ["page": "bg.html"], "permissions": ["storage"]]
+        let pagedRoot = try package("paged", ["bg.html": "<html><head></head><body></body></html>"])
+        _ = patch(&paged, pagedRoot, shim: channelShim)
+        precondition(paged["permissions"] as? [String] == ["storage"] && ExtensionCompatPatcher.addedPermissions(packageAt: pagedRoot).isEmpty)
+        precondition(read(pagedRoot, "nook_compat.js") == "owns:false as:chrome")
+
+        // A service worker gets the channel whatever it declares: its WebSocket rides on it. The name stays
+        // Nook's, so the consent sheet lists what the package asked for and nothing more.
+        var worker: [String: Any] = ["background": ["service_worker": "sw.js"], "permissions": ["storage"]]
+        let workerRoot = try package("worker", ["sw.js": "self.x = 1;"])
+        precondition(patch(&worker, workerRoot, shim: channelShim))
+        precondition(worker["permissions"] as? [String] == ["storage", "nativeMessaging"], "\(worker["permissions"] ?? "none")")
+        precondition(ExtensionCompatPatcher.addedPermissions(packageAt: workerRoot) == ["nativeMessaging"])
+        precondition(read(workerRoot, "nook_compat.js") == "owns:true as:chrome")
+        precondition(Set(worker["permissions"] as? [String] ?? []).subtracting(ExtensionCompatPatcher.addedPermissions(packageAt: workerRoot)) == ["storage"])
+        precondition(!patch(&worker, workerRoot, shim: channelShim))
+        // A worker named beside background scripts or a page: WebKit runs those instead, and no worker's WebSocket needs
+        // the channel.
+        for (name, extra, files) in [("worker-scripts", ["scripts": ["bg.js"]], ["bg.js": "self.x = 1;"]),
+                                     ("worker-page", ["page": "bg.html"], ["bg.html": "<html><head></head><body></body></html>"])] {
+            var both: [String: Any] = ["background": ["service_worker": "sw.js"].merging(extra) { a, _ in a }, "permissions": ["storage"]]
+            let bothRoot = try package(name, files.merging(["sw.js": "self.x = 1;"]) { a, _ in a })
+            _ = patch(&both, bothRoot, shim: channelShim)
+            precondition(both["permissions"] as? [String] == ["storage"], "\(name): \(both["permissions"] ?? "none")")
+            precondition(ExtensionCompatPatcher.addedPermissions(packageAt: bothRoot).isEmpty, name)
+        }
+        // One with no permissions at all, and a worker that asked for nativeMessaging itself, which keeps it as its own.
+        var bareWorker: [String: Any] = ["background": ["service_worker": "sw.js"]]
+        let bareWorkerRoot = try package("bare-worker", ["sw.js": "self.x = 1;"])
+        precondition(patch(&bareWorker, bareWorkerRoot, shim: channelShim))
+        precondition(bareWorker["permissions"] as? [String] == ["nativeMessaging"] && ExtensionCompatPatcher.addedPermissions(packageAt: bareWorkerRoot) == ["nativeMessaging"])
+        var ownWorker: [String: Any] = ["background": ["service_worker": "sw.js"], "permissions": ["nativeMessaging"]]
+        let ownWorkerRoot = try package("own-worker", ["sw.js": "self.x = 1;"])
+        _ = patch(&ownWorker, ownWorkerRoot, shim: channelShim)
+        precondition(ownWorker["permissions"] as? [String] == ["nativeMessaging"] && ExtensionCompatPatcher.addedPermissions(packageAt: ownWorkerRoot).isEmpty)
+        precondition(read(ownWorkerRoot, "nook_compat.js") == "owns:false as:chrome")
 
         // What the consent sheet lists is what the package requests, less `addedPermissions`. A package
         // gets no say in that: the record it ships under Nook's file name is gone before anything reads it.
@@ -294,7 +330,8 @@ struct ExtensionCompatPatcherCheck {
         let plantedRoot = try package("planted", ["sw.js": "importScripts('/real.js');", "real.js": "var a = 1;", "nook_compat.json": "{\"emptyScripts\":[\"real.js\"]}"])
         precondition(patch(&planted, plantedRoot, shim: listShim))
         precondition(ExtensionCompatPatcher.emptyScripts(packageAt: plantedRoot).isEmpty)
-        precondition(read(plantedRoot, "nook_compat.js") == "empty:\"[]\" owns:false")
+        // A worker gets the channel, for its WebSocket.
+        precondition(read(plantedRoot, "nook_compat.js") == "empty:\"[]\" owns:true")
         var none: [String: Any] = ["name": "none"]
         let noneRoot = try package("none", ["a.js": "1"])
         precondition(!patch(&none, noneRoot, shim: listShim))
@@ -328,6 +365,58 @@ struct ExtensionCompatPatcherCheck {
         precondition(ExtensionCompatPatcher.isBitwarden(manifest: ["name": "__MSG_extName__"], extensionId: "nngceckbapebfimnlniiiahkandclblb", knownIDs: ids))
         precondition(!ExtensionCompatPatcher.isBitwarden(manifest: ["name": "__MSG_extName__", "short_name": "Other"], extensionId: "x", knownIDs: ids))
 
+        extensionPagePatternsStripped()
         print("ExtensionCompatPatcherCheck passed")
+    }
+
+    /// extensionPagePatternsStripped: no package keeps a pattern for extension pages, of either scheme
+    /// WebKit's patterns take for them, in a content script or a host permission of either manifest version; a content
+    /// script left with no pattern goes, and the list with it when none is left; nothing else changes, and a second run
+    /// changes nothing.
+    static func extensionPagePatternsStripped() {
+        typealias P = ExtensionCompatPatcher
+        precondition(P.namesExtensionPages("chrome-extension://*/*") && P.namesExtensionPages("CHROME-EXTENSION://abc/frame.html"))
+        precondition(P.namesExtensionPages("webkit-extension://*/*") && P.namesExtensionPages("Webkit-Extension://abc/page.html"))
+        precondition(!P.namesExtensionPages("<all_urls>") && !P.namesExtensionPages("*://*/*") && !P.namesExtensionPages("https://chrome-extension.example/*")
+                     && !P.namesExtensionPages("https://webkit-extension.example/*") && !P.namesExtensionPages("file:///webkit-extension:/*"))
+        var manifest: [String: Any] = [
+            "manifest_version": 3, "name": "Probe",
+            "host_permissions": ["https://example.com/*", "chrome-extension://*/*"],
+            "optional_host_permissions": ["Chrome-Extension://abc/*"],
+            "content_scripts": [
+                ["matches": ["chrome-extension://*/*"], "js": ["a.js"], "world": "MAIN"],
+                ["matches": ["https://example.com/*", "chrome-extension://*/frame.html"], "js": ["b.js"], "all_frames": true],
+                ["matches": ["<all_urls>"], "js": ["c.js"]],
+            ],
+        ]
+        precondition(P.stripExtensionPagePatterns(&manifest))
+        precondition(manifest["host_permissions"] as? [String] == ["https://example.com/*"])
+        precondition((manifest["optional_host_permissions"] as? [String])?.isEmpty == true)
+        let scripts = manifest["content_scripts"] as? [[String: Any]] ?? []
+        precondition(scripts.count == 2, "\(scripts)")
+        precondition(scripts[0]["matches"] as? [String] == ["https://example.com/*"] && scripts[0]["js"] as? [String] == ["b.js"]
+                     && scripts[0]["all_frames"] as? Bool == true)
+        precondition(scripts[1]["matches"] as? [String] == ["<all_urls>"])
+        precondition(!P.stripExtensionPagePatterns(&manifest), "a second run changed the manifest")
+        // MV2 keeps host patterns among its permissions.
+        var mv2: [String: Any] = ["manifest_version": 2, "permissions": ["tabs", "chrome-extension://*/*", "<all_urls>"],
+                                  "optional_permissions": ["chrome-extension://abc/*", "bookmarks"]]
+        precondition(P.stripExtensionPagePatterns(&mv2))
+        precondition(mv2["permissions"] as? [String] == ["tabs", "<all_urls>"] && mv2["optional_permissions"] as? [String] == ["bookmarks"])
+        var clean: [String: Any] = ["manifest_version": 3, "host_permissions": ["https://example.com/*"]]
+        precondition(!P.stripExtensionPagePatterns(&clean))
+        // WebKit's own scheme for extension pages, with nothing else in the manifest's scripts: WebKit warns about an
+        // empty list, so none is left.
+        var webkit: [String: Any] = [
+            "manifest_version": 3, "host_permissions": ["https://example.org/*", "webkit-extension://*/*"],
+            "content_scripts": [["matches": ["webkit-extension://*/*"], "js": ["a.js"]], ["matches": ["webkit-extension://*/*"], "js": ["b.js"], "world": "MAIN"]],
+        ]
+        precondition(P.stripExtensionPagePatterns(&webkit))
+        precondition(webkit["content_scripts"] == nil, "\(webkit["content_scripts"] ?? "")")
+        precondition(webkit["host_permissions"] as? [String] == ["https://example.org/*"])
+        precondition(!P.stripExtensionPagePatterns(&webkit), "a second run changed the manifest")
+        // A package's own empty list is the package's.
+        var empty: [String: Any] = ["manifest_version": 3, "content_scripts": [[String: Any]]()]
+        precondition(!P.stripExtensionPagePatterns(&empty) && (empty["content_scripts"] as? [Any])?.isEmpty == true)
     }
 }

@@ -19,6 +19,13 @@ import NookWeb
 final class SidebarRenameState {
     static let shared = SidebarRenameState()
     var itemID: UUID?
+    /// A rename field holds the keyboard.
+    @ObservationIgnored var fieldFocused = false
+}
+
+/// Whether a sidebar rename field holds the keyboard, for code outside the package.
+public enum SidebarRename {
+    @MainActor public static var holdsKeyboard: Bool { SidebarRenameState.shared.itemID != nil && SidebarRenameState.shared.fieldFocused }
 }
 
 extension TabsController {
