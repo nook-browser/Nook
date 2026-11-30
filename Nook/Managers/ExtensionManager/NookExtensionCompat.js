@@ -26,7 +26,9 @@
     try { return root.extension.getBackgroundPage() === g.window; } catch (e) { return false; }
   }
 
-  // Replaces event.addListener so each listener runs through `through(listener, arguments)`.
+  // Replaces event.addListener so each listener runs through `through(listener, arguments, live)`, where live() is
+  // false once the listener was removed. Answers a function that calls the listeners with an event the shim reports
+  // itself, as given to this layer, past `through`, and answers what each returned.
   function rewire(event, through) {
     if (!event || typeof event.addListener !== 'function') return;
     keep.push(event);
@@ -34,7 +36,8 @@
     function index(f) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === f) return i; return -1; }
     event.addListener = function (f) {
       if (typeof f !== 'function' || index(f) >= 0) return undefined;
-      var wrapped = function () { return through.call(this, f, Array.prototype.slice.call(arguments)); };
+      var live = function () { return index(f) >= 0; };
+      var wrapped = function () { return through.call(this, f, Array.prototype.slice.call(arguments), live); };
       pairs.push([f, wrapped]);
       return add.apply(event, [wrapped].concat(Array.prototype.slice.call(arguments, 1)));
     };
@@ -42,6 +45,7 @@
     event.hasListener = function (f) { return index(f) >= 0; };
     // The shim's own listeners are not the extension's.
     event.hasListeners = function () { return pairs.some(function (p) { return !p[0].nookLink; }); };
+    return function (args) { return pairs.slice().map(function (p) { try { return p[0].apply(null, args); } catch (e) { console.error(e); } }); };
   }
 
   // An event nothing in WebKit ever fires. Listeners register and stay silent.
@@ -299,6 +303,216 @@
     };
   }
 
+  // WebKit fires runtime.onInstalled with reason "install" for every load after its controller's first five seconds: an
+  // extension enabled again, or the extensions of a set that wakes when a window of its profile opens (measured).
+  // Such an event waits until Nook says what the load was. For an install it reaches the extension's listeners; for an
+  // update to the same version it is the update Chrome reports, from the version that ran before; for a set that started
+  // it is onStartup, which WebKit then never fires; for an enable it is nothing, as in Chrome. Without an answer it goes as
+  // WebKit gave it. Any other reason is a version change WebKit saw, and goes at once. Remove when WebKit tells an enable
+  // and a start from an install.
+  var LOAD_WAIT = 10000, loadKind = null, installEvents = [];
+  function askLoad() {
+    if (!loadKind) loadKind = new Promise(function (done) {
+      native('nook', 'load').then(done, function () { done(null); });
+      setTimeout(function () { done(null); }, LOAD_WAIT);
+    });
+    return loadKind;
+  }
+  function installed(root) {
+    var runtime = root.runtime, event = runtime.onInstalled;
+    if (!send || !event || typeof event.addListener !== 'function' || installEvents.indexOf(event) >= 0) return;
+    installEvents.push(event);
+    // 'deliver', 'start', 'drop', or the details of the update to deliver instead.
+    function verdict(details) {
+      if (!details || details.reason !== 'install') return Promise.resolve('deliver');
+      return askLoad().then(function (load) {
+        var kind = load && load.kind;
+        if (kind === 'launch') return 'start';
+        if (kind === 'enable') return 'drop';
+        if (kind !== 'update') return 'deliver';
+        var from = load.previousVersion;
+        if (typeof from !== 'string') try { from = runtime.getManifest().version; } catch (e) { from = undefined; }
+        return Object.assign({}, details, { reason: 'update', previousVersion: from });
+      });
+    }
+    var started = rewire(runtime.onStartup, function (f, args) { return f.apply(this, args); });
+    // The shim's own listener, so that the event reaches this realm when the extension listens for onStartup alone.
+    event.addListener(function (details) { verdict(details).then(function (v) { if (v === 'start' && started) started([]); }); });
+    rewire(event, function (f, args, live) {
+      var self = this;
+      if (!args[0] || args[0].reason !== 'install') return f.apply(self, args);
+      verdict(args[0]).then(function (v) {
+        if (!live() || v === 'start' || v === 'drop') return;
+        f.apply(self, v === 'deliver' ? args : [v].concat(args.slice(1)));
+      });
+    });
+  }
+
+  // A page listed in externally_connectable messages the extension through Nook's bridge content script, so WebKit
+  // delivers it on runtime.onMessage. Chrome delivers it on onMessageExternal, where Claude 1.0.109 listens (measured:
+  // claude.ai's ping reached runtime.onMessage, nothing answered it, and the page got undefined). The bridge wraps what
+  // the page sent. Any content script of the extension can send that shape, and many forward what a page posts, so it
+  // is a page's message only from an address the bridge runs on: a context hands it to its own onMessageExternal
+  // listeners, with a web page's sender, and a context with none gives its onMessage listeners the message as the bridge
+  // stamped it before. From any other address it is the content script's own message, delivered as sent.
+  var EXTERNAL = '__nookExternalMessage', BRIDGE_SCRIPT = 'nook_bridge.js', outside = [], inside = [], routed = null, listedAt = [];
+  // The sender's own address, not its tab's: the bridge runs in every frame of a listed page.
+  function wrapped(m, sender) {
+    var url = sender && sender.url;
+    return !!m && typeof m === 'object' && m[EXTERNAL] === 1 && typeof url === 'string' &&
+      listedAt.some(function (pattern) { return matchesPattern(pattern, url); });
+  }
+  // Chrome's match pattern: scheme, host with an optional leading `*.`, an optional port, then path and query as a glob.
+  // A pattern it cannot read matches nothing.
+  var MATCH = /^(\*|https?|wss?|ftp|file):\/\/(\*|(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*|\[[0-9a-f:.]+\])?(?::(\*|\d+))?(\/.*)$/i;
+  var DEFAULT_PORT = { 'http:': '80', 'https:': '443', 'ws:': '80', 'wss:': '443', 'ftp:': '21' };
+  function matchesPattern(pattern, href) {
+    var u, p = MATCH.exec(String(pattern));
+    try { u = new URL(href); } catch (e) { return false; }
+    if (pattern === '<all_urls>') return /^(https?|wss?|ftp|file):$/.test(u.protocol);
+    if (!p) return false;
+    var scheme = p[1].toLowerCase(), host = (p[2] || '').toLowerCase(), wild = host.indexOf('*.') === 0;
+    if (scheme === '*' ? !/^https?:$/.test(u.protocol) : u.protocol !== scheme + ':') return false;
+    // Only a file address has no host.
+    if (!host !== (scheme === 'file')) return false;
+    var base = wild ? host.slice(2) : host;
+    if (host && host !== '*' && u.hostname !== base && !(wild && u.hostname.slice(-base.length - 1) === '.' + base)) return false;
+    if (p[3] !== undefined && p[3] !== '*' && p[3] !== (u.port || DEFAULT_PORT[u.protocol])) return false;
+    var glob = p[4].split('*').map(function (part) { return part.replace(/[\\^$.+?()[\]{}|]/g, '\\$&'); }).join('.*');
+    return new RegExp('^' + glob + '$').test(u.pathname + u.search);
+  }
+  function heard() { return outside.some(function (o) { return o.event.hasListeners(); }); }
+  // Chrome's sender for a web page: no extension id, and the page's origin.
+  function pageSender(s) {
+    var out = {};
+    ['tab', 'frameId', 'documentId', 'url', 'origin'].forEach(function (k) { if (s && s[k] !== undefined) out[k] = s[k]; });
+    if (out.origin === undefined && typeof out.url === 'string') { try { out.origin = new URL(out.url).origin; } catch (e) {} }
+    return out;
+  }
+  // The shim's onMessage listener for the page's message. It is there only while the context has an onMessageExternal
+  // listener: a page of the extension that listens for nothing keeps WebKit's refusal of a message nobody hears.
+  function route(m, sender, reply) {
+    if (!wrapped(m, sender) || !heard()) return undefined;
+    var answered = false, open = false, from = pageSender(sender);
+    function respond(value) { if (answered) return; answered = true; try { reply(value); } catch (e) {} }
+    outside.forEach(function (o) {
+      o.fire([m.message, from, respond]).forEach(function (kept) {
+        if (kept === true) open = true;
+        else if (kept && typeof kept.then === 'function') {
+          open = true;
+          Promise.resolve(kept).then(respond, function (e) { console.error(e); respond(); });
+        }
+      });
+    });
+    // With no answer kept open WebKit answers undefined, once every context of the extension has had the message.
+    return open || undefined;
+  }
+  route.nookLink = true;
+  function follow() {
+    var wants = heard();
+    if (!routed || routed.on === wants) return;
+    routed.on = wants;
+    (wants ? routed.add : routed.remove).call(routed.event, route);
+  }
+  function external(root) {
+    var runtime = root.runtime, onMessage = runtime.onMessage, onExternal = runtime.onMessageExternal;
+    if (!inExtensionOrigin || !onMessage || typeof onMessage.addListener !== 'function') return;
+    // Read before anything changes: a part that stops halfway would leave the wrapper to the extension's listeners.
+    var manifest = runtime.getManifest(), version = manifest.version || null;
+    var bridges = (manifest.content_scripts || []).filter(function (c) { return !!c && Array.isArray(c.js) && c.js.indexOf(BRIDGE_SCRIPT) >= 0; });
+    // Without the bridge no page messages the extension this way.
+    if (!bridges.length) return;
+    // The addresses Nook put the bridge on, which it chose from externally_connectable.
+    listedAt = bridges.reduce(function (all, c) { return all.concat(Array.isArray(c.matches) ? c.matches : []); }, []);
+    keep.push(runtime);
+    // Both names of the namespace may share an event: each event is rewired once.
+    if (onExternal && outside.every(function (o) { return o.event !== onExternal; })) {
+      var fire = rewire(onExternal, function (f, args) { return f.apply(this, args); });
+      if (fire) {
+        outside.push({ event: onExternal, fire: fire });
+        ['addListener', 'removeListener'].forEach(function (name) {
+          var change = onExternal[name];
+          onExternal[name] = function () { var out = change.apply(onExternal, arguments); follow(); return out; };
+        });
+      }
+    }
+    if (inside.indexOf(onMessage) >= 0) return;
+    inside.push(onMessage);
+    // One route per context, added below the layer the extension's listeners get next: WebKit calls a listener under
+    // either name of the namespace for each message.
+    if (!routed) routed = { event: onMessage, add: onMessage.addListener, remove: onMessage.removeListener, on: false };
+    rewire(onMessage, function (f, args) {
+      var m = args[0];
+      if (!wrapped(m, args[1])) return f.apply(this, args);
+      if (heard()) return undefined;
+      m = m.message;
+      // A sender the page supplied must not win: it could pose as one of the extension's own contexts.
+      if (m && typeof m === 'object') {
+        m = Object.assign({}, m, { sender: 'page' });
+        if (version && typeof m.version === 'undefined') m.version = version;
+      }
+      return f.apply(this, [m].concat(args.slice(1)));
+    });
+    follow();
+  }
+
+  // A content script for extension pages, under either scheme WebKit's patterns take for them: Chrome refuses both, and
+  // in Nook such a script runs in another extension's page with that extension's API, a frame host's page included.
+  // Refused here in Chrome's words (read from Chrome for Testing 157, which names
+  // excludeMatches exclude_matches), before WebKit sees it.
+  var EXTENSION_PAGES = /^(chrome|webkit)-extension:/i;
+  function refusedScheme(scripts) {
+    if (!Array.isArray(scripts)) return null;
+    for (var i = 0; i < scripts.length; i++) {
+      var script = scripts[i] || {};
+      var lists = [['matches', script.matches], ['exclude_matches', script.excludeMatches]];
+      for (var j = 0; j < lists.length; j++) {
+        var list = Array.isArray(lists[j][1]) ? lists[j][1] : [];
+        for (var k = 0; k < list.length; k++) {
+          if (EXTENSION_PAGES.test(String(list[k]))) {
+            return "Script with ID '" + script.id + "' has invalid value for " + lists[j][0] + '[' + k + ']: Invalid scheme.';
+          }
+        }
+      }
+    }
+    return null;
+  }
+  function extensionPages(root) {
+    [[root.scripting, ['registerContentScripts', 'updateContentScripts']], [root.userScripts, ['register', 'update']]].forEach(function (pair) {
+      var api = pair[0];
+      if (!api) return;
+      pair[1].forEach(function (name) {
+        var call = api[name];
+        if (typeof call !== 'function' || call.nookExtensionPages) return;
+        var guarded = function (scripts) {
+          var refused = refusedScheme(scripts);
+          return refused ? settle(root, arguments, Promise.reject(new Error(refused))) : call.apply(this, arguments);
+        };
+        guarded.nookExtensionPages = true;
+        keep.push(api);
+        api[name] = guarded;
+      });
+    });
+    // Nook never grants such a pattern: it is refused as Chrome refuses it (read in Chrome for Testing 157).
+    var permissions = root.permissions;
+    ['contains', 'request', 'remove'].forEach(function (name) {
+      var call = permissions && permissions[name];
+      if (typeof call !== 'function' || call.nookExtensionPages) return;
+      var guarded = function (query) {
+        var origins = query && Array.isArray(query.origins) ? query.origins : [];
+        for (var i = 0; i < origins.length; i++) {
+          if (EXTENSION_PAGES.test(String(origins[i]))) {
+            return settle(root, arguments, Promise.reject(new Error('Invalid value for origin pattern ' + origins[i] + ': Invalid scheme.')));
+          }
+        }
+        return call.apply(this, arguments);
+      };
+      guarded.nookExtensionPages = true;
+      keep.push(permissions);
+      permissions[name] = guarded;
+    });
+  }
+
   // WebKit's address patterns have no port and match every port of a host. Chrome's may name one.
   var PORT = /^([a-z*][a-z0-9+.*-]*:\/\/[^\/:\[]+):(\d+|\*)(?=\/|$)/i;
   function portless(value) {
@@ -413,16 +627,18 @@
       if (typeof original !== 'function') return;
       dnr[name] = function (options, callback) {
         if (!options || !Array.isArray(options.addRules) || !options.addRules.length) return original.apply(dnr, arguments);
-        var rules = options.addRules.slice(), dropped = 0;
+        var rules = options.addRules.slice(), dropped = 0, trimmed = [];
         function attempt(n) {
           var out;
           try { out = Promise.resolve(original.call(dnr, Object.assign({}, options, { addRules: rules }))); } catch (e) { out = Promise.reject(e); }
           return out.catch(function (e) {
             var at = /rule at index (\d+)/.exec(message(e));
             if (!at || !rules.length) throw e;
-            var before = rules.length;
+            var before = rules.length, header = /The header `([^`]+)` is not recognized/.exec(message(e));
+            var kept = header && n < SINGLE_DROPS ? withoutHeader(rules[+at[1]], header[1]) : null;
             // ponytail: one call per bad rule, capped. Past the cap the two kinds WebKit rejects most go at once, then the batch. Checking rules before the call would be exact.
-            if (n < SINGLE_DROPS) rules.splice(+at[1], 1);
+            if (kept) { rules[+at[1]] = kept; trimmed.push({ id: kept.id, header: header[1] }); }
+            else if (n < SINGLE_DROPS) rules.splice(+at[1], 1);
             else if (n === SINGLE_DROPS) rules = rules.filter(function (r) { return !(r.condition && r.condition.regexFilter) && !(r.action && r.action.type === 'modifyHeaders'); });
             else rules = [];
             dropped += before - rules.length;
@@ -430,7 +646,13 @@
           });
         }
         var done = attempt(0).then(function (value) {
-          if (dropped) console.warn('[Nook] declarativeNetRequest.' + name + ': ' + dropped + ' rules left out, WebKit does not support them');
+          // A header taken out of a rule that was dropped later is told as the rule.
+          var named = trimmed.filter(function (t) { return rules.some(function (r) { return r && r.id === t.id; }); })
+            .map(function (t) { return t.header; }).filter(function (h, i, all) { return all.indexOf(h) === i; });
+          var told = [];
+          if (dropped) told.push(dropped + ' rules left out, WebKit does not support them');
+          if (named.length) told.push('headers left out of the rules kept, WebKit does not know them: ' + named.join(', '));
+          if (told.length) console.warn('[Nook] declarativeNetRequest.' + name + ': ' + told.join('; '));
           return value;
         });
         if (typeof callback !== 'function') return done;
@@ -438,6 +660,32 @@
         return undefined;
       };
     });
+  }
+  // WebKit knows few header names and refuses a rule that names another (measured: Claude 1.0.109's
+  // anthropic-client-platform, beside a User-Agent WebKit takes). The rule without that header, or null when no header
+  // would be left, or when the rule never named it.
+  function withoutHeader(rule, name) {
+    var action = rule && rule.action, out = Object.assign({}, action), removed = false;
+    ['requestHeaders', 'responseHeaders'].forEach(function (key) {
+      if (!action || !Array.isArray(action[key])) return;
+      var left = action[key].filter(function (h) { return !(h && String(h.header).toLowerCase() === name.toLowerCase()); });
+      removed = removed || left.length < action[key].length;
+      if (left.length) out[key] = left; else delete out[key];
+    });
+    return removed && (out.requestHeaders || out.responseHeaders) ? Object.assign({}, rule, { action: out }) : null;
+  }
+
+  // WebKit's alarms.create answers nothing. Chrome's answers a promise, which Claude 1.0.109's worker calls .catch on
+  // while it starts: it died there. A callback is called here, once WebKit has made the alarm. WebKit's refusal of a bad
+  // alarm is thrown: it becomes the promise's rejection, or runtime.lastError for the callback.
+  function alarms(root) {
+    var a = root.alarms, create = a && a.create;
+    if (typeof create !== 'function') return;
+    keep.push(a);
+    a.create = function () {
+      var args = Array.prototype.slice.call(arguments), cb = typeof args[args.length - 1] === 'function' ? args.pop() : null;
+      return settle(root, cb ? [cb] : [], new Promise(function (done) { done(create.apply(a, args)); }));
+    };
   }
 
   // Namespaces Nook implements natively, each for an extension whose manifest asks for it. Nook checks the same thing.
@@ -455,35 +703,608 @@
         return o;
       });
     });
+    // Nook hosts the offscreen document and each side panel as a tab in no window.
+    var offscreen = !!(root.offscreen && T.bridged.offscreen);
+    var panels = !!(root.sidePanel && T.bridged.sidePanel && declared.indexOf('sidePanel') >= 0);
+    // Before the per-tab pass of tabGroups below, which would read that tab.
+    if (offscreen || panels) noCurrentTab(root);
     // Chrome answers this one at once, with the address a provider sends the person back to.
     if (root.identity && T.bridged.identity && declared.indexOf('identity') >= 0) {
       root.identity.getRedirectURL = function (path) {
         return 'https://' + root.runtime.id + '.chromiumapp.org/' + String(path === undefined ? '' : path).replace(/^\//, '');
       };
     }
+    // The extension names a tab by WebKit's id, Nook by its own handle: the shim maps one to the other.
+    if (root.debugger && root.tabs && T.bridged.debugger && declared.indexOf('debugger') >= 0) Object.assign(root.debugger, debuggerAPI(root));
+    // Nook keeps the extension's tab groups, and the shim shows them where Chrome does.
+    if (root.tabGroups && root.tabs && T.bridged.tabGroups && declared.indexOf('tabGroups') >= 0) tabGroupsAPI(root);
+    // Nook saves the file; the shim reads a blob the calling page made.
+    if (root.downloads && T.bridged.downloads && declared.indexOf('downloads') >= 0) downloadsAPI(root, T.bridged.downloads);
     Object.keys(T.bridgedEvents).forEach(function (path) {
       if (declared.indexOf(T.bridgedEvents[path]) >= 0) add(root, path, function () { return tabEvent(root, path); });
     });
-    // runtime.getContexts answers for the offscreen document, the one context only Nook knows of.
-    if (root.offscreen && T.bridged.offscreen) {
+    if (offscreen || panels) {
       windowlessTabs(root);
-      workerClients(root);
-      workerLink(root);
-      add(root, 'runtime.getContexts', function () {
-        return function (filter) {
-          var wanted = filter && typeof filter === 'object' ? filter : {};
-          function allows(key, value) { return !Array.isArray(wanted[key]) || wanted[key].indexOf(value) >= 0; }
-          return settle(root, arguments, native('offscreen', 'document').then(function (doc) {
-            if (!doc || wanted.incognito === true) return [];
-            var context = { contextType: 'OFFSCREEN_DOCUMENT', contextId: doc.documentId, documentId: doc.documentId, documentUrl: doc.url,
-                            documentOrigin: doc.url.split('/').slice(0, 3).join('/'), frameId: 0, tabId: -1, windowId: -1, incognito: false };
-            var keys = { contextTypes: 'contextType', contextIds: 'contextId', documentIds: 'documentId', documentUrls: 'documentUrl',
-                         documentOrigins: 'documentOrigin', frameIds: 'frameId', tabIds: 'tabId', windowIds: 'windowId' };
-            return Object.keys(keys).every(function (k) { return allows(k, context[keys[k]]); }) ? [context] : [];
-          }));
-        };
+      if (offscreen) { workerClients(root); workerLink(root); }
+      add(root, 'runtime.getContexts', function () { return getContexts(root, offscreen, panels); });
+    }
+  }
+
+  // runtime.getContexts answers for the contexts only Nook knows of: the offscreen document, and each open side panel,
+  // which the Claude worker finds by its type and the Claude panel by its own address (measured).
+  function getContexts(root, offscreen, panels) {
+    var keys = { contextTypes: 'contextType', contextIds: 'contextId', documentIds: 'documentId', documentUrls: 'documentUrl',
+                 documentOrigins: 'documentOrigin', frameIds: 'frameId', tabIds: 'tabId', windowIds: 'windowId' };
+    function context(type, doc) {
+      return { contextType: type, contextId: doc.documentId, documentId: doc.documentId, documentUrl: doc.url,
+               documentOrigin: doc.url.split('/').slice(0, 3).join('/'), frameId: 0, tabId: -1, windowId: -1, incognito: false };
+    }
+    return function (filter) {
+      var wanted = filter && typeof filter === 'object' ? filter : {};
+      function allows(key, value) { return !Array.isArray(wanted[key]) || wanted[key].indexOf(value) >= 0; }
+      // Nook is asked only for the kinds the filter can keep: the Claude worker asks for its panels on every toolbar click.
+      function asks(declared, type) { return declared && allows('contextTypes', type); }
+      var found = Promise.all([asks(offscreen, 'OFFSCREEN_DOCUMENT') ? native('offscreen', 'document') : null,
+                               asks(panels, 'SIDE_PANEL') ? native('sidePanel', 'contexts') : null]);
+      return settle(root, arguments, found.then(function (docs) {
+        if (wanted.incognito === true) return [];
+        var all = (docs[0] ? [context('OFFSCREEN_DOCUMENT', docs[0])] : [])
+          .concat((docs[1] || []).map(function (doc) { return context('SIDE_PANEL', doc); }));
+        return all.filter(function (c) { return Object.keys(keys).every(function (k) { return allows(k, c[keys[k]]); }); });
+      }));
+    };
+  }
+
+  // Which of Nook's tabs a tab id names, asked of Nook's `api`: between its beginProbe and its endProbe the shim asks
+  // WebKit the tab's zoom, and Nook notes which tab WebKit asked it about. Another realm of the extension probing at the
+  // same moment makes Nook answer none, so a tab that exists is asked again after a short random pause, five times at
+  // most. One probe at a time in this realm, the debugger's and the tab groups' alike: two open at once would each see
+  // both tabs, and answer neither. known() answers what was learnt already, or undefined; end(token, exists) ends the
+  // probe and answers what it learnt, or nothing. Past `patience` ms, when given, an unsettled question counts as one
+  // WebKit could not answer, so that it cannot hold the realm's probes for good.
+  var probing = Promise.resolve();
+  // Nook's probe lifetime: a token older than this answers nothing anyway.
+  var PROBE_LIFETIME = 2000;
+  function probeTab(tabs, tabId, api, known, end, patience) {
+    if (known() !== undefined) return Promise.resolve(known());
+    function once(retries) {
+      if (known() !== undefined) return known();
+      return native(api, 'beginProbe').then(function (token) {
+        var question = Promise.resolve().then(function () { return tabs.getZoom(tabId); }), asked = question;
+        // The timer goes as soon as the question settles: no worker is left with one after every probe.
+        if (patience) asked = new Promise(function (done, fail) {
+          var timer = setTimeout(fail, patience);
+          question.then(function (zoom) { clearTimeout(timer); done(zoom); }, function (e) { clearTimeout(timer); fail(e); });
+        });
+        return asked.then(function () { return true; }, function () { return false; }).then(function (exists) {
+          return end(token, exists).then(function (found) {
+            if (found || !exists || !retries) return found;
+            return new Promise(function (done) { setTimeout(done, 10 + Math.random() * 40); }).then(function () { return once(retries - 1); });
+          });
+        });
       });
     }
+    var answer = probing.then(function () { return once(5); });
+    probing = answer.then(null, function () {});
+    return answer;
+  }
+
+  // chrome.debugger. Nook knows a tab by its handle, which a probe learns. The map stays in this realm's memory and
+  // nowhere else: a wrong one would drive the wrong tab.
+  var debugging = null;
+  function debuggerAPI(root) {
+    if (debugging) return debugging;
+    var tabs = root.tabs, own = g.location.protocol + '//' + g.location.host + '/';
+    var handleOf = {}, tabOf = {}, byTarget = {}, waiting = {};
+
+    // Answers the handle, or null when there is no such tab.
+    function probe(tabId) {
+      return probeTab(tabs, tabId, 'debugger', function () { return handleOf[tabId]; }, function (token, exists) {
+        return native('debugger', 'endProbe', [token]).then(function (handle) {
+          // A tab WebKit could not find was never reported: a handle seen meanwhile is another tab's.
+          if (!handle || !exists) return null;
+          handleOf[tabId] = handle;
+          tabOf[handle] = tabId;
+          return handle;
+        });
+      });
+    }
+    // The tabs a client may name: not the extension's own pages, nor the offscreen document, which sits in no window.
+    function listed(tab) { return !!tab && tab.windowId !== -1 && String(tab.url || '').indexOf(own) !== 0; }
+    // Probes the tabs of `list` it has no handle for, one by one, until each handle of `wanted` has its tab.
+    function locate(wanted, list) {
+      var i = 0;
+      function next() {
+        if (wanted.every(function (h) { return tabOf[h] !== undefined; })) return undefined;
+        while (i < list.length && handleOf[list[i].id] !== undefined) i++;
+        return i < list.length ? probe(list[i++].id).then(next, next) : undefined;
+      }
+      return Promise.resolve(next());
+    }
+    function allTabs() { return Promise.resolve().then(function () { return tabs.query({}); }).then(function (all) { return all.filter(listed); }); }
+
+    // The tab a debuggee names, and the word Chrome's messages use for it.
+    function debuggee(d) {
+      d = d || {};
+      if (d.tabId !== undefined) return { tabId: d.tabId, kind: 'tab', id: d.tabId };
+      if (typeof d.targetId !== 'string') return null;
+      var m = /^nook-tab-(\d+)$/.exec(d.targetId);
+      return { tabId: m ? +m[1] : undefined, kind: 'target', id: d.targetId };
+    }
+    function noTarget(t) { return 'No ' + t.kind + ' with given id ' + t.id + '.'; }
+    // Nook answers with a token where Chrome's message names the tab. Its other refusals are Chrome's text already.
+    function worded(t, text) {
+      if (text === 'alreadyAttached') return 'Another debugger is already attached to the ' + t.kind + ' with id: ' + t.id + '.';
+      if (text === 'notAttached') return 'Debugger is not attached to the ' + t.kind + ' with id: ' + t.id + '.';
+      if (text !== 'noTab') return text;
+      if (t.kind === 'target') return noTarget(t);
+      // Nook refuses a page the extension may not drive. Chrome words that by what the tab shows.
+      return Promise.resolve().then(function () { return tabs.get(t.tabId); }).then(function (tab) {
+        if (!tab) return noTarget(t);
+        var url = tab.url || '';
+        return !url || /^https?:/i.test(url) || url === 'about:blank'
+          ? 'Cannot access contents of the page. Extension manifest must request permission to access the respective host.'
+          : 'Cannot access a chrome:// URL';
+      }, function () { return noTarget(t); });
+    }
+    // Asks Nook `method` about the tab the debuggee names. Resolves with the handle and Nook's answer.
+    function call(d, method, args) {
+      var t = debuggee(d);
+      if (!t) return Promise.reject(new Error('Either tab id or extension id must be specified.'));
+      return (t.tabId === undefined ? Promise.resolve(null) : probe(t.tabId)).then(function (handle) {
+        if (!handle) throw new Error(noTarget(t));
+        return native('debugger', method, [handle].concat(args)).then(function (value) {
+          return { handle: handle, value: value, byTarget: t.kind === 'target' };
+        }, function (e) {
+          return Promise.resolve(worded(t, message(e))).then(function (text) { throw new Error(text); });
+        });
+      });
+    }
+
+    // The debuggee as the client attached with it: Chrome reports a target to a client that named one.
+    function source(handle) {
+      var tabId = tabOf[handle];
+      if (tabId === undefined) return null;
+      return byTarget[handle] ? { targetId: 'nook-tab-' + tabId } : { tabId: tabId };
+    }
+    // Events of one handle reach the listeners in the order Nook sent them, also while the shim looks for the handle's
+    // tab, as after a worker restart: later ones wait behind. A handle no tab answers to is dropped.
+    function deliver(handle, fire) {
+      if (waiting[handle]) return void waiting[handle].push(fire);
+      if (source(handle)) return void fire(source(handle));
+      waiting[handle] = [fire];
+      allTabs().then(function (list) { return locate([handle], list); }).then(null, function () {}).then(function () {
+        var fires = waiting[handle];
+        delete waiting[handle];
+        fires.forEach(function (f) { if (source(handle)) f(source(handle)); });
+      });
+    }
+    // The native event is listened to only while the extension listens, so Nook wakes no worker for nothing.
+    function event(name) {
+      var from = nativeEvent(name), listeners = [];
+      function through(handle) {
+        var rest = Array.prototype.slice.call(arguments, 1);
+        deliver(handle, function (src) {
+          if (name === 'debugger.onDetach') delete byTarget[handle];
+          listeners.slice().forEach(function (f) { try { f.apply(null, [src].concat(rest)); } catch (e) { console.error(e); } });
+        });
+      }
+      return {
+        addListener: function (f) { if (typeof f === 'function' && listeners.indexOf(f) < 0) { listeners.push(f); from.addListener(through); } },
+        removeListener: function (f) { listeners = listeners.filter(function (x) { return x !== f; }); if (!listeners.length) from.removeListener(through); },
+        hasListener: function (f) { return listeners.indexOf(f) >= 0; },
+        hasListeners: function () { return listeners.length > 0; }
+      };
+    }
+
+    return debugging = {
+      attach: function (d, version) {
+        return settle(root, arguments, call(d, 'attach', [version]).then(function (r) {
+          if (r.byTarget) byTarget[r.handle] = true; else delete byTarget[r.handle];
+        }));
+      },
+      detach: function (d) {
+        return settle(root, arguments, call(d, 'detach', []).then(function (r) { delete byTarget[r.handle]; }));
+      },
+      // The params may be left out before a callback.
+      sendCommand: function (d, method, params) {
+        var sent = call(d, 'sendCommand', [method, params && typeof params === 'object' ? params : {}]);
+        return settle(root, arguments, sent.then(function (r) { return r.value; }));
+      },
+      // Nook says which sessions are the extension's own; the shim finds their tabs, from what it knows first.
+      getTargets: function () {
+        return settle(root, arguments, Promise.all([allTabs(), native('debugger', 'attached')]).then(function (found) {
+          var list = found[0], attached = found[1] || [];
+          return locate(attached, list).then(function () {
+            return list.map(function (tab) {
+              var info = { type: 'page', id: 'nook-tab-' + tab.id, tabId: tab.id, url: tab.url || '', title: tab.title || '',
+                           attached: attached.indexOf(handleOf[tab.id]) >= 0 };
+              if (tab.favIconUrl) info.faviconUrl = tab.favIconUrl;
+              return info;
+            });
+          });
+        }));
+      },
+      onEvent: event('debugger.onEvent'),
+      onDetach: event('debugger.onDetach')
+    };
+  }
+
+  // Every tab the extension reads passes here. A call's answer must be exact: each rewrite's `result` changes the tabs
+  // of one answer in place, asking Nook at most once, and a failure fails the call. An event's tab is a snapshot: each
+  // rewrite's `event` changes it from what the context holds already, in the turn WebKit delivers it.
+  var tabRewrites = {}, tabPasses = [];
+  var TAB_EVENTS = ['onCreated', 'onUpdated', 'onActivated', 'onRemoved', 'onReplaced', 'onMoved', 'onAttached', 'onDetached', 'onHighlighted'];
+  function readTabs(list) {
+    var tabs = list.filter(function (t) { return !!t && typeof t === 'object'; });
+    // All at once: one rewrite's wait adds nothing to another's.
+    return Promise.all(Object.keys(tabRewrites).map(function (name) {
+      var rewrite = tabRewrites[name].result;
+      return Promise.resolve().then(function () { return tabs.length && rewrite ? rewrite(tabs) : undefined; });
+    }));
+  }
+  function snapshot(tab) {
+    if (!tab || typeof tab !== 'object') return;
+    Object.keys(tabRewrites).forEach(function (name) { if (tabRewrites[name].event) tabRewrites[name].event(tab); });
+  }
+  // Adds a rewrite, {result, event}, to the pass of root.tabs, and answers that pass: update(args) tells the extension's
+  // tabs.onUpdated listeners of a change the shim learnt itself, and hold() keeps every tab event waiting, in the order
+  // it came, until the function it answers is called. A listener removed meanwhile is not called.
+  function tabPass(root, name, rewrite) {
+    tabRewrites[name] = rewrite;
+    var tabs = root.tabs, windows = root.windows;
+    for (var i = 0; i < tabPasses.length; i++) if (tabPasses[i].tabs === tabs) return tabPasses[i];
+    function asList(value) { return [].concat(value); }
+    function windowTabs(value) { return [].concat(value).reduce(function (all, w) { return all.concat((w && w.tabs) || []); }, []); }
+    keep.push(tabs);
+    ['get', 'getCurrent', 'query', 'create', 'update', 'duplicate'].forEach(function (f) { passing(root, tabs, f, asList); });
+    if (windows) {
+      keep.push(windows);
+      ['get', 'getAll', 'getCurrent', 'getLastFocused', 'create'].forEach(function (f) { passing(root, windows, f, windowTabs); });
+    }
+    var waiting = null, fire = {};
+    function send(job) { if (waiting) waiting.push(job); else job(); }
+    TAB_EVENTS.forEach(function (event) {
+      var at = { onCreated: 0, onUpdated: 2 }[event];
+      fire[event] = rewire(tabs[event], function (f, args, live) {
+        var self = this;
+        if (!waiting) { snapshot(args[at]); return f.apply(self, args); }
+        waiting.push(function () { if (live()) { snapshot(args[at]); f.apply(self, args); } });
+        return undefined;
+      });
+    });
+    var pass = {
+      tabs: tabs,
+      update: function (args) { send(function () { snapshot(args[2]); if (fire.onUpdated) fire.onUpdated(args); }); },
+      hold: function () {
+        waiting = waiting || [];
+        return function () {
+          var jobs = waiting || [];
+          waiting = null;
+          jobs.forEach(function (job) { try { job(); } catch (e) { console.error(e); } });
+        };
+      }
+    };
+    tabPasses.push(pass);
+    return pass;
+  }
+  // Replaces obj[name] so that the tabs of its answer pass first, in the form the caller asked for.
+  function passing(root, obj, name, tabsOf) {
+    var original = obj[name];
+    if (typeof original !== 'function') return;
+    obj[name] = function () {
+      var args = Array.prototype.slice.call(arguments), cb = typeof args[args.length - 1] === 'function' ? args.pop() : null;
+      if (!cb) return Promise.resolve(original.apply(obj, args)).then(function (value) { return readTabs(tabsOf(value)).then(function () { return value; }); });
+      return original.apply(obj, args.concat(function (value) {
+        // runtime.lastError lasts as long as WebKit's callback: a failure goes on at once.
+        if (root.runtime.lastError) return cb.apply(this, arguments);
+        settle(root, [cb], readTabs(tabsOf(value)).then(function () { return value; }));
+      }));
+    };
+  }
+
+  // chrome.tabGroups. Nook draws no groups: it keeps them for the extension, which names tabs and windows by its own
+  // ids, so every context sees the same groups. The shim adds what only WebKit knows, and each tab's groupId.
+  var NO_GROUP = -1, CURRENT_WINDOW = -2, groupedTabs = [];
+  // The extension's grouped tabs, tab id to group, as this context knows them: {of, heard}, or null.
+  var mirror = null;
+  // The tab ids this realm located for Nook, which keeps which of its tabs each one names.
+  var located = {};
+  function locateTab(tabs, tabId) {
+    return probeTab(tabs, tabId, 'tabGroups', function () { return located[tabId]; }, function (token, exists) {
+      // A tab WebKit could not find was never reported: its probe ends without the tab id, and ties nothing.
+      return native('tabGroups', 'endProbe', exists ? [token, tabId] : [token]).then(function (tied) {
+        if (tied) located[tabId] = true;
+        return tied;
+      });
+    }, PROBE_LIFETIME);
+  }
+  function tabGroupsAPI(root) {
+    var tabs = root.tabs, groups = root.tabGroups;
+    groups.TAB_GROUP_ID_NONE = NO_GROUP;
+    // Only WebKit knows which window is the current one.
+    groups.query = function (queryInfo) {
+      var asked = Object.assign({}, queryInfo && typeof queryInfo === 'object' ? queryInfo : {});
+      var ready = asked.windowId !== CURRENT_WINDOW ? Promise.resolve()
+        : Promise.resolve().then(function () { return root.windows.getCurrent(); }).then(function (w) { asked.windowId = w.id; });
+      return settle(root, arguments, ready.then(function () { return native('tabGroups', 'query', [asked]); }));
+    };
+    // The rest belongs to the tabs namespace, which another root may share.
+    if (groupedTabs.indexOf(tabs) >= 0) return;
+    groupedTabs.push(tabs);
+    var get = tabs.get;
+    var pass = tabPass(root, 'groupId', {
+      result: function (list) {
+        return native('tabGroups', 'groupsOf', [list.map(function (t) { return t.id; })]).then(function (ids) {
+          list.forEach(function (t, i) { t.groupId = ids[i]; });
+        });
+      },
+      event: function (tab) { var id = mirror ? mirror.of[tab.id] : undefined; tab.groupId = id === undefined ? NO_GROUP : id; }
+    });
+
+    // These replace the stubs surface() gives a Chrome build. Each tab must exist, and a new group goes to the window
+    // asked for, else to the first tab's.
+    tabs.group = function (options) {
+      var o = options || {}, ids = o.tabIds === undefined ? [] : [].concat(o.tabIds);
+      var made = Promise.all(ids.map(function (id) {
+        return Promise.resolve().then(function () { return get.call(tabs, id); }).then(null, function () { throw new Error('No tab with id: ' + id + '.'); });
+      })).then(function (found) {
+        var props = o.createProperties || {};
+        var request = { tabIds: ids, windowId: props.windowId !== undefined ? props.windowId : found.length ? found[0].windowId : undefined };
+        if (o.groupId != null) request.groupId = o.groupId;
+        return native('tabGroups', 'group', [request]).then(function (groupId) {
+          // Nook marks the group's tabs once it knows which of its tabs they are. Nothing of it holds or fails tabs.group,
+          // and nothing waits on the promise it returns, so a refusal the extension leaves uncaught is reported as such.
+          ids.forEach(function (id) { locateTab(tabs, id).then(null, function () {}); });
+          return groupId;
+        });
+      });
+      return settle(root, arguments, made);
+    };
+    tabs.ungroup = function (tabIds) {
+      return settle(root, arguments, native('tabGroups', 'ungroup', [[].concat(tabIds)]));
+    };
+
+    // WebKit knows no groupId key: the tabs are asked for without it, and kept by the group the pass gave them.
+    var query = tabs.query;
+    tabs.query = function (queryInfo) {
+      if (!queryInfo || typeof queryInfo !== 'object' || !('groupId' in queryInfo)) return query.apply(tabs, arguments);
+      var rest = Object.assign({}, queryInfo), wanted = rest.groupId, args = Array.prototype.slice.call(arguments, 1);
+      delete rest.groupId;
+      function kept(list) { return wanted == null || !Array.isArray(list) ? list : list.filter(function (t) { return t.groupId === wanted; }); }
+      var cb = typeof args[args.length - 1] === 'function' ? args.pop() : null;
+      return cb ? query.call(tabs, rest, function (list) { cb(kept(list)); }) : query.call(tabs, rest).then(kept);
+    };
+
+    // A tab event tells the tab's group from the memberships this context keeps while the extension listens for an event
+    // that carries a tab: loaded once, with the tab events waiting meanwhile, then kept by Nook's changes. A change is
+    // also an update of the tab, as in Chrome. With no such listener Nook is not asked, and wakes no worker for nothing.
+    var changed = nativeEvent('tabGroups.memberChanged');
+    function member(tabId, groupId) {
+      if (!mirror) return;
+      mirror.heard[tabId] = true;
+      if (groupId === NO_GROUP) delete mirror.of[tabId]; else mirror.of[tabId] = groupId;
+      Promise.resolve().then(function () { return get.call(tabs, tabId); }).then(function (tab) {
+        if (tab) pass.update([tabId, { groupId: groupId }, tab]);
+      }).then(null, function () {});
+    }
+    function load() {
+      var m = mirror = { of: {}, heard: {} }, release = pass.hold();
+      changed.addListener(member);
+      native('tabGroups', 'memberships').then(function (found) {
+        // A change heard meanwhile is newer than the answer.
+        Object.keys(found || {}).forEach(function (id) { if (!m.heard[id]) m.of[id] = found[id]; });
+      }, function () {}).then(function () {
+        // A newer load, after the listeners went and came back, releases the events instead.
+        if (mirror === m || !mirror) release();
+      });
+    }
+    function follow() {
+      var wants = tabs.onCreated.hasListeners() || tabs.onUpdated.hasListeners();
+      if (wants && !mirror) load();
+      else if (!wants && mirror) { mirror = null; changed.removeListener(member); }
+    }
+    [tabs.onCreated, tabs.onUpdated].forEach(function (event) {
+      var addListener = event.addListener, removeListener = event.removeListener;
+      event.addListener = function () { var out = addListener.apply(event, arguments); follow(); return out; };
+      event.removeListener = function () { var out = removeListener.apply(event, arguments); follow(); return out; };
+    });
+
+    // The background, which runs whenever a tab closes, tells Nook, so that no group keeps a tab that is gone.
+    if (inBackground(root)) {
+      var closed = function (tabId) { native('tabGroups', 'tabClosed', [tabId]).then(null, function () {}); };
+      closed.nookLink = true;
+      tabs.onRemoved.addListener(closed);
+    }
+  }
+
+  // chrome.downloads, the part an export needs: download, search and onChanged reach Nook, every other member is the
+  // generic stub. Claude 1.0.109's offscreen document makes its GIF a blob: URL, and its worker downloads it (measured).
+  // No context of that extension can fetch a blob: or data: URL: its CSP's connect-src names neither (measured in Nook,
+  // the offscreen document's own blob included). So a blob the calling page made is read here, from the Blob itself;
+  // any other URL goes as it is, and Nook reads the blob in the page it hosts that made it or decodes a data:
+  // URL. Nook refuses http(s).
+  function downloadsAPI(root, def) {
+    var downloads = root.downloads;
+    def.functions.forEach(function (f) { if (f !== 'download' && f !== 'search') downloads[f] = stubFunction(f); });
+    def.events.forEach(function (e) { if (e !== 'onChanged') downloads[e] = inertEvent(); });
+    downloads.onChanged = downloadChanges().event;
+    downloads.download = function (options) {
+      var asked = Object.assign({}, options);
+      // As the URL standard reads it: white space around the address is no part of it.
+      var url = asked.url = String(asked.url === undefined ? '' : asked.url).replace(/^[ \t\n\r\f]+|[ \t\n\r\f]+$/g, ''), blob = blobs[url];
+      var read = !blob ? Promise.resolve() : blob.arrayBuffer().then(function (buffer) {
+        asked.data = base64(new Uint8Array(buffer));
+        asked.mime = blob.type;
+      }, function () {});
+      // Subscribed before the call goes out, so that the end Nook tells right after its answer reaches this context.
+      var changes = downloadChanges();
+      changes.started();
+      return settle(root, arguments, read.then(function () { return native('downloads', 'download', [asked]); }).then(function (id) {
+        changes.answered(id);
+        return id;
+      }, function (e) {
+        changes.answered(null);
+        throw e;
+      }));
+    };
+  }
+
+  // downloads.onChanged. Nook writes the file before download() answers and tells its end right after, and that end can
+  // come before a listener added in the answer's then exists, as in the common download(o).then(id =>
+  // onChanged.addListener(...)) (measured in Nook). So each change is held for 2 s of its own and handed, once, to every
+  // listener added meanwhile; a listener there already hears it as it comes. A change heard is held too: of two downloads
+  // started together, the first one's listener may hear the second's end before the second's listener is added. One for
+  // every root. The shim is subscribed only while a listener of the extension's own, a held change or a download of this
+  // context still waiting for its end needs it: Nook wakes a sleeping worker for an event it subscribed to.
+  var HOLD_MS = 2000, changes = null;
+  function downloadChanges() {
+    if (changes) return changes;
+    var event = nativeEvent('downloads.onChanged'), listeners = [], held = [], listening = false;
+    // Downloads of this context not yet answered or not yet ended, and the ends heard before their answer.
+    var waiting = 0, awaited = {}, early = {};
+    function call(f, delta) { if (listeners.indexOf(f) >= 0) try { f(delta); } catch (e) { console.error(e); } }
+    function follow() {
+      var wanted = listeners.length > 0 || held.length > 0 || waiting > 0;
+      if (wanted === listening) return;
+      listening = wanted;
+      if (wanted) event.addListener(hear); else event.removeListener(hear);
+    }
+    function settled() {
+      waiting--;
+      if (!waiting) early = {};
+    }
+    function hear(delta) {
+      var entry = { delta: delta, given: listeners.slice() };
+      held.push(entry);
+      setTimeout(function () { held.splice(held.indexOf(entry), 1); follow(); }, HOLD_MS);
+      var id = delta && delta.id, ended = delta && delta.state && delta.state.current !== 'in_progress';
+      if (ended && awaited[id]) { delete awaited[id]; settled(); } else if (ended && waiting) early[id] = true;
+      entry.given.forEach(function (f) { call(f, delta); });
+      follow();
+    }
+    changes = {
+      started: function () { waiting++; follow(); },
+      answered: function (id) {
+        if (id === null || id === undefined || early[id]) { delete early[id]; settled(); } else awaited[id] = true;
+        follow();
+      },
+      event: {
+        addListener: function (f) {
+          if (typeof f !== 'function' || listeners.indexOf(f) >= 0) return;
+          listeners.push(f);
+          follow();
+          var owed = held.filter(function (entry) { return entry.given.indexOf(f) < 0; });
+          // Marked when handed over: a listener removed before then gets the change if it is added again within the hold.
+          if (owed.length) Promise.resolve().then(function () {
+            owed.forEach(function (entry) {
+              if (listeners.indexOf(f) < 0 || entry.given.indexOf(f) >= 0) return;
+              entry.given.push(f);
+              call(f, entry.delta);
+            });
+          });
+        },
+        removeListener: function (f) {
+          listeners = listeners.filter(function (x) { return x !== f; });
+          follow();
+        },
+        hasListener: function (f) { return listeners.indexOf(f) >= 0; },
+        hasListeners: function () { return listeners.length > 0; }
+      }
+    };
+    return changes;
+  }
+  // In slices: fromCharCode takes only so many arguments.
+  function base64(bytes) {
+    var parts = [];
+    for (var i = 0; i < bytes.length; i += 0x8000) parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)));
+    return g.btoa(parts.join(''));
+  }
+  // The Blobs this page made, by URL, until revoked: Nook's reader finds them here, under __nookCompat.blobs.
+  var blobs = keep.blobs = Object.create(null);
+  function blobURLs() {
+    var U = g.URL, create = U && U.createObjectURL, revoke = U && U.revokeObjectURL;
+    // A worker has no createObjectURL.
+    if (!inExtensionOrigin || typeof create !== 'function' || (g.chrome.runtime.getManifest().permissions || []).indexOf('downloads') < 0) return;
+    U.createObjectURL = function (object) {
+      var url = create.apply(U, arguments);
+      if (typeof g.Blob === 'function' && object instanceof g.Blob) blobs[url] = object;
+      return url;
+    };
+    U.revokeObjectURL = function (url) {
+      delete blobs[url];
+      return revoke.apply(U, arguments);
+    };
+  }
+
+  // A build told it runs in Chrome or Edge opens its new tabs at the browser's new-tab address (Claude 1.0.109 opens its
+  // placeholder tabs and windows at chrome://newtab), and Nook refuses chrome URLs. The tab opens at about:blank, which
+  // Nook lets an extension open, and reads at Chrome's address while it shows about:blank: in memory, per context.
+  var NEW_TAB = ['chrome://newtab', 'chrome://newtab/', 'chrome://new-tab-page/', 'edge://newtab/', 'brave://newtab/'];
+  var NEW_TAB_READ = 'chrome://newtab/', blankTabs = {}, blankRemoved = null;
+  function blankGone(tabId) { forgetBlank(tabId); }
+  blankGone.nookLink = true;
+  // The shim listens for removed tabs only while it holds one, so WebKit wakes no worker for nothing.
+  function rememberBlank(event, id) {
+    if (!Object.keys(blankTabs).length) (blankRemoved = event).addListener(blankGone);
+    blankTabs[id] = true;
+  }
+  function forgetBlank(id) {
+    if (!blankTabs[id]) return;
+    delete blankTabs[id];
+    if (!Object.keys(blankTabs).length) blankRemoved.removeListener(blankGone);
+  }
+  // A tab whose address WebKit hides is left as it is, and judged once its address shows: it may have left about:blank
+  // meanwhile. One that reads at Chrome's address already passed here.
+  function readBlank(tab) {
+    if (!tab || !blankTabs[tab.id]) return;
+    var at = tab.pendingUrl || tab.url;
+    if (!at) return;
+    if (at !== 'about:blank' && at !== NEW_TAB_READ) return forgetBlank(tab.id);
+    tab.url = tab.pendingUrl = NEW_TAB_READ;
+  }
+  function newTabs(root) {
+    var tabs = root.tabs;
+    if ((IDENTITY !== 'chrome' && IDENTITY !== 'edge') || !tabs || !tabs.onRemoved) return;
+    // Chrome shows its new-tab address only to an extension with `tabs`, which an optional one gets later. An extension
+    // that declares none opens its new tabs at about:blank all the same, and reads them as WebKit gives them.
+    var m = root.runtime.getManifest(), reads = (m.permissions || []).concat(m.optional_permissions || []).indexOf('tabs') >= 0;
+    if (reads) tabPass(root, 'newTab', { result: function (list) { list.forEach(readBlank); }, event: readBlank });
+    function none() { return []; }
+    function one(tab) { return [tab]; }
+    opening(root, tabs, 'create', function () { return 0; }, reads ? one : none);
+    // The tab id may be left out.
+    opening(root, tabs, 'update', function (args) { return args[0] && typeof args[0] === 'object' ? 0 : 1; }, reads ? one : none);
+    // A list of addresses opens a tab for each, in order.
+    opening(root, root.windows, 'create', function () { return 0; }, reads ? function (w) { return (w && w.tabs) || []; } : none);
+  }
+  // Replaces obj[name] so that a new-tab address in the properties at propsAt(args) opens about:blank, and each tab of
+  // tabsOf(answer) opened so is remembered, in the form the caller asked for.
+  function opening(root, obj, name, propsAt, tabsOf) {
+    var original = obj && obj[name];
+    if (typeof original !== 'function') return;
+    obj[name] = function () {
+      var args = Array.prototype.slice.call(arguments), at = propsAt(args), props = args[at], url = props && props.url;
+      var blank = [].concat(url).map(function (u) { return NEW_TAB.indexOf(u) >= 0; });
+      if (blank.indexOf(true) < 0) return original.apply(obj, arguments);
+      var urls = [].concat(url).map(function (u, i) { return blank[i] ? 'about:blank' : u; });
+      args[at] = Object.assign({}, props, { url: Array.isArray(url) ? urls : urls[0] });
+      function opened(value) {
+        tabsOf(value).forEach(function (tab, i) {
+          if (!tab || !blank[i]) return;
+          rememberBlank(root.tabs.onRemoved, tab.id);
+          readBlank(tab);
+        });
+        return value;
+      }
+      var cb = typeof args[args.length - 1] === 'function' ? args.pop() : null;
+      if (!cb) return Promise.resolve(original.apply(obj, args)).then(opened);
+      return original.apply(obj, args.concat(function (value) {
+        // runtime.lastError lasts as long as WebKit's callback: a failure goes on at once.
+        if (!root.runtime.lastError) opened(value);
+        return cb.apply(this, arguments);
+      }));
+    };
   }
 
   // Chrome's UrlFilter, for a listener added with { url: [...] }: any one filter, every key of it.
@@ -519,13 +1340,16 @@
   function tabIds(root) {
     if (tabWatch) return tabWatch;
     var seen = [], waiting = [], resolved = new WeakMap();
-    root.tabs.onUpdated.addListener(function (id, change) {
+    var watch = function (id, change) {
       var url = change && change.url;
       if (!url) return;
       for (var i = 0; i < waiting.length; i++) if (waiting[i].url === url) { waiting.splice(i, 1)[0].done(id); return; }
       seen.push({ id: id, url: url, at: Date.now() });
       if (seen.length > 20) seen.shift();
-    });
+    };
+    // The shim's own: no listener of the extension's.
+    watch.nookLink = true;
+    root.tabs.onUpdated.addListener(watch);
     function find(details) {
       for (var i = seen.length - 1; i >= 0; i--) {
         if (seen[i].url === details.url && Date.now() - seen[i].at < 2000) return Promise.resolve(seen.splice(i, 1)[0].id);
@@ -577,23 +1401,222 @@
     };
   }
 
-  // WebKit routes runtime messages to the offscreen document only as a tab, so Nook announces it as one that sits in
-  // no window. The extension must not see that tab: its tab events are dropped, and its messages carry no sender.tab.
+  // webNavigation's details say how a navigation happened, as Chrome's do. WebKit gives neither transitionType nor
+  // transitionQualifiers, and Claude 1.0.109's watcher read transitionQualifiers.includes('forward_back') in onCommitted
+  // and threw (measured). The shim tells what this context knows: its own goBack, goForward and reload of a tab, and the
+  // address the tab set out for. Nothing is asked of Nook, and no event waits.
+  var MARK_LIFETIME = 10000, SET_OUT_LIFETIME = 60000, marks = {}, setOut = {}, commits = {}, navigationParts = [];
+  function navigations(root) {
+    var nav = root.webNavigation, tabs = root.tabs;
+    if (!nav || !tabs) return;
+    keep.push(nav);
+    // Both names of the namespace may share these objects: each is wrapped once.
+    if (navigationParts.indexOf(tabs) < 0) {
+      navigationParts.push(tabs);
+      keep.push(tabs);
+      // ponytail: a call that names no tab marks nothing, and one WebKit refuses still marks its tab for 10 s.
+      [['goBack', 'forward_back'], ['goForward', 'forward_back'], ['reload', 'reload']].forEach(function (pair) {
+        var original = tabs[pair[0]];
+        if (typeof original !== 'function') return;
+        tabs[pair[0]] = function (tabId) {
+          if (typeof tabId === 'number') marks[tabId] = { how: pair[1], at: Date.now() };
+          return original.apply(tabs, arguments);
+        };
+      });
+    }
+    ['onCommitted', 'onHistoryStateUpdated', 'onReferenceFragmentUpdated'].forEach(function (name) {
+      var event = nav[name];
+      if (!event || navigationParts.indexOf(event) >= 0) return;
+      navigationParts.push(event);
+      rewire(event, function (f, args) { args[0] = described(name, args[0]); return f.apply(this, args); });
+      if (name === 'onCommitted' && nav.onBeforeNavigate) settingOut(event, nav.onBeforeNavigate);
+    });
+  }
+  // The details as Chrome gives them, keeping what WebKit gave.
+  function described(name, details) {
+    if (!details || typeof details !== 'object') return details;
+    var how = details.frameId === 0 ? commitOf(name, details) : { qualifiers: [] };
+    var given = Array.isArray(details.transitionQualifiers) ? details.transitionQualifiers : [];
+    return Object.assign({}, details, {
+      transitionType: typeof details.transitionType === 'string' ? details.transitionType : how.type || 'link',
+      transitionQualifiers: given.concat(how.qualifiers.filter(function (q) { return given.indexOf(q) < 0; }))
+    });
+  }
+  // What a main-frame event says of itself, decided once for every listener of it: each may get its own copy of the
+  // details, and a mark serves one event. The decision lasts until the next task, the event's listeners all running in
+  // this one. A mark lasts 10 s. A move back or forward may stay inside the document, as an onHistoryStateUpdated or
+  // onReferenceFragmentUpdated; a reload commits. An address set out for is compared with one commit, within 60 s: a
+  // slow page still commits after a redirect, and a download or a 204 never does.
+  function commitOf(name, d) {
+    var key = name + ' ' + d.url + ' ' + d.timeStamp, last = commits[d.tabId];
+    if (last && last.key === key) return last;
+    var commit = name === 'onCommitted', mark = marks[d.tabId], how = { key: key, qualifiers: [] };
+    if (mark && (commit || mark.how === 'forward_back')) {
+      delete marks[d.tabId];
+      if (Date.now() - mark.at < MARK_LIFETIME) { if (mark.how === 'reload') how.type = 'reload'; else how.qualifiers.push(mark.how); }
+    }
+    if (commit) {
+      var asked = setOut[d.tabId];
+      delete setOut[d.tabId];
+      if (asked && Date.now() - asked.at < SET_OUT_LIFETIME && String(asked.url).split('#')[0] !== String(d.url).split('#')[0]) {
+        how.qualifiers.push('server_redirect');
+      }
+    }
+    setTimeout(function () { if (commits[d.tabId] === how) delete commits[d.tabId]; }, 0);
+    return commits[d.tabId] = how;
+  }
+  // Where each tab's main frame set out for, heard only while the extension listens for commits: a listener of the
+  // shim's own would wake the worker for nothing.
+  function settingOut(committed, before) {
+    var watching = false, add = committed.addListener, remove = committed.removeListener;
+    var watch = function (d) { if (d && d.frameId === 0) setOut[d.tabId] = { url: d.url, at: Date.now() }; };
+    function follow() {
+      if (committed.hasListeners() === watching) return;
+      watching = !watching;
+      (watching ? before.addListener : before.removeListener).call(before, watch);
+    }
+    committed.addListener = function () { var out = add.apply(committed, arguments); follow(); return out; };
+    committed.removeListener = function () { var out = remove.apply(committed, arguments); follow(); return out; };
+  }
+
+  // WebKit routes runtime messages to the offscreen document and to a side panel only as a tab, so Nook announces each as
+  // one that sits in no window. The extension must not see that tab: its tab events are dropped, and its messages carry
+  // no sender.tab.
+  function windowless(info) { return !!info && info.windowId === -1; }
+  // WebKit's tabs.getCurrent answers that tab, Chrome's undefined: the Claude panel starts only then (measured). Both
+  // names of the namespace may share the tabs object: each is wrapped once.
+  var currentTabs = [];
+  function noCurrentTab(root) {
+    var tabs = root.tabs, getCurrent = tabs && tabs.getCurrent;
+    if (typeof getCurrent !== 'function' || currentTabs.indexOf(tabs) >= 0) return;
+    currentTabs.push(tabs);
+    keep.push(tabs);
+    function current(tab) { return windowless(tab) ? undefined : tab; }
+    tabs.getCurrent = function () {
+      var args = Array.prototype.slice.call(arguments), cb = typeof args[args.length - 1] === 'function' ? args.pop() : null;
+      if (!cb) return Promise.resolve(getCurrent.apply(tabs, args)).then(current);
+      return getCurrent.apply(tabs, args.concat(function (tab) { return cb.call(this, current(tab)); }));
+    };
+  }
+  // One proxy per port object WebKit hands out, which is one per onConnect listener (measured): the same proxy in that
+  // port's onMessage and onDisconnect. Its methods run on the port itself, and reflection reads what `get`
+  // answers. `ended` says how the port ended: 'self' when the extension disconnected it, which in Chrome fires nothing at
+  // that end and in WebKit fires its onDisconnect (measured), so the shim keeps it quiet.
+  var proxies = new WeakMap();
+  function senderProxy(port, sender) {
+    var known = proxies.get(port);
+    if (known) return known.proxy;
+    var bound = {}, events = {}, state = { ended: null };
+    function heard(through) {
+      if (state.ended === 'self' || through.heard) return false;
+      through.heard = true;
+      state.ended = state.ended || 'heard';
+      return true;
+    }
+    function member(target, key) {
+      if (key === 'sender') return sender;
+      if (key === 'onMessage') return events[key] || (events[key] = portEvent(target[key], 1, function () { return made; }));
+      if (key === 'onDisconnect') return events[key] || (events[key] = portEvent(target[key], 0, function () { return made; }, heard));
+      if (key === 'disconnect') {
+        return bound[key] || (bound[key] = function () { state.ended = state.ended || 'self'; return target.disconnect.apply(target, arguments); });
+      }
+      var value = target[key];
+      if (typeof value !== 'function') return value;
+      return bound[key] || (bound[key] = value.bind(target));
+    }
+    var made = new Proxy(port, {
+      get: member,
+      // WebKit's are configurable (measured), so another value may be reported.
+      getOwnPropertyDescriptor: function (target, key) {
+        var d = Reflect.getOwnPropertyDescriptor(target, key);
+        if (!d || !d.configurable || ['sender', 'onMessage', 'onDisconnect'].indexOf(key) < 0) return d;
+        return { value: member(target, key), writable: false, enumerable: d.enumerable, configurable: true };
+      }
+    });
+    proxies.set(port, { proxy: made, state: state });
+    return made;
+  }
+  // WebKit's port event, whose listeners get `proxy()` at argument `position`, and only when `gate`, if given, lets them.
+  // Each function the extension passes keeps one stand-in, so adding it twice reaches WebKit as adding it twice, and
+  // removeListener and hasListener find it. Its members are WebKit's: no hasListeners (measured).
+  function portEvent(event, position, proxy, gate) {
+    var pairs = [];
+    function standIn(f) { for (var i = 0; i < pairs.length; i++) if (pairs[i][0] === f) return pairs[i][1]; return null; }
+    return {
+      addListener: function (f) {
+        if (typeof f !== 'function') return event.addListener.apply(event, arguments);
+        var through = standIn(f);
+        if (!through) {
+          through = function () {
+            if (gate && !gate(through)) return undefined;
+            var args = Array.prototype.slice.call(arguments);
+            if (args.length > position) args[position] = proxy();
+            return f.apply(this, args);
+          };
+          pairs.push([f, through]);
+        }
+        return event.addListener(through);
+      },
+      removeListener: function (f) {
+        var through = standIn(f);
+        if (!through) return event.removeListener.apply(event, arguments);
+        var out = event.removeListener(through);
+        if (!event.hasListener(through)) pairs = pairs.filter(function (p) { return p[1] !== through; });
+        return out;
+      },
+      hasListener: function (f) { var through = standIn(f); return through ? event.hasListener(through) : event.hasListener.apply(event, arguments); }
+    };
+  }
+  // WebKit tells neither end of a port that the other went: not on disconnect(), not when the page that opened it closes,
+  // however Nook closes it, nor when it loads another page (measured). When a side panel or the offscreen
+  // document goes, Nook ends its tab and WebKit fires tabs.onRemoved in the extension's realms. Each port that came from
+  // that tab is then disconnected here, which fires its onDisconnect at this end once, as in Chrome, and leaves its
+  // postMessage throwing as a disconnected port's does. Remove when WebKit delivers onDisconnect to the other end.
+  var fromTabs = {}, hearsRemoved = [];
+  function heldFrom(tabs, tab, port) {
+    fromTabs[tab] = (fromTabs[tab] || []).filter(function (p) { return !proxies.get(p).state.ended; }).concat([port]);
+    // Added with the first such port, beneath the layer that hides these tabs from the extension: an extension that
+    // never has one is not woken for every tab that closes.
+    if (hearsRemoved.indexOf(tabs.event) >= 0) return;
+    hearsRemoved.push(tabs.event);
+    tabs.add.call(tabs.event, function (id) {
+      var ports = fromTabs[id] || [];
+      delete fromTabs[id];
+      ports.forEach(function (p) {
+        var state = proxies.get(p).state;
+        if (state.ended) return;
+        state.ended = 'gone';
+        try { p.disconnect(); } catch (e) {}
+      });
+    });
+  }
   function windowlessTabs(root) {
-    function windowless(info) { return !!info && info.windowId === -1; }
     function dropping(position) {
       return function (f, args) { return windowless(args[position]) ? undefined : f.apply(this, args); };
     }
+    var removed = root.tabs && root.tabs.onRemoved && { event: root.tabs.onRemoved, add: root.tabs.onRemoved.addListener };
     if (root.tabs) {
       keep.push(root.tabs);
       rewire(root.tabs.onCreated, dropping(0));
       rewire(root.tabs.onUpdated, dropping(2));
       rewire(root.tabs.onRemoved, dropping(1));
     }
+    // Chrome names those pages under its own scheme, and a build for Chrome may check that: Claude's worker takes its side
+    // panel's ports and tool relay only from a sender with no tab under `chrome-extension://<id>/` (measured).
+    // Only a side panel's sender is renamed: the offscreen document keeps WebKit's address, as the worker's
+    // clients list it. Nook marks the offscreen document's tab pinned and no side panel's, so the first event is decided
+    // from the tab it comes with.
+    var own = g.location.protocol + '//' + g.location.host, chromeOwn = 'chrome-extension://' + root.runtime.id;
+    function asChrome(sender, tab) {
+      if (IDENTITY === 'firefox' || tab.pinned === true || typeof sender.url !== 'string' || sender.url.indexOf(own + '/') !== 0) return;
+      sender.url = chromeOwn + sender.url.slice(own.length);
+      if (sender.origin === own) sender.origin = chromeOwn;
+    }
     function withoutTab(sender) {
       if (!sender || !windowless(sender.tab)) return sender;
       var plain = Object.assign({}, sender);
       delete plain.tab;
+      asChrome(plain, sender.tab);
       return plain;
     }
     rewire(root.runtime.onMessage, function (f, args) { args[1] = withoutTab(args[1]); return f.apply(this, args); });
@@ -601,8 +1624,16 @@
       var port = args[0];
       // The link to the worker is the shim's own port.
       if (isLink(port)) return f.nookLink ? f.apply(this, args) : undefined;
-      if (f.nookLink) return undefined;
-      try { if (port && windowless(port.sender && port.sender.tab)) delete port.sender.tab; } catch (e) {}
+      if (f.nookLink) return void closeUnheard(port);
+      // WebKit's port gives a fresh `sender` on each read and keeps it whatever is assigned, deleted or defined
+      // (measured), so the extension's listener gets the port through a proxy whose `sender` has no tab.
+      try {
+        var sender = port && port.sender;
+        if (windowless(sender && sender.tab)) {
+          args[0] = senderProxy(port, withoutTab(sender));
+          if (removed) heldFrom(removed, sender.tab.id, port);
+        }
+      } catch (e) {}
       return f.apply(this, args);
     });
   }
@@ -715,20 +1746,24 @@
     try { open(); } catch (e) {}
   }
 
+  // Nobody but the shim listens, under either name of the namespace: the port closes, as with no listener at all.
+  function closeUnheard(port) {
+    if (!roots.some(function (r) { return r.runtime.onConnect.hasListeners(); })) { try { port.disconnect(); } catch (e) {} }
+  }
+
   // Chrome counts an extension's open pages among its worker's clients. Here each top-level page holds a port to the
   // worker for as long as it shows, and the worker lists it.
   // ponytail: a page that outlives its worker is listed again only once it is next shown.
   function shownPages(root) {
     var event = root.runtime.onConnect, doc = g.document, port = null;
     if (inBackground(root)) {
-      // With an offscreen document, windowlessTabs has already kept the shim's ports from the extension's listeners.
+      // With an offscreen document or a side panel, windowlessTabs has already kept the shim's ports from the
+      // extension's listeners.
       if (keep.indexOf(event) < 0) {
         rewire(event, function (f, args) {
           if (isLink(args[0])) return f.nookLink ? f.apply(this, args) : undefined;
           if (!f.nookLink) return f.apply(this, args);
-          // Nobody but the shim listens, under either name of the namespace: the port closes, as with no listener at all.
-          if (!roots.some(function (r) { return r.runtime.onConnect.hasListeners(); })) { try { args[0].disconnect(); } catch (e) {} }
-          return undefined;
+          return void closeUnheard(args[0]);
         });
       }
       workerClients(root);
@@ -760,7 +1795,7 @@
   }
 
   // What Chrome defines and WebKit lacks in the namespaces both have, and the few namespaces whose absence stops a background script at startup.
-  function tables() { return {"enums":{"contextMenus.ContextType":{"ALL":"all","PAGE":"page","FRAME":"frame","SELECTION":"selection","LINK":"link","EDITABLE":"editable","IMAGE":"image","VIDEO":"video","AUDIO":"audio","LAUNCHER":"launcher","ACTION":"action","TAB":"tab"},"contextMenus.ItemType":{"NORMAL":"normal","CHECKBOX":"checkbox","RADIO":"radio","SEPARATOR":"separator"},"cookies.OnChangedCause":{"EVICTED":"evicted","EXPIRED":"expired","EXPLICIT":"explicit","EXPIRED_OVERWRITE":"expired_overwrite","OVERWRITE":"overwrite"},"cookies.SameSiteStatus":{"NO_RESTRICTION":"no_restriction","LAX":"lax","STRICT":"strict","UNSPECIFIED":"unspecified"},"declarativeNetRequest.DomainType":{"FIRST_PARTY":"firstParty","THIRD_PARTY":"thirdParty"},"declarativeNetRequest.HeaderOperation":{"APPEND":"append","SET":"set","REMOVE":"remove"},"declarativeNetRequest.RequestMethod":{"CONNECT":"connect","DELETE":"delete","GET":"get","HEAD":"head","OPTIONS":"options","PATCH":"patch","POST":"post","PUT":"put","OTHER":"other"},"declarativeNetRequest.ResourceType":{"MAIN_FRAME":"main_frame","SUB_FRAME":"sub_frame","STYLESHEET":"stylesheet","SCRIPT":"script","IMAGE":"image","FONT":"font","OBJECT":"object","XMLHTTPREQUEST":"xmlhttprequest","PING":"ping","CSP_REPORT":"csp_report","MEDIA":"media","WEBSOCKET":"websocket","WEBTRANSPORT":"webtransport","WEBBUNDLE":"webbundle","OTHER":"other"},"declarativeNetRequest.RuleActionType":{"BLOCK":"block","REDIRECT":"redirect","ALLOW":"allow","UPGRADE_SCHEME":"upgradeScheme","MODIFY_HEADERS":"modifyHeaders","ALLOW_ALL_REQUESTS":"allowAllRequests"},"declarativeNetRequest.RuleConditionKeys":{"URL_FILTER":"urlFilter","REGEX_FILTER":"regexFilter","IS_URL_FILTER_CASE_SENSITIVE":"isUrlFilterCaseSensitive","INITIATOR_DOMAINS":"initiatorDomains","EXCLUDED_INITIATOR_DOMAINS":"excludedInitiatorDomains","REQUEST_DOMAINS":"requestDomains","EXCLUDED_REQUEST_DOMAINS":"excludedRequestDomains","TOP_DOMAINS":"topDomains","EXCLUDED_TOP_DOMAINS":"excludedTopDomains","DOMAINS":"domains","EXCLUDED_DOMAINS":"excludedDomains","RESOURCE_TYPES":"resourceTypes","EXCLUDED_RESOURCE_TYPES":"excludedResourceTypes","REQUEST_METHODS":"requestMethods","EXCLUDED_REQUEST_METHODS":"excludedRequestMethods","DOMAIN_TYPE":"domainType","TAB_IDS":"tabIds","EXCLUDED_TAB_IDS":"excludedTabIds","RESPONSE_HEADERS":"responseHeaders","EXCLUDED_RESPONSE_HEADERS":"excludedResponseHeaders"},"declarativeNetRequest.UnsupportedRegexReason":{"SYNTAX_ERROR":"syntaxError","MEMORY_LIMIT_EXCEEDED":"memoryLimitExceeded"},"extension.ViewType":{"TAB":"tab","POPUP":"popup"},"runtime.ContextType":{"TAB":"TAB","POPUP":"POPUP","BACKGROUND":"BACKGROUND","OFFSCREEN_DOCUMENT":"OFFSCREEN_DOCUMENT","SIDE_PANEL":"SIDE_PANEL","DEVELOPER_TOOLS":"DEVELOPER_TOOLS"},"runtime.OnInstalledReason":{"INSTALL":"install","UPDATE":"update","CHROME_UPDATE":"chrome_update","SHARED_MODULE_UPDATE":"shared_module_update"},"runtime.OnLoadedReason":{"INSTALL":"install","UPDATE":"update","BROWSER_UPDATE":"browser_update","ENABLE":"enable","STARTUP":"startup","RELOAD":"reload"},"runtime.OnRestartRequiredReason":{"APP_UPDATE":"app_update","OS_UPDATE":"os_update","PERIODIC":"periodic"},"runtime.PlatformArch":{"ARM":"arm","ARM64":"arm64","X86_32":"x86-32","X86_64":"x86-64","MIPS":"mips","MIPS64":"mips64","RISCV64":"riscv64"},"runtime.PlatformNaclArch":{"ARM":"arm","X86_32":"x86-32","X86_64":"x86-64","MIPS":"mips","MIPS64":"mips64"},"runtime.PlatformOs":{"MAC":"mac","WIN":"win","ANDROID":"android","CROS":"cros","LINUX":"linux","OPENBSD":"openbsd"},"runtime.RequestUpdateCheckStatus":{"THROTTLED":"throttled","NO_UPDATE":"no_update","UPDATE_AVAILABLE":"update_available"},"scripting.ExecutionWorld":{"ISOLATED":"ISOLATED","MAIN":"MAIN"},"scripting.StyleOrigin":{"AUTHOR":"AUTHOR","USER":"USER"},"storage.AccessLevel":{"TRUSTED_CONTEXTS":"TRUSTED_CONTEXTS","TRUSTED_AND_UNTRUSTED_CONTEXTS":"TRUSTED_AND_UNTRUSTED_CONTEXTS"},"tabs.MutedInfoReason":{"USER":"user","CAPTURE":"capture","EXTENSION":"extension"},"tabs.TabStatus":{"UNLOADED":"unloaded","LOADING":"loading","COMPLETE":"complete"},"tabs.WindowType":{"NORMAL":"normal","POPUP":"popup","PANEL":"panel","APP":"app","DEVTOOLS":"devtools"},"tabs.ZoomSettingsMode":{"AUTOMATIC":"automatic","MANUAL":"manual","DISABLED":"disabled"},"tabs.ZoomSettingsScope":{"PER_ORIGIN":"per-origin","PER_TAB":"per-tab"},"webNavigation.TransitionQualifier":{"CLIENT_REDIRECT":"client_redirect","SERVER_REDIRECT":"server_redirect","FORWARD_BACK":"forward_back","FROM_ADDRESS_BAR":"from_address_bar"},"webNavigation.TransitionType":{"LINK":"link","TYPED":"typed","AUTO_BOOKMARK":"auto_bookmark","AUTO_SUBFRAME":"auto_subframe","MANUAL_SUBFRAME":"manual_subframe","GENERATED":"generated","START_PAGE":"start_page","FORM_SUBMIT":"form_submit","RELOAD":"reload","KEYWORD":"keyword","KEYWORD_GENERATED":"keyword_generated"},"webRequest.IgnoredActionType":{"REDIRECT":"redirect","REQUEST_HEADERS":"request_headers","RESPONSE_HEADERS":"response_headers","AUTH_CREDENTIALS":"auth_credentials"},"webRequest.OnAuthRequiredOptions":{"RESPONSE_HEADERS":"responseHeaders","BLOCKING":"blocking","ASYNC_BLOCKING":"asyncBlocking","EXTRA_HEADERS":"extraHeaders"},"webRequest.OnBeforeRedirectOptions":{"RESPONSE_HEADERS":"responseHeaders","EXTRA_HEADERS":"extraHeaders"},"webRequest.OnBeforeRequestOptions":{"BLOCKING":"blocking","REQUEST_BODY":"requestBody","EXTRA_HEADERS":"extraHeaders"},"webRequest.OnBeforeSendHeadersOptions":{"REQUEST_HEADERS":"requestHeaders","BLOCKING":"blocking","EXTRA_HEADERS":"extraHeaders"},"webRequest.OnCompletedOptions":{"RESPONSE_HEADERS":"responseHeaders","EXTRA_HEADERS":"extraHeaders"},"webRequest.OnErrorOccurredOptions":{"EXTRA_HEADERS":"extraHeaders"},"webRequest.OnHeadersReceivedOptions":{"BLOCKING":"blocking","RESPONSE_HEADERS":"responseHeaders","EXTRA_HEADERS":"extraHeaders","SECURITY_INFO":"securityInfo","SECURITY_INFO_RAW_DER":"securityInfoRawDer"},"webRequest.OnResponseStartedOptions":{"RESPONSE_HEADERS":"responseHeaders","EXTRA_HEADERS":"extraHeaders"},"webRequest.OnSendHeadersOptions":{"REQUEST_HEADERS":"requestHeaders","EXTRA_HEADERS":"extraHeaders"},"webRequest.ResourceType":{"MAIN_FRAME":"main_frame","SUB_FRAME":"sub_frame","STYLESHEET":"stylesheet","SCRIPT":"script","IMAGE":"image","FONT":"font","OBJECT":"object","XMLHTTPREQUEST":"xmlhttprequest","PING":"ping","CSP_REPORT":"csp_report","MEDIA":"media","WEBSOCKET":"websocket","WEBBUNDLE":"webbundle","OTHER":"other"},"windows.CreateType":{"NORMAL":"normal","POPUP":"popup","PANEL":"panel"},"windows.WindowState":{"NORMAL":"normal","MINIMIZED":"minimized","MAXIMIZED":"maximized","FULLSCREEN":"fullscreen"},"windows.WindowType":{"NORMAL":"normal","POPUP":"popup","PANEL":"panel","APP":"app","DEVTOOLS":"devtools"}},"events":["action.onClicked","action.onUserSettingsChanged","alarms.onAlarm","commands.onCommand","contextMenus.onClicked","cookies.onChanged","declarativeNetRequest.onRuleMatchedDebug","permissions.onAdded","permissions.onRemoved","runtime.onBrowserUpdateAvailable","runtime.onConnect","runtime.onConnectExternal","runtime.onConnectNative","runtime.onEnabled","runtime.onExtensionLoaded","runtime.onInstalled","runtime.onMessage","runtime.onMessageExternal","runtime.onRestartRequired","runtime.onStartup","runtime.onSuspend","runtime.onSuspendCanceled","runtime.onUpdateAvailable","runtime.onUserScriptConnect","runtime.onUserScriptMessage","storage.onChanged","tabs.onActivated","tabs.onAttached","tabs.onCreated","tabs.onDetached","tabs.onHighlighted","tabs.onMoved","tabs.onRemoved","tabs.onReplaced","tabs.onUpdated","tabs.onZoomChange","webNavigation.onBeforeNavigate","webNavigation.onCommitted","webNavigation.onCompleted","webNavigation.onCreatedNavigationTarget","webNavigation.onDOMContentLoaded","webNavigation.onErrorOccurred","webNavigation.onHistoryStateUpdated","webNavigation.onReferenceFragmentUpdated","webNavigation.onTabReplaced","webRequest.onActionIgnored","webRequest.onAuthRequired","webRequest.onBeforeRedirect","webRequest.onBeforeRequest","webRequest.onBeforeSendHeaders","webRequest.onCompleted","webRequest.onErrorOccurred","webRequest.onHeadersReceived","webRequest.onResponseStarted","webRequest.onSendHeaders","windows.onBoundsChanged","windows.onCreated","windows.onFocusChanged","windows.onRemoved"],"functions":["action.disable","action.enable","action.getBadgeBackgroundColor","action.getBadgeText","action.getBadgeTextColor","action.getPopup","action.getTitle","action.getUserSettings","action.isEnabled","action.openPopup","action.setBadgeBackgroundColor","action.setBadgeText","action.setBadgeTextColor","action.setIcon","action.setPopup","action.setTitle","alarms.clear","alarms.clearAll","alarms.create","alarms.get","alarms.getAll","commands.getAll","contextMenus.create","contextMenus.remove","contextMenus.removeAll","contextMenus.update","cookies.get","cookies.getAll","cookies.getAllCookieStores","cookies.getPartitionKey","cookies.remove","cookies.set","declarativeNetRequest.getAvailableStaticRuleCount","declarativeNetRequest.getDisabledRuleIds","declarativeNetRequest.getDynamicRules","declarativeNetRequest.getEnabledRulesets","declarativeNetRequest.getMatchedRules","declarativeNetRequest.getSessionRules","declarativeNetRequest.isRegexSupported","declarativeNetRequest.setExtensionActionOptions","declarativeNetRequest.testMatchOutcome","declarativeNetRequest.updateDynamicRules","declarativeNetRequest.updateEnabledRulesets","declarativeNetRequest.updateSessionRules","declarativeNetRequest.updateStaticRules","dom.openOrClosedShadowRoot","extension.getBackgroundPage","extension.getViews","extension.isAllowedFileSchemeAccess","extension.isAllowedIncognitoAccess","extension.setUpdateUrlData","i18n.detectLanguage","i18n.getAcceptLanguages","i18n.getMessage","i18n.getUILanguage","permissions.addHostAccessRequest","permissions.contains","permissions.getAll","permissions.remove","permissions.removeHostAccessRequest","permissions.request","runtime.connect","runtime.connectNative","runtime.getBackgroundPage","runtime.getContexts","runtime.getManifest","runtime.getPackageDirectoryEntry","runtime.getPlatformInfo","runtime.getURL","runtime.getVersion","runtime.openOptionsPage","runtime.reload","runtime.requestUpdateCheck","runtime.restart","runtime.restartAfterDelay","runtime.sendMessage","runtime.sendNativeMessage","runtime.setUninstallURL","scripting.executeScript","scripting.getRegisteredContentScripts","scripting.insertCSS","scripting.registerContentScripts","scripting.removeCSS","scripting.unregisterContentScripts","scripting.updateContentScripts","tabs.captureVisibleTab","tabs.connect","tabs.create","tabs.createSplit","tabs.detectLanguage","tabs.discard","tabs.duplicate","tabs.get","tabs.getCurrent","tabs.getZoom","tabs.getZoomSettings","tabs.goBack","tabs.goForward","tabs.group","tabs.highlight","tabs.move","tabs.query","tabs.reload","tabs.remove","tabs.sendMessage","tabs.setZoom","tabs.setZoomSettings","tabs.ungroup","tabs.unsplit","tabs.update","webNavigation.getAllFrames","webNavigation.getFrame","webRequest.handlerBehaviorChanged","windows.create","windows.get","windows.getAll","windows.getCurrent","windows.getLastFocused","windows.remove","windows.update"],"stubs":{"management":{"functions":["createAppShortcut","generateAppForLink","get","getAll","getPermissionWarningsById","getPermissionWarningsByManifest","getSelf","installReplacementWebApp","launchApp","setEnabled","setLaunchType","uninstall","uninstallSelf"],"events":["onDisabled","onEnabled","onInstalled","onUninstalled"],"enums":{"ExtensionDisabledReason":{"UNKNOWN":"unknown","PERMISSIONS_INCREASE":"permissions_increase"},"ExtensionInstallType":{"ADMIN":"admin","DEVELOPMENT":"development","NORMAL":"normal","SIDELOAD":"sideload","OTHER":"other"},"ExtensionType":{"EXTENSION":"extension","HOSTED_APP":"hosted_app","PACKAGED_APP":"packaged_app","LEGACY_PACKAGED_APP":"legacy_packaged_app","THEME":"theme","LOGIN_SCREEN_EXTENSION":"login_screen_extension"},"LaunchType":{"OPEN_AS_REGULAR_TAB":"OPEN_AS_REGULAR_TAB","OPEN_AS_PINNED_TAB":"OPEN_AS_PINNED_TAB","OPEN_AS_WINDOW":"OPEN_AS_WINDOW","OPEN_FULL_SCREEN":"OPEN_FULL_SCREEN"}},"settings":{}},"notifications":{"functions":["clear","create","getAll","getPermissionLevel","update"],"events":["onButtonClicked","onClicked","onClosed","onPermissionLevelChanged","onShowSettings"],"enums":{"PermissionLevel":{"GRANTED":"granted","DENIED":"denied"},"TemplateType":{"BASIC":"basic","IMAGE":"image","LIST":"list","PROGRESS":"progress"}},"settings":{}},"privacy":{"functions":[],"events":[],"enums":{"AutofillBlockedType":{"CONTACT_INFO":"contact_info","PAYMENTS":"payments","IDENTITY_DOCS":"identity_docs","TRAVEL":"travel","ALL":"all"},"IPHandlingPolicy":{"DEFAULT":"default","DEFAULT_PUBLIC_AND_PRIVATE_INTERFACES":"default_public_and_private_interfaces","DEFAULT_PUBLIC_INTERFACE_ONLY":"default_public_interface_only","DISABLE_NON_PROXIED_UDP":"disable_non_proxied_udp"}},"settings":{"network":{"networkPredictionEnabled":false,"webRTCIPHandlingPolicy":"default"},"services":{"alternateErrorPagesEnabled":false,"autofillEnabled":false,"autofillAddressEnabled":false,"autofillCreditCardEnabled":false,"passwordSavingEnabled":false,"safeBrowsingEnabled":false,"safeBrowsingExtendedReportingEnabled":false,"searchSuggestEnabled":false,"spellingServiceEnabled":false,"translationServiceEnabled":false},"websites":{"thirdPartyCookiesAllowed":false,"topicsEnabled":false,"fledgeEnabled":false,"adMeasurementEnabled":false,"hyperlinkAuditingEnabled":false,"referrersEnabled":false,"doNotTrackEnabled":false,"protectedContentEnabled":false}}}},"bridged":{"offscreen":{"permission":"offscreen","functions":["closeDocument","createDocument","hasDocument"],"events":[],"enums":{"Reason":{"TESTING":"TESTING","AUDIO_PLAYBACK":"AUDIO_PLAYBACK","IFRAME_SCRIPTING":"IFRAME_SCRIPTING","DOM_SCRAPING":"DOM_SCRAPING","BLOBS":"BLOBS","DOM_PARSER":"DOM_PARSER","USER_MEDIA":"USER_MEDIA","DISPLAY_MEDIA":"DISPLAY_MEDIA","WEB_RTC":"WEB_RTC","CLIPBOARD":"CLIPBOARD","LOCAL_STORAGE":"LOCAL_STORAGE","WORKERS":"WORKERS","BATTERY_STATUS":"BATTERY_STATUS","MATCH_MEDIA":"MATCH_MEDIA","GEOLOCATION":"GEOLOCATION"}}},"idle":{"permission":"idle","functions":["getAutoLockDelay","queryState","setDetectionInterval"],"events":["onStateChanged"],"enums":{"IdleState":{"ACTIVE":"active","IDLE":"idle","LOCKED":"locked"}}},"notifications":{"permission":"notifications","functions":["clear","create","getAll","getPermissionLevel","update"],"events":["onButtonClicked","onClicked","onClosed","onPermissionLevelChanged","onShowSettings"],"enums":{"PermissionLevel":{"GRANTED":"granted","DENIED":"denied"},"TemplateType":{"BASIC":"basic","IMAGE":"image","LIST":"list","PROGRESS":"progress"}}},"management":{"permission":"management","functions":["createAppShortcut","generateAppForLink","get","getAll","getPermissionWarningsById","getPermissionWarningsByManifest","getSelf","installReplacementWebApp","launchApp","setEnabled","setLaunchType","uninstall","uninstallSelf"],"events":["onDisabled","onEnabled","onInstalled","onUninstalled"],"enums":{"ExtensionDisabledReason":{"UNKNOWN":"unknown","PERMISSIONS_INCREASE":"permissions_increase"},"ExtensionInstallType":{"ADMIN":"admin","DEVELOPMENT":"development","NORMAL":"normal","SIDELOAD":"sideload","OTHER":"other"},"ExtensionType":{"EXTENSION":"extension","HOSTED_APP":"hosted_app","PACKAGED_APP":"packaged_app","LEGACY_PACKAGED_APP":"legacy_packaged_app","THEME":"theme","LOGIN_SCREEN_EXTENSION":"login_screen_extension"},"LaunchType":{"OPEN_AS_REGULAR_TAB":"OPEN_AS_REGULAR_TAB","OPEN_AS_PINNED_TAB":"OPEN_AS_PINNED_TAB","OPEN_AS_WINDOW":"OPEN_AS_WINDOW","OPEN_FULL_SCREEN":"OPEN_FULL_SCREEN"}}},"identity":{"permission":"identity","functions":["clearAllCachedAuthTokens","getAccounts","getAuthToken","getProfileUserInfo","getRedirectURL","launchWebAuthFlow","removeCachedAuthToken"],"events":["onSignInChanged"],"enums":{"AccountStatus":{"SYNC":"SYNC","ANY":"ANY"}}},"sidePanel":{"permission":"sidePanel","functions":["close","getLayout","getOptions","getPanelBehavior","open","setOptions","setPanelBehavior"],"events":["onClosed","onOpened"],"enums":{"Side":{"LEFT":"left","RIGHT":"right"}}}},"bridgedEvents":{"webNavigation.onHistoryStateUpdated":"webNavigation","webNavigation.onReferenceFragmentUpdated":"webNavigation"}}; }
+  function tables() { return {"enums":{"contextMenus.ContextType":{"ALL":"all","PAGE":"page","FRAME":"frame","SELECTION":"selection","LINK":"link","EDITABLE":"editable","IMAGE":"image","VIDEO":"video","AUDIO":"audio","LAUNCHER":"launcher","ACTION":"action","TAB":"tab"},"contextMenus.ItemType":{"NORMAL":"normal","CHECKBOX":"checkbox","RADIO":"radio","SEPARATOR":"separator"},"cookies.OnChangedCause":{"EVICTED":"evicted","EXPIRED":"expired","EXPLICIT":"explicit","EXPIRED_OVERWRITE":"expired_overwrite","OVERWRITE":"overwrite"},"cookies.SameSiteStatus":{"NO_RESTRICTION":"no_restriction","LAX":"lax","STRICT":"strict","UNSPECIFIED":"unspecified"},"declarativeNetRequest.DomainType":{"FIRST_PARTY":"firstParty","THIRD_PARTY":"thirdParty"},"declarativeNetRequest.HeaderOperation":{"APPEND":"append","SET":"set","REMOVE":"remove"},"declarativeNetRequest.RequestMethod":{"CONNECT":"connect","DELETE":"delete","GET":"get","HEAD":"head","OPTIONS":"options","PATCH":"patch","POST":"post","PUT":"put","OTHER":"other"},"declarativeNetRequest.ResourceType":{"MAIN_FRAME":"main_frame","SUB_FRAME":"sub_frame","STYLESHEET":"stylesheet","SCRIPT":"script","IMAGE":"image","FONT":"font","OBJECT":"object","XMLHTTPREQUEST":"xmlhttprequest","PING":"ping","CSP_REPORT":"csp_report","MEDIA":"media","WEBSOCKET":"websocket","WEBTRANSPORT":"webtransport","WEBBUNDLE":"webbundle","OTHER":"other"},"declarativeNetRequest.RuleActionType":{"BLOCK":"block","REDIRECT":"redirect","ALLOW":"allow","UPGRADE_SCHEME":"upgradeScheme","MODIFY_HEADERS":"modifyHeaders","ALLOW_ALL_REQUESTS":"allowAllRequests"},"declarativeNetRequest.RuleConditionKeys":{"URL_FILTER":"urlFilter","REGEX_FILTER":"regexFilter","IS_URL_FILTER_CASE_SENSITIVE":"isUrlFilterCaseSensitive","INITIATOR_DOMAINS":"initiatorDomains","EXCLUDED_INITIATOR_DOMAINS":"excludedInitiatorDomains","REQUEST_DOMAINS":"requestDomains","EXCLUDED_REQUEST_DOMAINS":"excludedRequestDomains","TOP_DOMAINS":"topDomains","EXCLUDED_TOP_DOMAINS":"excludedTopDomains","DOMAINS":"domains","EXCLUDED_DOMAINS":"excludedDomains","RESOURCE_TYPES":"resourceTypes","EXCLUDED_RESOURCE_TYPES":"excludedResourceTypes","REQUEST_METHODS":"requestMethods","EXCLUDED_REQUEST_METHODS":"excludedRequestMethods","DOMAIN_TYPE":"domainType","TAB_IDS":"tabIds","EXCLUDED_TAB_IDS":"excludedTabIds","RESPONSE_HEADERS":"responseHeaders","EXCLUDED_RESPONSE_HEADERS":"excludedResponseHeaders"},"declarativeNetRequest.UnsupportedRegexReason":{"SYNTAX_ERROR":"syntaxError","MEMORY_LIMIT_EXCEEDED":"memoryLimitExceeded"},"extension.ViewType":{"TAB":"tab","POPUP":"popup"},"runtime.ContextType":{"TAB":"TAB","POPUP":"POPUP","BACKGROUND":"BACKGROUND","OFFSCREEN_DOCUMENT":"OFFSCREEN_DOCUMENT","SIDE_PANEL":"SIDE_PANEL","DEVELOPER_TOOLS":"DEVELOPER_TOOLS"},"runtime.OnInstalledReason":{"INSTALL":"install","UPDATE":"update","CHROME_UPDATE":"chrome_update","SHARED_MODULE_UPDATE":"shared_module_update"},"runtime.OnLoadedReason":{"INSTALL":"install","UPDATE":"update","BROWSER_UPDATE":"browser_update","ENABLE":"enable","STARTUP":"startup","RELOAD":"reload"},"runtime.OnRestartRequiredReason":{"APP_UPDATE":"app_update","OS_UPDATE":"os_update","PERIODIC":"periodic"},"runtime.PlatformArch":{"ARM":"arm","ARM64":"arm64","X86_32":"x86-32","X86_64":"x86-64","MIPS":"mips","MIPS64":"mips64","RISCV64":"riscv64"},"runtime.PlatformNaclArch":{"ARM":"arm","X86_32":"x86-32","X86_64":"x86-64","MIPS":"mips","MIPS64":"mips64"},"runtime.PlatformOs":{"MAC":"mac","WIN":"win","ANDROID":"android","CROS":"cros","LINUX":"linux","OPENBSD":"openbsd"},"runtime.RequestUpdateCheckStatus":{"THROTTLED":"throttled","NO_UPDATE":"no_update","UPDATE_AVAILABLE":"update_available"},"scripting.ExecutionWorld":{"ISOLATED":"ISOLATED","MAIN":"MAIN"},"scripting.StyleOrigin":{"AUTHOR":"AUTHOR","USER":"USER"},"storage.AccessLevel":{"TRUSTED_CONTEXTS":"TRUSTED_CONTEXTS","TRUSTED_AND_UNTRUSTED_CONTEXTS":"TRUSTED_AND_UNTRUSTED_CONTEXTS"},"tabs.MutedInfoReason":{"USER":"user","CAPTURE":"capture","EXTENSION":"extension"},"tabs.TabStatus":{"UNLOADED":"unloaded","LOADING":"loading","COMPLETE":"complete"},"tabs.WindowType":{"NORMAL":"normal","POPUP":"popup","PANEL":"panel","APP":"app","DEVTOOLS":"devtools"},"tabs.ZoomSettingsMode":{"AUTOMATIC":"automatic","MANUAL":"manual","DISABLED":"disabled"},"tabs.ZoomSettingsScope":{"PER_ORIGIN":"per-origin","PER_TAB":"per-tab"},"webNavigation.TransitionQualifier":{"CLIENT_REDIRECT":"client_redirect","SERVER_REDIRECT":"server_redirect","FORWARD_BACK":"forward_back","FROM_ADDRESS_BAR":"from_address_bar"},"webNavigation.TransitionType":{"LINK":"link","TYPED":"typed","AUTO_BOOKMARK":"auto_bookmark","AUTO_SUBFRAME":"auto_subframe","MANUAL_SUBFRAME":"manual_subframe","GENERATED":"generated","START_PAGE":"start_page","FORM_SUBMIT":"form_submit","RELOAD":"reload","KEYWORD":"keyword","KEYWORD_GENERATED":"keyword_generated"},"webRequest.IgnoredActionType":{"REDIRECT":"redirect","REQUEST_HEADERS":"request_headers","RESPONSE_HEADERS":"response_headers","AUTH_CREDENTIALS":"auth_credentials"},"webRequest.OnAuthRequiredOptions":{"RESPONSE_HEADERS":"responseHeaders","BLOCKING":"blocking","ASYNC_BLOCKING":"asyncBlocking","EXTRA_HEADERS":"extraHeaders"},"webRequest.OnBeforeRedirectOptions":{"RESPONSE_HEADERS":"responseHeaders","EXTRA_HEADERS":"extraHeaders"},"webRequest.OnBeforeRequestOptions":{"BLOCKING":"blocking","REQUEST_BODY":"requestBody","EXTRA_HEADERS":"extraHeaders"},"webRequest.OnBeforeSendHeadersOptions":{"REQUEST_HEADERS":"requestHeaders","BLOCKING":"blocking","EXTRA_HEADERS":"extraHeaders"},"webRequest.OnCompletedOptions":{"RESPONSE_HEADERS":"responseHeaders","EXTRA_HEADERS":"extraHeaders"},"webRequest.OnErrorOccurredOptions":{"EXTRA_HEADERS":"extraHeaders"},"webRequest.OnHeadersReceivedOptions":{"BLOCKING":"blocking","RESPONSE_HEADERS":"responseHeaders","EXTRA_HEADERS":"extraHeaders","SECURITY_INFO":"securityInfo","SECURITY_INFO_RAW_DER":"securityInfoRawDer"},"webRequest.OnResponseStartedOptions":{"RESPONSE_HEADERS":"responseHeaders","EXTRA_HEADERS":"extraHeaders"},"webRequest.OnSendHeadersOptions":{"REQUEST_HEADERS":"requestHeaders","EXTRA_HEADERS":"extraHeaders"},"webRequest.ResourceType":{"MAIN_FRAME":"main_frame","SUB_FRAME":"sub_frame","STYLESHEET":"stylesheet","SCRIPT":"script","IMAGE":"image","FONT":"font","OBJECT":"object","XMLHTTPREQUEST":"xmlhttprequest","PING":"ping","CSP_REPORT":"csp_report","MEDIA":"media","WEBSOCKET":"websocket","WEBBUNDLE":"webbundle","OTHER":"other"},"windows.CreateType":{"NORMAL":"normal","POPUP":"popup","PANEL":"panel"},"windows.WindowState":{"NORMAL":"normal","MINIMIZED":"minimized","MAXIMIZED":"maximized","FULLSCREEN":"fullscreen"},"windows.WindowType":{"NORMAL":"normal","POPUP":"popup","PANEL":"panel","APP":"app","DEVTOOLS":"devtools"}},"events":["action.onClicked","action.onUserSettingsChanged","alarms.onAlarm","commands.onCommand","contextMenus.onClicked","cookies.onChanged","declarativeNetRequest.onRuleMatchedDebug","permissions.onAdded","permissions.onRemoved","runtime.onBrowserUpdateAvailable","runtime.onConnect","runtime.onConnectExternal","runtime.onConnectNative","runtime.onEnabled","runtime.onExtensionLoaded","runtime.onInstalled","runtime.onMessage","runtime.onMessageExternal","runtime.onRestartRequired","runtime.onStartup","runtime.onSuspend","runtime.onSuspendCanceled","runtime.onUpdateAvailable","runtime.onUserScriptConnect","runtime.onUserScriptMessage","storage.onChanged","tabs.onActivated","tabs.onAttached","tabs.onCreated","tabs.onDetached","tabs.onHighlighted","tabs.onMoved","tabs.onRemoved","tabs.onReplaced","tabs.onUpdated","tabs.onZoomChange","webNavigation.onBeforeNavigate","webNavigation.onCommitted","webNavigation.onCompleted","webNavigation.onCreatedNavigationTarget","webNavigation.onDOMContentLoaded","webNavigation.onErrorOccurred","webNavigation.onHistoryStateUpdated","webNavigation.onReferenceFragmentUpdated","webNavigation.onTabReplaced","webRequest.onActionIgnored","webRequest.onAuthRequired","webRequest.onBeforeRedirect","webRequest.onBeforeRequest","webRequest.onBeforeSendHeaders","webRequest.onCompleted","webRequest.onErrorOccurred","webRequest.onHeadersReceived","webRequest.onResponseStarted","webRequest.onSendHeaders","windows.onBoundsChanged","windows.onCreated","windows.onFocusChanged","windows.onRemoved"],"functions":["action.disable","action.enable","action.getBadgeBackgroundColor","action.getBadgeText","action.getBadgeTextColor","action.getPopup","action.getTitle","action.getUserSettings","action.isEnabled","action.openPopup","action.setBadgeBackgroundColor","action.setBadgeText","action.setBadgeTextColor","action.setIcon","action.setPopup","action.setTitle","alarms.clear","alarms.clearAll","alarms.create","alarms.get","alarms.getAll","commands.getAll","contextMenus.create","contextMenus.remove","contextMenus.removeAll","contextMenus.update","cookies.get","cookies.getAll","cookies.getAllCookieStores","cookies.getPartitionKey","cookies.remove","cookies.set","declarativeNetRequest.getAvailableStaticRuleCount","declarativeNetRequest.getDisabledRuleIds","declarativeNetRequest.getDynamicRules","declarativeNetRequest.getEnabledRulesets","declarativeNetRequest.getMatchedRules","declarativeNetRequest.getSessionRules","declarativeNetRequest.isRegexSupported","declarativeNetRequest.setExtensionActionOptions","declarativeNetRequest.testMatchOutcome","declarativeNetRequest.updateDynamicRules","declarativeNetRequest.updateEnabledRulesets","declarativeNetRequest.updateSessionRules","declarativeNetRequest.updateStaticRules","dom.openOrClosedShadowRoot","extension.getBackgroundPage","extension.getViews","extension.isAllowedFileSchemeAccess","extension.isAllowedIncognitoAccess","extension.setUpdateUrlData","i18n.detectLanguage","i18n.getAcceptLanguages","i18n.getMessage","i18n.getUILanguage","permissions.addHostAccessRequest","permissions.contains","permissions.getAll","permissions.remove","permissions.removeHostAccessRequest","permissions.request","runtime.connect","runtime.connectNative","runtime.getBackgroundPage","runtime.getContexts","runtime.getManifest","runtime.getPackageDirectoryEntry","runtime.getPlatformInfo","runtime.getURL","runtime.getVersion","runtime.openOptionsPage","runtime.reload","runtime.requestUpdateCheck","runtime.restart","runtime.restartAfterDelay","runtime.sendMessage","runtime.sendNativeMessage","runtime.setUninstallURL","scripting.executeScript","scripting.getRegisteredContentScripts","scripting.insertCSS","scripting.registerContentScripts","scripting.removeCSS","scripting.unregisterContentScripts","scripting.updateContentScripts","tabs.captureVisibleTab","tabs.connect","tabs.create","tabs.createSplit","tabs.detectLanguage","tabs.discard","tabs.duplicate","tabs.get","tabs.getCurrent","tabs.getZoom","tabs.getZoomSettings","tabs.goBack","tabs.goForward","tabs.group","tabs.highlight","tabs.move","tabs.query","tabs.reload","tabs.remove","tabs.sendMessage","tabs.setZoom","tabs.setZoomSettings","tabs.ungroup","tabs.unsplit","tabs.update","webNavigation.getAllFrames","webNavigation.getFrame","webRequest.handlerBehaviorChanged","windows.create","windows.get","windows.getAll","windows.getCurrent","windows.getLastFocused","windows.remove","windows.update"],"stubs":{"management":{"functions":["createAppShortcut","generateAppForLink","get","getAll","getPermissionWarningsById","getPermissionWarningsByManifest","getSelf","installReplacementWebApp","launchApp","setEnabled","setLaunchType","uninstall","uninstallSelf"],"events":["onDisabled","onEnabled","onInstalled","onUninstalled"],"enums":{"ExtensionDisabledReason":{"UNKNOWN":"unknown","PERMISSIONS_INCREASE":"permissions_increase"},"ExtensionInstallType":{"ADMIN":"admin","DEVELOPMENT":"development","NORMAL":"normal","SIDELOAD":"sideload","OTHER":"other"},"ExtensionType":{"EXTENSION":"extension","HOSTED_APP":"hosted_app","PACKAGED_APP":"packaged_app","LEGACY_PACKAGED_APP":"legacy_packaged_app","THEME":"theme","LOGIN_SCREEN_EXTENSION":"login_screen_extension"},"LaunchType":{"OPEN_AS_REGULAR_TAB":"OPEN_AS_REGULAR_TAB","OPEN_AS_PINNED_TAB":"OPEN_AS_PINNED_TAB","OPEN_AS_WINDOW":"OPEN_AS_WINDOW","OPEN_FULL_SCREEN":"OPEN_FULL_SCREEN"}},"settings":{}},"notifications":{"functions":["clear","create","getAll","getPermissionLevel","update"],"events":["onButtonClicked","onClicked","onClosed","onPermissionLevelChanged","onShowSettings"],"enums":{"PermissionLevel":{"GRANTED":"granted","DENIED":"denied"},"TemplateType":{"BASIC":"basic","IMAGE":"image","LIST":"list","PROGRESS":"progress"}},"settings":{}},"privacy":{"functions":[],"events":[],"enums":{"AutofillBlockedType":{"CONTACT_INFO":"contact_info","PAYMENTS":"payments","IDENTITY_DOCS":"identity_docs","TRAVEL":"travel","ALL":"all"},"IPHandlingPolicy":{"DEFAULT":"default","DEFAULT_PUBLIC_AND_PRIVATE_INTERFACES":"default_public_and_private_interfaces","DEFAULT_PUBLIC_INTERFACE_ONLY":"default_public_interface_only","DISABLE_NON_PROXIED_UDP":"disable_non_proxied_udp"}},"settings":{"network":{"networkPredictionEnabled":false,"webRTCIPHandlingPolicy":"default"},"services":{"alternateErrorPagesEnabled":false,"autofillEnabled":false,"autofillAddressEnabled":false,"autofillCreditCardEnabled":false,"passwordSavingEnabled":false,"safeBrowsingEnabled":false,"safeBrowsingExtendedReportingEnabled":false,"searchSuggestEnabled":false,"spellingServiceEnabled":false,"translationServiceEnabled":false},"websites":{"thirdPartyCookiesAllowed":false,"topicsEnabled":false,"fledgeEnabled":false,"adMeasurementEnabled":false,"hyperlinkAuditingEnabled":false,"referrersEnabled":false,"doNotTrackEnabled":false,"protectedContentEnabled":false}}}},"bridged":{"offscreen":{"permission":"offscreen","functions":["closeDocument","createDocument","hasDocument"],"events":[],"enums":{"Reason":{"TESTING":"TESTING","AUDIO_PLAYBACK":"AUDIO_PLAYBACK","IFRAME_SCRIPTING":"IFRAME_SCRIPTING","DOM_SCRAPING":"DOM_SCRAPING","BLOBS":"BLOBS","DOM_PARSER":"DOM_PARSER","USER_MEDIA":"USER_MEDIA","DISPLAY_MEDIA":"DISPLAY_MEDIA","WEB_RTC":"WEB_RTC","CLIPBOARD":"CLIPBOARD","LOCAL_STORAGE":"LOCAL_STORAGE","WORKERS":"WORKERS","BATTERY_STATUS":"BATTERY_STATUS","MATCH_MEDIA":"MATCH_MEDIA","GEOLOCATION":"GEOLOCATION"}}},"idle":{"permission":"idle","functions":["getAutoLockDelay","queryState","setDetectionInterval"],"events":["onStateChanged"],"enums":{"IdleState":{"ACTIVE":"active","IDLE":"idle","LOCKED":"locked"}}},"notifications":{"permission":"notifications","functions":["clear","create","getAll","getPermissionLevel","update"],"events":["onButtonClicked","onClicked","onClosed","onPermissionLevelChanged","onShowSettings"],"enums":{"PermissionLevel":{"GRANTED":"granted","DENIED":"denied"},"TemplateType":{"BASIC":"basic","IMAGE":"image","LIST":"list","PROGRESS":"progress"}}},"management":{"permission":"management","functions":["createAppShortcut","generateAppForLink","get","getAll","getPermissionWarningsById","getPermissionWarningsByManifest","getSelf","installReplacementWebApp","launchApp","setEnabled","setLaunchType","uninstall","uninstallSelf"],"events":["onDisabled","onEnabled","onInstalled","onUninstalled"],"enums":{"ExtensionDisabledReason":{"UNKNOWN":"unknown","PERMISSIONS_INCREASE":"permissions_increase"},"ExtensionInstallType":{"ADMIN":"admin","DEVELOPMENT":"development","NORMAL":"normal","SIDELOAD":"sideload","OTHER":"other"},"ExtensionType":{"EXTENSION":"extension","HOSTED_APP":"hosted_app","PACKAGED_APP":"packaged_app","LEGACY_PACKAGED_APP":"legacy_packaged_app","THEME":"theme","LOGIN_SCREEN_EXTENSION":"login_screen_extension"},"LaunchType":{"OPEN_AS_REGULAR_TAB":"OPEN_AS_REGULAR_TAB","OPEN_AS_PINNED_TAB":"OPEN_AS_PINNED_TAB","OPEN_AS_WINDOW":"OPEN_AS_WINDOW","OPEN_FULL_SCREEN":"OPEN_FULL_SCREEN"}}},"identity":{"permission":"identity","functions":["clearAllCachedAuthTokens","getAccounts","getAuthToken","getProfileUserInfo","getRedirectURL","launchWebAuthFlow","removeCachedAuthToken"],"events":["onSignInChanged"],"enums":{"AccountStatus":{"SYNC":"SYNC","ANY":"ANY"}}},"sidePanel":{"permission":"sidePanel","functions":["close","getLayout","getOptions","getPanelBehavior","open","setOptions","setPanelBehavior"],"events":["onClosed","onOpened"],"enums":{"Side":{"LEFT":"left","RIGHT":"right"}}},"debugger":{"permission":"debugger","functions":["attach","detach","getTargets","sendCommand"],"events":["onDetach","onEvent"],"enums":{"DetachReason":{"TARGET_CLOSED":"target_closed","CANCELED_BY_USER":"canceled_by_user"},"TargetInfoType":{"PAGE":"page","BACKGROUND_PAGE":"background_page","WORKER":"worker","OTHER":"other"}}},"tabGroups":{"permission":"tabGroups","functions":["get","move","query","update"],"events":["onCreated","onMoved","onRemoved","onUpdated"],"enums":{"Color":{"GREY":"grey","BLUE":"blue","RED":"red","YELLOW":"yellow","GREEN":"green","PINK":"pink","PURPLE":"purple","CYAN":"cyan","ORANGE":"orange"}}},"downloads":{"permission":"downloads","functions":["acceptDanger","cancel","download","erase","getFileIcon","open","pause","removeFile","resume","search","setShelfEnabled","setUiOptions","show","showDefaultFolder"],"events":["onChanged","onCreated","onDeterminingFilename","onErased"],"enums":{"DangerType":{"FILE":"file","URL":"url","CONTENT":"content","UNCOMMON":"uncommon","HOST":"host","UNWANTED":"unwanted","SAFE":"safe","ACCEPTED":"accepted","ALLOWLISTED_BY_POLICY":"allowlistedByPolicy","ASYNC_SCANNING":"asyncScanning","ASYNC_LOCAL_PASSWORD_SCANNING":"asyncLocalPasswordScanning","PASSWORD_PROTECTED":"passwordProtected","BLOCKED_TOO_LARGE":"blockedTooLarge","SENSITIVE_CONTENT_WARNING":"sensitiveContentWarning","SENSITIVE_CONTENT_BLOCK":"sensitiveContentBlock","DEEP_SCANNED_FAILED":"deepScannedFailed","DEEP_SCANNED_SAFE":"deepScannedSafe","DEEP_SCANNED_OPENED_DANGEROUS":"deepScannedOpenedDangerous","PROMPT_FOR_SCANNING":"promptForScanning","PROMPT_FOR_LOCAL_PASSWORD_SCANNING":"promptForLocalPasswordScanning","ACCOUNT_COMPROMISE":"accountCompromise","BLOCKED_SCAN_FAILED":"blockedScanFailed","FORCE_SAVE_TO_GDRIVE":"forceSaveToGdrive","FORCE_SAVE_TO_ONEDRIVE":"forceSaveToOnedrive"},"FilenameConflictAction":{"UNIQUIFY":"uniquify","OVERWRITE":"overwrite","PROMPT":"prompt"},"HttpMethod":{"GET":"GET","POST":"POST"},"InterruptReason":{"FILE_FAILED":"FILE_FAILED","FILE_ACCESS_DENIED":"FILE_ACCESS_DENIED","FILE_NO_SPACE":"FILE_NO_SPACE","FILE_NAME_TOO_LONG":"FILE_NAME_TOO_LONG","FILE_TOO_LARGE":"FILE_TOO_LARGE","FILE_VIRUS_INFECTED":"FILE_VIRUS_INFECTED","FILE_TRANSIENT_ERROR":"FILE_TRANSIENT_ERROR","FILE_BLOCKED":"FILE_BLOCKED","FILE_SECURITY_CHECK_FAILED":"FILE_SECURITY_CHECK_FAILED","FILE_TOO_SHORT":"FILE_TOO_SHORT","FILE_HASH_MISMATCH":"FILE_HASH_MISMATCH","FILE_SAME_AS_SOURCE":"FILE_SAME_AS_SOURCE","NETWORK_FAILED":"NETWORK_FAILED","NETWORK_TIMEOUT":"NETWORK_TIMEOUT","NETWORK_DISCONNECTED":"NETWORK_DISCONNECTED","NETWORK_SERVER_DOWN":"NETWORK_SERVER_DOWN","NETWORK_INVALID_REQUEST":"NETWORK_INVALID_REQUEST","SERVER_FAILED":"SERVER_FAILED","SERVER_NO_RANGE":"SERVER_NO_RANGE","SERVER_BAD_CONTENT":"SERVER_BAD_CONTENT","SERVER_UNAUTHORIZED":"SERVER_UNAUTHORIZED","SERVER_CERT_PROBLEM":"SERVER_CERT_PROBLEM","SERVER_FORBIDDEN":"SERVER_FORBIDDEN","SERVER_UNREACHABLE":"SERVER_UNREACHABLE","SERVER_CONTENT_LENGTH_MISMATCH":"SERVER_CONTENT_LENGTH_MISMATCH","SERVER_CROSS_ORIGIN_REDIRECT":"SERVER_CROSS_ORIGIN_REDIRECT","USER_CANCELED":"USER_CANCELED","USER_SHUTDOWN":"USER_SHUTDOWN","CRASH":"CRASH"},"State":{"IN_PROGRESS":"in_progress","INTERRUPTED":"interrupted","COMPLETE":"complete"}}}},"bridgedEvents":{"webNavigation.onHistoryStateUpdated":"webNavigation","webNavigation.onReferenceFragmentUpdated":"webNavigation"}}; }
   function surface(root) {
     add(root, 'storage.managed', function () {
       return { get: stubFunction('get', {}), set: stubFunction('set'), remove: stubFunction('remove'), clear: stubFunction('clear'),
@@ -827,10 +1862,394 @@
     });
   }
 
+  // A WebSocket that a service worker can open. In the system WebKit of macOS 27.2 a worker's `new WebSocket(url)` to an
+  // address its policy allows never returns (measured): WebKit runs the worker on its process's main run loop, and the
+  // socket's channel waits on that same thread (sample: WorkerMainRunLoop::postTaskForMode, constructJSWebSocket1,
+  // WebSocket::connect, WorkerThreadableWebSocketChannel, waitWithSTWParticipation, BinarySemaphore::waitUntil). The
+  // worker, the offscreen document and the side panel share that process, so the whole extension freezes for good.
+  // That cannot be detected without freezing, so a store build's worker always gets this one: one native port per
+  // socket, and Nook opens the connection. Without that channel each socket fails as a dropped connection, which is
+  // still better than a frozen extension. Pages keep WebKit's, which works there. Remove it once WebKit is repaired.
+  var SOCKET_TEXT = { SyntaxError: 'The string did not match the expected pattern.', SecurityError: 'The operation is insecure.',
+                      InvalidStateError: 'The object is in an invalid state.', InvalidAccessError: 'The object does not support the operation or argument.' };
+  function webSockets() {
+    if (!inExtensionOrigin || !(g.clients && g.registration) || typeof g.EventTarget !== 'function' || typeof g.CloseEvent !== 'function') return;
+    var CONNECTING = 0, OPEN = 1, CLOSING = 2, CLOSED = 3, states = new WeakMap(), add = EventTarget.prototype.addEventListener,
+        remove = EventTarget.prototype.removeEventListener, dispatch = EventTarget.prototype.dispatchEvent;
+    function error(name) { return new DOMException(SOCKET_TEXT[name], name); }
+    function state(socket) {
+      var s = states.get(socket);
+      if (!s) throw new TypeError('Can only call WebSocket members on instances of WebSocket');
+      return s;
+    }
+    function utf8(text) { return new TextEncoder().encode(text).length; }
+    function wellFormed(text) { text = String(text); return typeof text.toWellFormed === 'function' ? text.toWellFormed() : text; }
+    function base64(bytes) {
+      var text = '';
+      for (var i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      return btoa(text);
+    }
+    function unbase64(text) {
+      var raw = atob(text), bytes = new Uint8Array(raw.length);
+      for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      return bytes;
+    }
+    function fire(socket, event) { dispatch.call(socket, event); }
+
+    function WebSocket(url) {
+      if (!new.target) throw new TypeError("Failed to construct 'WebSocket': Please use the 'new' operator.");
+      if (!arguments.length) throw new TypeError('Not enough arguments');
+      var u, protocols = arguments[1];
+      try { u = new URL(String(url), g.location.href); } catch (e) { throw error('SyntaxError'); }
+      if (u.protocol === 'http:') u.protocol = 'ws:'; else if (u.protocol === 'https:') u.protocol = 'wss:';
+      // A fragment, even an empty one, is refused: href keeps its '#'.
+      if ((u.protocol !== 'ws:' && u.protocol !== 'wss:') || u.href.indexOf('#') >= 0) throw error('SyntaxError');
+      if (!mayConnect(u)) throw error('SecurityError');
+      var list = protocols === undefined ? [] : protocols !== null && typeof protocols === 'object' && typeof protocols[Symbol.iterator] === 'function'
+        ? Array.from(protocols, String) : [String(protocols)];
+      list.forEach(function (p, i) { if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p) || list.indexOf(p) !== i) throw error('SyntaxError'); });
+      var socket = Reflect.construct(EventTarget, [], new.target);
+      var s = { url: u.href, origin: u.origin, readyState: CONNECTING, protocol: '', bufferedAmount: 0, binaryType: 'blob',
+                queue: [], reading: false, port: null, handlers: {} };
+      states.set(socket, s);
+      try {
+        s.port = connect();
+        s.port.onMessage.addListener(function (m) { heard(socket, s, m); });
+        s.port.onDisconnect.addListener(function () { s.port = null; ended(socket, s, 1006, '', false); });
+        s.port.postMessage({ socket: { url: s.url, protocols: list } });
+      } catch (e) {
+        // Never inside the constructor: the extension has not added a listener yet.
+        setTimeout(function () { ended(socket, s, 1006, '', false); }, 0);
+      }
+      return socket;
+    }
+
+    // What Nook posts on the port: {opened: {protocol}}, {text}, {data: <base64>}, {sent: <bytes>}, last {closed}.
+    function heard(socket, s, m) {
+      if (!m || s.readyState === CLOSED) return;
+      if (m.opened && s.readyState === CONNECTING) {
+        s.readyState = OPEN;
+        s.protocol = String(m.opened.protocol || '');
+        fire(socket, new Event('open'));
+      } else if ((typeof m.text === 'string' || typeof m.data === 'string') && s.readyState === OPEN) {
+        var data = typeof m.text === 'string' ? m.text : unbase64(m.data);
+        if (typeof data !== 'string') data = s.binaryType === 'arraybuffer' ? data.buffer : new Blob([data]);
+        fire(socket, new MessageEvent('message', { data: data, origin: s.origin }));
+      } else if (typeof m.sent === 'number') {
+        s.bufferedAmount = Math.max(0, s.bufferedAmount - m.sent);
+      } else if (m.closed) {
+        ended(socket, s, Number(m.closed.code) || 1006, String(m.closed.reason || ''), m.closed.wasClean === true);
+      }
+    }
+
+    function ended(socket, s, code, reason, wasClean) {
+      if (s.readyState === CLOSED) return;
+      s.readyState = CLOSED;
+      s.queue = [];
+      if (s.port) { try { s.port.disconnect(); } catch (e) {} s.port = null; }
+      if (!wasClean) fire(socket, new Event('error'));
+      fire(socket, new CloseEvent('close', { code: code, reason: reason, wasClean: wasClean }));
+    }
+
+    // In the order sent: a Blob is read before it leaves, and what was sent after it waits.
+    function pump(s) {
+      while (s.queue.length && !s.reading && s.port) {
+        var item = s.queue[0];
+        if (item.blob) {
+          s.reading = true;
+          item.blob.arrayBuffer().then(function (buffer) { return new Uint8Array(buffer); }, function () { return new Uint8Array(0); }).then(function (bytes) {
+            s.reading = false;
+            if (s.queue[0] !== item) return;
+            s.queue[0] = { bytes: bytes };
+            pump(s);
+          });
+          return;
+        }
+        s.queue.shift();
+        try { s.port.postMessage(item.close ? { close: item.close } : item.bytes ? { data: base64(item.bytes) } : { text: item.text }); } catch (e) {}
+      }
+    }
+
+    WebSocket.prototype = Object.create(EventTarget.prototype);
+    Object.setPrototypeOf(WebSocket, EventTarget);
+    Object.defineProperty(WebSocket.prototype, 'constructor', { value: WebSocket, writable: true, configurable: true });
+    Object.defineProperty(WebSocket.prototype, Symbol.toStringTag, { value: 'WebSocket', configurable: true });
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(function (name, i) {
+      [WebSocket, WebSocket.prototype].forEach(function (o) { Object.defineProperty(o, name, { value: i, enumerable: true }); });
+    });
+    function member(name, get, set) {
+      Object.defineProperty(WebSocket.prototype, name, { get: get, set: set, enumerable: true, configurable: true });
+    }
+    ['url', 'readyState', 'protocol', 'bufferedAmount'].forEach(function (name) {
+      member(name, function () { return state(this)[name]; });
+    });
+    // ponytail: no Sec-WebSocket-Extensions is reported, so extensions stays empty; report it when one matters.
+    member('extensions', function () { state(this); return ''; });
+    member('binaryType', function () { return state(this).binaryType; }, function (value) {
+      if (value === 'blob' || value === 'arraybuffer') state(this).binaryType = value;
+    });
+    // An event handler keeps the place among the listeners it took when first set, and null removes it.
+    ['open', 'message', 'error', 'close'].forEach(function (type) {
+      member('on' + type, function () { var h = state(this).handlers[type]; return h ? h.f : null; }, function (f) {
+        var s = state(this), h = s.handlers[type];
+        if (typeof f !== 'function') {
+          if (h) { remove.call(this, type, h.call); delete s.handlers[type]; }
+          return;
+        }
+        if (h) { h.f = f; return; }
+        h = s.handlers[type] = { f: f };
+        h.call = function (e) { return h.f.call(this, e); };
+        add.call(this, type, h.call);
+      });
+    });
+    WebSocket.prototype.send = function (data) {
+      var s = state(this), item;
+      if (!arguments.length) throw new TypeError('Not enough arguments');
+      if (s.readyState === CONNECTING) throw error('InvalidStateError');
+      if (typeof Blob === 'function' && data instanceof Blob) item = { blob: data, size: data.size };
+      else if (data instanceof ArrayBuffer) item = { bytes: new Uint8Array(data.slice(0)) };
+      else if (ArrayBuffer.isView(data)) item = { bytes: new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)) };
+      else item = { text: wellFormed(data) };
+      s.bufferedAmount += item.size !== undefined ? item.size : item.bytes ? item.bytes.length : utf8(item.text);
+      // Once closing, a message counts and goes nowhere, as in a browser.
+      if (s.readyState !== OPEN) return;
+      s.queue.push(item);
+      pump(s);
+    };
+    WebSocket.prototype.close = function (code, reason) {
+      var s = state(this), frame = {};
+      if (code !== undefined) {
+        // WebIDL's [Clamp] unsigned short: clamped, then rounded half to even.
+        var n = Math.min(Math.max(Number(code) || 0, 0), 65535), whole = Math.floor(n);
+        code = n - whole > 0.5 || (n - whole === 0.5 && whole % 2) ? whole + 1 : whole;
+        if (code !== 1000 && (code < 3000 || code > 4999)) throw error('InvalidAccessError');
+        frame.code = code;
+      }
+      if (reason !== undefined) {
+        frame.reason = wellFormed(reason);
+        if (utf8(frame.reason) > 123) throw error('SyntaxError');
+      }
+      if (s.readyState === CLOSING || s.readyState === CLOSED) return;
+      // Before the socket opened Nook drops the connection, and the socket fails as a browser's does.
+      s.readyState = CLOSING;
+      s.queue.push({ close: frame });
+      pump(s);
+    };
+    Object.defineProperty(g, 'WebSocket', { value: WebSocket, writable: true, configurable: true, enumerable: false });
+
+    // wss: anywhere, ws: to this machine only, and both only where the extension's own policy allows. Nook's socket does
+    // not pass through WebKit, which would apply it.
+    var LOCAL = ['localhost', '127.0.0.1', '[::1]'], policy;
+    function mayConnect(u) {
+      if (u.protocol === 'ws:' && LOCAL.indexOf(u.hostname) < 0) return false;
+      if (policy === undefined) policy = connectSources();
+      return !policy || policy.some(function (source) { return sourceMatches(source, u); });
+    }
+    // connect-src, else default-src, of content_security_policy.extension_pages; null when neither is there.
+    function connectSources() {
+      var csp = null, directives = {};
+      try { csp = g.chrome.runtime.getManifest().content_security_policy; } catch (e) {}
+      var text = csp && typeof csp === 'object' ? csp.extension_pages : null;
+      if (typeof text !== 'string') return null;
+      text.split(';').forEach(function (directive) {
+        var tokens = directive.trim().split(/\s+/), name = tokens.shift().toLowerCase();
+        if (name && !directives.hasOwnProperty(name)) directives[name] = tokens.filter(Boolean);
+      });
+      return directives['connect-src'] || directives['default-src'] || null;
+    }
+    // CSP3 matches the address the handshake fetches, which is http: for ws: and https: for wss:.
+    // ponytail: scheme sources, host sources (a `*.` wildcard, a port, a path), 'self', * and 'none' only; a nonce, a
+    // hash or another keyword matches nothing. Read more forms when an extension needs them.
+    function sourceMatches(source, u) {
+      var scheme = u.protocol === 'wss:' ? 'https' : 'http', own = g.location.protocol.slice(0, -1), lower = source.toLowerCase();
+      function schemeMatches(a) { return a === scheme || (a === 'http' && scheme === 'https') || a === 'ws' || (a === 'wss' && scheme === 'https'); }
+      if (lower === '*') return true;
+      if (lower === "'self'") return u.protocol === g.location.protocol && u.host === g.location.host;
+      var only = /^([a-z][a-z0-9+.\-]*):$/.exec(lower);
+      if (only) return schemeMatches(only[1]);
+      var m = /^(?:([a-z][a-z0-9+.\-]*):\/\/)?(\*|(?:\*\.)?[a-z0-9\-]+(?:\.[a-z0-9\-]+)*)(?::(\d+|\*))?(\/[^?#]*)?$/i.exec(source);
+      if (!m || !schemeMatches((m[1] || own).toLowerCase())) return false;
+      var host = m[2].toLowerCase(), port = m[3];
+      if (host !== '*' && (host.indexOf('*.') === 0 ? u.hostname.slice(-(host.length - 1)) !== host.slice(1) : u.hostname !== host)) return false;
+      // No port in the source is the default port only.
+      if (port !== '*' && (port === undefined ? u.port !== '' : Number(port) !== Number(u.port || (scheme === 'https' ? 443 : 80)))) return false;
+      return pathMatches(m[4] || '', u.pathname);
+    }
+    // CSP3's path-part match: a path ending in '/' is a prefix, any other the whole path, piece by decoded piece.
+    function pathMatches(a, b) {
+      if (!a || (a === '/' && !b)) return true;
+      var exact = a.charAt(a.length - 1) !== '/', listA = a.split('/'), listB = b.split('/');
+      if (listA.length > listB.length || (exact && listA.length !== listB.length)) return false;
+      if (!exact) listA.pop();
+      function decoded(piece) { try { return decodeURIComponent(piece); } catch (e) { return piece; } }
+      return listA.every(function (piece, i) { return decoded(piece) === decoded(listB[i]); });
+    }
+  }
+
+  // A side panel's frame of one of the extension's own sites, which Nook shows in a view of its own laid over the frame
+  // (measured): under Nook's origin WebKit refuses the frame, and under the Chrome origin it blocks the framed page's
+  // scripts. The frame stays on its first, empty document. What the extension posts to it and what the site posts
+  // back cross through Nook as JSON, ports too. Nook gives its handler to the side panels of store builds only.
+  // ponytail: one hosted frame per panel, no ports through ports, a port lives as long as its frame; widen if an
+  // extension needs more.
+  function hostedFrames() {
+    var handlers = g.webkit && g.webkit.messageHandlers, nook = handlers && handlers.nookFrameHost, doc = g.document;
+    if (!inExtensionOrigin || !nook || !doc || g.top !== g) return;
+    var hosted = null;
+    function send(m) { try { nook.postMessage(m); } catch (e) {} }
+    function json(v) { try { return JSON.stringify(v); } catch (e) { return undefined; } }
+    function originOf(url) { try { var o = new URL(url).origin; return o && o !== 'null' ? o : null; } catch (e) { return null; } }
+    function normal(url) { try { var u = new URL(url); u.hash = ''; return u.href; } catch (e) { return null; } }
+    function px(v) { return parseFloat(v) || 0; }
+    // A message JSON cannot carry is dropped with one warning that names its type; nothing throws into the extension.
+    function dropped(message) {
+      var type = message && typeof message === 'object' && typeof message.type === 'string' ? message.type : typeof message;
+      console.warn('Nook: a message to the hosted frame cannot cross as JSON and was dropped: ' + type);
+    }
+    function relay(h, port, key) {
+      h.ports[key] = port;
+      port.onmessage = function (e) {
+        var d = json(e.data);
+        if (d === undefined) return dropped(e.data);
+        if (hosted === h) send({ op: 'port', token: h.token, key: key, data: d });
+      };
+    }
+    // The frame's content box in CSS pixels of the viewport; hidden when it takes no room, gone once it left the page.
+    function boxOf(h) {
+      var el = h.el, box = { state: 'gone', x: 0, y: 0, width: 0, height: 0 };
+      if (!el.isConnected || el.contentWindow !== h.win) return box;
+      var r = el.getBoundingClientRect(), cs = g.getComputedStyle(el);
+      box.x = r.left + el.clientLeft + px(cs.paddingLeft);
+      box.y = r.top + el.clientTop + px(cs.paddingTop);
+      box.width = Math.max(0, el.clientWidth - px(cs.paddingLeft) - px(cs.paddingRight));
+      box.height = Math.max(0, el.clientHeight - px(cs.paddingTop) - px(cs.paddingBottom));
+      box.state = box.width > 0 && box.height > 0 && cs.visibility !== 'hidden' ? 'shown' : 'hidden';
+      return box;
+    }
+    function measure() {
+      var h = hosted;
+      if (!h) return;
+      h.timer = null;
+      var box = boxOf(h), last = [box.state, box.x, box.y, box.width, box.height].join(' ');
+      if (last === h.last) return;
+      h.last = last;
+      send({ op: 'box', token: h.token, state: box.state, x: box.x, y: box.y, width: box.width, height: box.height });
+      if (box.state === 'gone') unhost();
+    }
+    // Measured once in the next turn after something that may move the frame: no timer runs while nothing changes.
+    function later() { var h = hosted; if (h && !h.timer) h.timer = setTimeout(measure, 0); }
+    function watch(h) {
+      if (typeof g.ResizeObserver === 'function') {
+        var sizes = new g.ResizeObserver(later);
+        sizes.observe(h.el);
+        if (doc.documentElement) sizes.observe(doc.documentElement);
+        h.watchers.push(function () { sizes.disconnect(); });
+      }
+      if (typeof g.MutationObserver === 'function') {
+        var changes = new g.MutationObserver(later);
+        changes.observe(doc, { subtree: true, childList: true, attributes: true });
+        h.watchers.push(function () { changes.disconnect(); });
+      }
+      g.addEventListener('resize', later);
+      doc.addEventListener('scroll', later, true);
+      h.watchers.push(function () { g.removeEventListener('resize', later); doc.removeEventListener('scroll', later, true); });
+    }
+    function unhost() {
+      var h = hosted;
+      if (!h) return;
+      hosted = null;
+      h.restore();
+      h.watchers.forEach(function (stop) { try { stop(); } catch (e) {} });
+      if (h.timer) clearTimeout(h.timer);
+    }
+    // Nook asks for the frame of the page that is starting to load `url`, and hosts it when there is one.
+    function host(token, url) {
+      var want = normal(url), origin = originOf(url), frames = doc.getElementsByTagName('iframe'), el = null;
+      for (var i = 0; i < frames.length; i++) {
+        if (normal(frames[i].src) !== want) continue;
+        // The frame hosted now is taken again only when no other has that address.
+        if (!el || (hosted && el === hosted.el)) el = frames[i];
+      }
+      var win = el && el.contentWindow;
+      if (!win || !want || !origin) return null;
+      // The same frame again (its address changed): its own postMessage comes back first.
+      if (hosted && hosted.el === el) unhost();
+      var h = { token: token, el: el, win: win, origin: origin, ports: {}, made: 0, last: '', timer: null, watchers: [] };
+      var original = win.postMessage;
+      // The frame's own postMessage, to the site with the wrapper as its sender: only for `*` or the site's origin, as
+      // the frame's would check; `/` is this page's origin, never the site's.
+      function post(message, options) {
+        var target = options, transfer = arguments[2];
+        if (options && typeof options === 'object') { target = options.targetOrigin; transfer = options.transfer; }
+        target = target === undefined ? '/' : String(target);
+        if (hosted !== h || (target !== '*' && originOf(target) !== h.origin)) return;
+        var data = json(message);
+        if (data === undefined) return dropped(message);
+        var keys = [];
+        (Array.isArray(transfer) ? transfer : []).forEach(function (port) {
+          if (!port || typeof port.postMessage !== 'function') return;
+          var key = 'p' + h.made++;
+          relay(h, port, key);
+          keys.push(key);
+        });
+        send({ op: 'post', token: h.token, data: data, targetOrigin: target, ports: keys });
+      }
+      try { win.postMessage = post; } catch (e) {}
+      // A frame whose document this page cannot reach (a sandbox without allow-same-origin) stays as it is.
+      if (win.postMessage !== post) return null;
+      unhost();
+      // The frame's own empty document paints white under Nook's view until the site has loaded (measured: about 1 s).
+      var opacity = el.style.opacity;
+      el.style.opacity = '0';
+      h.restore = function () {
+        try { if (win.postMessage === post) win.postMessage = original; } catch (e) {}
+        el.style.opacity = opacity;
+      };
+      hosted = h;
+      watch(h);
+      var box = boxOf(h), attributes = {};
+      h.last = [box.state, box.x, box.y, box.width, box.height].join(' ');
+      ['allow', 'sandbox', 'referrerpolicy', 'name'].forEach(function (k) { var v = el.getAttribute(k); if (v !== null) attributes[k] = v; });
+      return Object.assign(attributes, box);
+    }
+    // What the site posted to its parent, from its frame, with its real origin; ports become this page's.
+    function deliver(h, d) {
+      var data;
+      try { data = JSON.parse(d.data); } catch (e) { return; }
+      var ports = (Array.isArray(d.ports) ? d.ports : []).map(function (key) {
+        var channel = new MessageChannel();
+        relay(h, channel.port1, String(key));
+        return channel.port2;
+      });
+      var event;
+      try { event = new MessageEvent('message', { data: data, origin: String(d.origin), source: h.win, ports: ports }); } catch (e) { return; }
+      g.dispatchEvent(event);
+    }
+    g.addEventListener('nook-frame', function (e) {
+      var d = e.detail;
+      if (!d || typeof d !== 'object') return;
+      if (d.op === 'host') {
+        try { d.answer = host(String(d.token), String(d.url)); } catch (x) { d.answer = null; }
+        return;
+      }
+      var h = hosted;
+      if (!h || d.token !== h.token) return;
+      if (d.op === 'message') deliver(h, d);
+      else if (d.op === 'port' && h.ports.hasOwnProperty(d.key)) { try { h.ports[d.key].postMessage(JSON.parse(d.data)); } catch (x) {} }
+      // Nook could not show it after all: the frame is the page's own again.
+      else if (d.op === 'unhost') unhost();
+    });
+  }
+
   // Each part stands alone: a failure in one must never stop the extension's own code from loading.
-  [identity, globals, imports].forEach(function (part) { try { part(); } catch (e) {} });
+  [identity, globals, imports, blobURLs, hostedFrames].forEach(function (part) { try { part(); } catch (e) {} });
   var roots = g.browser && g.browser !== g.chrome ? [g.chrome, g.browser] : [g.chrome];
   roots.forEach(function (root) {
-    [channel, startup, answers, ownChannel, surface].forEach(function (part) { try { part(root); } catch (e) {} });
+    // newTabs after surface: tabGroups keeps WebKit's own tabs.get, from before the per-tab pass newTabs adds. external
+    // after surface too, which gives onMessageExternal where WebKit has none, and navigations, which gives the
+    // webNavigation events WebKit lacks.
+    [channel, startup, installed, answers, extensionPages, ownChannel, surface, external, alarms, newTabs, navigations].forEach(function (part) { try { part(root); } catch (e) {} });
   });
+  // After the channel, which it rides on.
+  try { webSockets(); } catch (e) {}
 })();

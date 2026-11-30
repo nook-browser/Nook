@@ -39,6 +39,9 @@ public class BrowserWindowState {
     /// Width for the AI assistant sidebar when visible
     public var aiSidebarWidth: CGFloat = 350
 
+    /// The width of an extension's side panel in this window, by extension, once the person dragged it here.
+    public var sidePanelWidths: [String: CGFloat] = [:]
+
     /// Usable width for sidebar content (excludes padding)
     public var sidebarContentWidth: CGFloat = 234
 

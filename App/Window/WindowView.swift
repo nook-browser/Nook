@@ -286,6 +286,9 @@ struct WindowView: View {
         let sidebarOnRight = nookSettings.sidebarPosition == .right
         let sidebarOnLeft = nookSettings.sidebarPosition == .left
         let bordered = !nookSettings.hideWebContentBorder
+        // An extension's side panel, outside the developer column; the card brings its own inset.
+        let sidePanel = ExtensionSidePanelHost.shared.panel(in: windowState)
+        let columnVisible = aiVisible || sidePanel != nil
 
         HStack(spacing: 0) {
             if aiAppearsOnTrailingEdge {
@@ -295,7 +298,13 @@ struct WindowView: View {
                 if aiVisible {
                     AISidebar()
                 }
+                if let sidePanel {
+                    ExtensionSidePanelColumn(panel: sidePanel)
+                }
             } else {
+                if let sidePanel {
+                    ExtensionSidePanelColumn(panel: sidePanel)
+                }
                 if aiVisible {
                     AISidebar()
                 }
@@ -304,10 +313,11 @@ struct WindowView: View {
                     .zIndex(10)
             }
         }
-        // Apply padding similar to regular sidebar: remove padding when sidebar/AI is visible on that side
-        // When sidebar is on left, AI appears on right (trailing); when sidebar is on right, AI appears on left (leading)
-        .padding(.trailing, !bordered || (sidebarVisible && sidebarOnRight) || (aiVisible && sidebarOnLeft) ? 0 : NookDesign.Chrome.pageInset)
-        .padding(.leading, !bordered || (sidebarVisible && sidebarOnLeft) || (aiVisible && sidebarOnRight) ? 0 : NookDesign.Chrome.pageInset)
+        // No outer padding on a side where the sidebar or the AI column sits flush with the window edge, or where a side
+        // panel brings its own inset. With the sidebar on the left those columns sit on the right (trailing), and the
+        // other way round.
+        .padding(.trailing, !bordered || (sidebarVisible && sidebarOnRight) || (columnVisible && sidebarOnLeft) ? 0 : NookDesign.Chrome.pageInset)
+        .padding(.leading, !bordered || (sidebarVisible && sidebarOnLeft) || (columnVisible && sidebarOnRight) ? 0 : NookDesign.Chrome.pageInset)
     }
 
     @ViewBuilder

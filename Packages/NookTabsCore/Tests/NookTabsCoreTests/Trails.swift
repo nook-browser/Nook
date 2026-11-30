@@ -136,6 +136,64 @@ struct TrailTests {
         checkInvariants(f.tree)
     }
 
+    @Test func adoptionMovesOnlyAnotherTabOfTheOpenersTabsSection() {
+        var f = Fixture()
+        let tabs = Parent.tabs(spaceID: f.spaceA)
+        let opener = f.tab("opener", in: tabs)
+        let loose = f.tab("loose", in: tabs)
+        let child = f.tab("child", in: .folder(itemID: opener))
+        let grand = f.tab("grand", in: .folder(itemID: child))
+        let folder = f.folder("folder", in: tabs)
+        let inFolder = f.tab("in folder", in: .folder(itemID: folder))
+        let pinned = f.tab("pinned", in: .pinned(spaceID: f.spaceA))
+        let pinnedFolder = f.folder("pinned folder", in: .pinned(spaceID: f.spaceA))
+        let inPinnedFolder = f.tab("in pinned folder", in: .folder(itemID: pinnedFolder))
+        let favorite = f.tab("fav", in: .favorites(spaceID: f.spaceA))
+        let otherSpace = f.tab("other", in: .tabs(spaceID: f.spaceB))
+
+        #expect(f.tree.mayAdopt(loose, openedFrom: opener))
+        // A tab in a folder of the Tabs section is a tab of that section too.
+        #expect(f.tree.mayAdopt(inFolder, openedFrom: opener))
+        // A pinned tab or a favorite may open the tab: it lands where `childTabPosition` puts it.
+        #expect(f.tree.mayAdopt(loose, openedFrom: pinned))
+        #expect(f.tree.mayAdopt(loose, openedFrom: favorite))
+
+        #expect(!f.tree.mayAdopt(opener, openedFrom: opener), "the opener itself")
+        #expect(!f.tree.mayAdopt(child, openedFrom: opener), "already in the trail")
+        #expect(!f.tree.mayAdopt(grand, openedFrom: opener), "deeper in the trail")
+        #expect(!f.tree.mayAdopt(opener, openedFrom: grand), "the opener sits in the tab's own trail")
+        #expect(!f.tree.mayAdopt(folder, openedFrom: opener), "a folder")
+        #expect(!f.tree.mayAdopt(pinned, openedFrom: opener), "a pinned tab")
+        #expect(!f.tree.mayAdopt(inPinnedFolder, openedFrom: opener), "a tab in a pinned folder")
+        #expect(!f.tree.mayAdopt(favorite, openedFrom: opener), "a favorite")
+        #expect(!f.tree.mayAdopt(otherSpace, openedFrom: opener), "another space's tab")
+        #expect(!f.tree.mayAdopt(loose, openedFrom: folder), "a folder opens nothing")
+        #expect(!f.tree.mayAdopt(loose, openedFrom: UUID()), "an opener that is no item")
+        #expect(!f.tree.mayAdopt(UUID(), openedFrom: opener), "a tab that is no item")
+    }
+
+    @Test func adoptionLeavesALiveFoldersTabsInIt() throws {
+        var f = Fixture()
+        let tabs = Parent.tabs(spaceID: f.spaceA)
+        let opener = f.tab("opener", in: tabs)
+        let live = UUID()
+        try f.tree.createFolder(id: live, title: "Pull Requests", in: tabs, after: opener, live: .githubPulls, now: fixedNow)
+        let inLive = f.tab("pr", in: .folder(itemID: live))
+        let underLiveTab = f.tab("opened from pr", in: .folder(itemID: inLive))
+        let plain = f.folder("plain", in: tabs)
+        let inPlain = f.tab("in plain", in: .folder(itemID: plain))
+
+        // A live folder's own tab that moves out is recorded as dismissed from it; a tab in the trail of one of its tabs
+        // records nothing, and moving out keeps it from being closed with that tab.
+        #expect(!f.tree.mayAdopt(inLive, openedFrom: opener), "a live folder's tab")
+        #expect(f.tree.mayAdopt(underLiveTab, openedFrom: opener), "a tab in a trail under a live folder's tab")
+        #expect(f.tree.mayAdopt(inPlain, openedFrom: opener), "a plain folder's tab")
+        // A head a live folder holds opens nothing here: a refresh that drops its row closes its whole trail with it.
+        #expect(!f.tree.mayAdopt(inPlain, openedFrom: inLive), "a head that is a live folder's tab")
+        #expect(!f.tree.mayAdopt(inPlain, openedFrom: underLiveTab), "a head in a trail under a live folder's tab")
+        #expect(f.tree.mayAdopt(opener, openedFrom: inPlain), "a head in an ordinary folder")
+    }
+
     @Test func rowsShowTrailsWhileOpen() {
         var f = Fixture()
         let tabs = Parent.tabs(spaceID: f.spaceA)

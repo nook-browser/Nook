@@ -27,10 +27,54 @@ enum ExtensionCompatPatcher {
     /// The permission the shim's channel to Nook rides on (`runtime.sendNativeMessage`).
     static let channelPermission = "nativeMessaging"
     /// Permissions whose APIs `ExtensionCompatBridge` answers natively. A package that declares
-    /// one gets the channel; a package that declares none is left without it.
-    static let bridgedPermissions: Set<String> = ["offscreen", "webNavigation", "idle", "notifications", "management", "identity", "sidePanel"]
+    /// one gets the channel; a package that declares none is left without it, unless its
+    /// background is a service worker, whose WebSocket rides on the channel: WebKit's own freezes the extension.
+    static let bridgedPermissions: Set<String> = ["offscreen", "webNavigation", "idle", "notifications", "management", "identity", "sidePanel", "debugger", "tabGroups", "downloads"]
     static let pageTag = "<script src=\"/\(shimFile)\"></script>"
     private static let maxPageBytes = 4 << 20
+
+    // MARK: - Patterns for extension pages
+
+    /// The schemes of extension pages that WebKit's match patterns take: its own, and Chrome's, which Nook registers for a
+    /// frame host's page. No other scheme of an extension page parses (measured). A content script
+    /// for them would run in another extension's page with that extension's API; Chrome refuses both schemes in a
+    /// content script's pattern, so no package needs one.
+    static let extensionPageSchemes = ["chrome-extension", "webkit-extension"]
+
+    /// Whether a match pattern or an address names one of those schemes.
+    static func namesExtensionPages(_ pattern: String) -> Bool {
+        let pattern = pattern.lowercased()
+        return extensionPageSchemes.contains { pattern.hasPrefix($0 + ":") }
+    }
+
+    /// Takes the patterns that name extension pages out of a manifest: from content scripts' `matches` (an entry left
+    /// with none goes, and the list when none is left), `host_permissions`, `optional_host_permissions`, and the host
+    /// entries of `permissions` and `optional_permissions`. Returns true when the manifest changed; a second run changes
+    /// nothing.
+    static func stripExtensionPagePatterns(_ manifest: inout [String: Any]) -> Bool {
+        func named(_ value: Any) -> Bool { (value as? String).map(namesExtensionPages) ?? false }
+        var changed = false
+        for key in ["host_permissions", "optional_host_permissions", "permissions", "optional_permissions"] {
+            guard let list = manifest[key] as? [Any], list.contains(where: named) else { continue }
+            manifest[key] = list.filter { !named($0) }
+            changed = true
+        }
+        if let scripts = manifest["content_scripts"] as? [[String: Any]],
+           scripts.contains(where: { ($0["matches"] as? [Any])?.contains(where: named) == true }) {
+            let kept = scripts.compactMap { entry -> [String: Any]? in
+                guard let matches = entry["matches"] as? [Any], matches.contains(where: named) else { return entry }
+                let kept = matches.filter { !named($0) }
+                guard !kept.isEmpty else { return nil }
+                var entry = entry
+                entry["matches"] = kept
+                return entry
+            }
+            // WebKit warns of an empty list ("Empty or invalid `content_scripts` manifest entry").
+            manifest["content_scripts"] = kept.isEmpty ? nil : kept
+            changed = true
+        }
+        return changed
+    }
 
     /// Puts the shim in the package at `root` and first in every context `manifest` declares, and
     /// returns true when `manifest` changed. Safe to repeat: it runs at install and at every launch.
@@ -140,12 +184,16 @@ enum ExtensionCompatPatcher {
 
     // MARK: - Channel
 
-    /// Adds the channel permission when the manifest declares an API the bridge answers and
-    /// does not already require native messaging itself.
+    /// Adds the channel permission when the manifest declares an API the bridge answers, or has a
+    /// service worker that loads the shim, and does not already require native messaging itself.
     private static func patchChannel(_ manifest: inout [String: Any]) -> Bool {
         var permissions = manifest["permissions"] as? [Any] ?? []
         let declared = Set(permissions.compactMap { $0 as? String })
-        guard !declared.isDisjoint(with: bridgedPermissions), !declared.contains(channelPermission) else { return false }
+        // WebKit runs `scripts` or a `page` named beside a `service_worker`, so then no worker needs the channel.
+        let background = manifest["background"] as? [String: Any]
+        let shimmedWorker = background?["scripts"] == nil && background?["page"] == nil
+            && (background?["service_worker"] as? String).map { (packagePath($0) as NSString).lastPathComponent == workerFile } ?? false
+        guard shimmedWorker || !declared.isDisjoint(with: bridgedPermissions), !declared.contains(channelPermission) else { return false }
         permissions.append(channelPermission)
         manifest["permissions"] = permissions
         return true

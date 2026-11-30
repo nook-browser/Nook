@@ -219,6 +219,10 @@ struct ExtensionConsentLines: View {
             return "Run a hidden page in the background"
         case "sidePanel":
             return "Open a panel of its own"
+        case "debugger":
+            return "Read and change the pages it can access, and click and type in them"
+        case "tabGroups":
+            return "See and manage your tab groups"
         case "alarms", "i18n", "runtime", "commands", "action":
             return "Run in the background and respond to browser events"
         default:

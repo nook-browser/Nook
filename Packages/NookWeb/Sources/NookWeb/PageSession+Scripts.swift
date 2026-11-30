@@ -178,7 +178,11 @@ extension PageSession {
     /// within a page). Takes the address from WebKit and tells everything that follows it.
     func addressChangedWithoutLoad(in webView: WKWebView?) {
         guard let webView, let url = webView.url else { return }
-        if self.url.absoluteString != url.absoluteString {
+        // The history item keeps the page's address while a pending load is what `webView.url` names, and the session's.
+        let change = CommittedAddress.afterSameDocumentChange(
+            view: url, item: webView.backForwardList.currentItem?.url, shown: self.url, committed: committedURL)
+        if webView === primaryWebView { committedURL = change.committed }
+        if change.shown != nil {
             let previous = self.url
             self.url = url
             // NOTE: Do NOT call syncTabAcrossWindows here. SPA navigations

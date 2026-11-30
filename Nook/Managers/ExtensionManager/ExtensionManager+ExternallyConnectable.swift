@@ -29,10 +29,16 @@ extension ExtensionManager {
     /// extension is disabled or removed. Verified for MV2 and MV3: MAIN world -> ISOLATED world
     /// -> background -> reply round trip works.
     ///
-    /// Trust note: the background receives these on `runtime.onMessage` as if from its own
-    /// content script, not on `onMessageExternal`. Any script on a listed origin can therefore
-    /// send them. Exposure is limited to the sane scheme and host patterns the extension itself
-    /// declared as externally connectable.
+    /// Trust note: any script on a listed origin can send these. Exposure is limited to the sane
+    /// scheme and host patterns the extension itself declared as externally connectable.
+    /// - Without the compat shim, the background receives them on `runtime.onMessage` as if from
+    ///   its own content script, stamped `sender: "page"`.
+    /// - With it (a store build), the bridge wraps the page's message and the shim
+    ///   (`scripts/extension-compat/shim.js`) takes the wrapper as a page's only when the sender's
+    ///   own address matches the bridge's `matches`. A context of the extension with
+    ///   `onMessageExternal` listeners gives it to them, with a web page's sender; one with none
+    ///   gives its `onMessage` listeners the stamped message. A wrapper from any other address is
+    ///   the content script's own message, delivered on `onMessage` as sent.
     nonisolated static func externallyConnectablePolyfill(runtimeId: String) -> String {
         let runtimeIdLiteral = (try? JSONSerialization.data(withJSONObject: runtimeId, options: [.fragmentsAllowed]))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "null"
@@ -608,7 +614,9 @@ extension ExtensionManager {
         else { return }
 
         let extensionDirName = manifestURL.deletingLastPathComponent().lastPathComponent
-        var changed = false
+        // No package keeps a pattern for extension pages: before the parse, so neither the consent sheet nor
+        // a grant ever sees one.
+        var changed = ExtensionCompatPatcher.stripExtensionPagePatterns(&manifest)
 
         // --- externally_connectable bridge content scripts ---
         let ecMatches = Self.acceptableExternallyConnectableMatches(
@@ -657,6 +665,8 @@ extension ExtensionManager {
                     }
                 } catch (_) {}
                 var bridgePorts = Object.create(null);
+                // A store build that got Nook's compat shim unwraps the page's message in its background.
+                var wrapForShim = \(store != nil && Self.compatShim != nil);
 
                 function currentRuntimeId() {
                     try {
@@ -711,7 +721,10 @@ extension ExtensionManager {
                     var options = data.options;
                     var outgoingMessage = message;
 
-                    if (outgoingMessage && typeof outgoingMessage === 'object') {
+                    if (wrapForShim) {
+                        // Wrapped here, in the isolated world, so a page cannot forge the wrapper.
+                        outgoingMessage = { __nookExternalMessage: 1, message: message };
+                    } else if (outgoingMessage && typeof outgoingMessage === 'object') {
                         // Always stamp page semantics; a sender the page supplied must not win,
                         // or it could pose as one of the extension's own contexts.
                         outgoingMessage = Object.assign({}, outgoingMessage, { sender: 'page' });
@@ -722,8 +735,8 @@ extension ExtensionManager {
                     }
 
                     var outgoingType = (
-                        outgoingMessage && typeof outgoingMessage === 'object' && outgoingMessage.type
-                    ) ? outgoingMessage.type : typeof outgoingMessage;
+                        message && typeof message === 'object' && message.type
+                    ) ? message.type : typeof message;
                     console.log('[NOOK-EC] Relay send type=' + outgoingType + ' version=' + (
                         outgoingMessage && typeof outgoingMessage === 'object' ? (outgoingMessage.version || '(none)') : '(n/a)'
                     ));

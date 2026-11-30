@@ -159,6 +159,7 @@ public enum NookDesign {
         public static let liftShadowOpacity: Double = 0.20
         public static let dropIndicatorHeight: CGFloat = 2
         public static let dropIndicatorDot: CGFloat = 6
+        public static let groupMarkWidth: CGFloat = 3      // an extension's tab group: the bar beside its tabs' rows
     }
 
     // MARK: - Type
@@ -216,6 +217,7 @@ public enum NookDesign {
         public static let mediaScrim = Color.black.opacity(0.35)           // controls over video
         public static let hairline = Color.primary.opacity(0.08)
         public static let unloadedOpacity: Double = 0.55
+        public static let groupWashOpacity: Double = 0.16  // an extension's tab group: where its color's wash over a row starts
         /// A selected favorite tile's fill, as Arc draws it: white, halved in an inactive window.
         public static func favoriteSelectedFill(dark: Bool, dimmed: Bool) -> Color {
             Color.white.opacity((dark ? 0.45 : 0.8) * (dimmed ? 0.5 : 1))

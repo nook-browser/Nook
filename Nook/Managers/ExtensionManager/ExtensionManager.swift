@@ -89,6 +89,16 @@ final class ExtensionManager: NSObject, ObservableObject,
     lazy var compatWebNavigation = ExtensionCompatWebNavigation(bridge: compatBridge)
     lazy var compatManagement = ExtensionCompatManagement(bridge: compatBridge)
     lazy var compatSidePanel = ExtensionCompatSidePanel(set: isDefaultSet ? nil : setID)
+    lazy var compatDebugger = ExtensionCompatDebugger(bridge: compatBridge)
+    /// Each store build's copy of its own sites' cookies, by extension id. Kept across unloads: one mirror per extension
+    /// runs its passes one at a time.
+    var siteCookieMirrors: [String: ExtensionCompatSiteCookies.Mirror] = [:]
+    /// The companion contexts that frame a store build's own site in its side panel.
+    lazy var frameHost = ExtensionFrameHost(manager: self)
+    /// The CDP loader id of the main-frame navigation under way in each debugged tab, from its start to its commit.
+    var debuggerLoaderIDs: [UUID: String] = [:]
+    /// Asked when a driven page would take first responder from another responder of a key window.
+    var debuggerMayTakeFocus: (NSResponder, WKWebView) -> Bool = { _, _ in false }
     /// The app's one notification delegate. The center holds it weakly.
     var notificationCenter: ExtensionNotificationCenter { .shared }
 

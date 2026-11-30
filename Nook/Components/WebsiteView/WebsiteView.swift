@@ -718,13 +718,13 @@ struct TabCompositorWrapper: NSViewRepresentable {
                     for subview in nsView.subviews.reversed() {
                         if subview is SplitDropCaptureView { continue }
                         if let webView = subview as? WKWebView, !webView.isHidden {
-                            window.makeFirstResponder(webView)
+                            ExtensionSidePanelHost.shared.moveKeyboard(to: webView, in: window)
                             return
                         }
                         // Split view: the selected pane's page
                         if let pane = subview as? SplitPaneView, pane.itemID == currentId,
                            let webView = pane.content.subviews.first(where: { $0 is WKWebView }) {
-                            window.makeFirstResponder(webView)
+                            ExtensionSidePanelHost.shared.moveKeyboard(to: webView, in: window)
                             return
                         }
                     }
@@ -968,6 +968,9 @@ struct TabCompositorWrapper: NSViewRepresentable {
     }
 
     private func webView(for session: PageSession, windowId: UUID) -> WKWebView {
+        // Every way a browser window shows a page ends here (selected, a split pane, a window's first selection): the
+        // person has seen it, so its certificate and password questions ask again.
+        browserManager.authenticationManager.unseenExtensionTabs.remove(session.itemID)
         // One view per window: the session's primary in the first window, clones elsewhere.
         guard let coordinator = browserManager.webViewCoordinator else { return session.activeWebView }
         return coordinator.createWebView(for: session, in: windowId)

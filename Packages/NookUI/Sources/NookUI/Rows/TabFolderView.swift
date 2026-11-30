@@ -119,6 +119,7 @@ public struct TabFolderView: View {
                 .environment(tabs)
         }
         .onChange(of: nameFieldFocused) { _, focused in
+            renameState.fieldFocused = focused
             if isRenaming && !focused { commitRename() }
         }
     }

@@ -20,6 +20,8 @@ final class ExtensionCompatIdentity: ExtensionCompatAPI {
     var present: ((_ url: URL, _ redirected: @escaping (URL) -> Bool, _ closed: @escaping () -> Void) -> (() -> Void)?)?
     /// A web view in no window, with the cookies of the space in front, for a flow without the person.
     var hiddenView: (() -> WKWebView?)?
+    /// Told, for the debug log, what a flow without the person did: addresses without their query, cookie counts only.
+    var log: ((String) -> Void)?
 
     private final class Flow {
         let reply: (Result<Any?, ExtensionCompatError>) -> Void
@@ -91,7 +93,8 @@ final class ExtensionCompatIdentity: ExtensionCompatAPI {
             // Unseen, as in Chrome: it succeeds only when the provider needs nothing from the person.
             let page = ExtensionCompatSilentPage(
                 view: view, extensionID: id, waitsAfterLoad: details["abortOnLoadForNonInteractive"] as? Bool == false,
-                limit: Self.silentLimit(details["timeoutMsForNonInteractive"]), mayLoad: Self.mayLoadUnseen) { _ = ends($0, true) }
+                limit: Self.silentLimit(details["timeoutMsForNonInteractive"]), mayLoad: Self.mayLoadUnseen, log: log
+            ) { _ = ends($0, true) }
             page.load(url)
             flow.close = { page.stop() }
         }
@@ -121,16 +124,51 @@ final class ExtensionCompatSilentPage: NSObject, WKNavigationDelegate, WKUIDeleg
     private let extensionID: String
     private let waitsAfterLoad: Bool
     private let mayLoad: (URL) -> Bool
+    private let log: ((String) -> Void)?
+    private let started = Date()
     private var done: ((Result<Any?, ExtensionCompatError>) -> Void)?
+
+    /// The view a flow without the person runs in, in no window. A configuration of its own, so no extension's
+    /// scripts run in the page.
+    static func view(dataStore: WKWebsiteDataStore, userAgent: String?) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = dataStore
+        // Nobody can click in it, so nothing in it plays.
+        configuration.mediaTypesRequiringUserActionForPlayback = .all
+        // By default WebKit suspends a page in no window about 3 s after it loads (measured), and with it the
+        // provider's script that redirects: the flow then ran out its limit.
+        configuration.preferences.inactiveSchedulingPolicy = .none
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 1024, height: 768), configuration: configuration)
+        view.customUserAgent = userAgent
+        return view
+    }
+
+    /// An address as the log shows it: no query, fragment or user, which may hold a code or a token.
+    static func logged(_ url: URL?) -> String {
+        guard let url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return "no address" }
+        parts.query = nil
+        parts.fragment = nil
+        parts.user = nil
+        parts.password = nil
+        return parts.string ?? "no address"
+    }
+
+    /// Whether the store sends `cookie` to `url`'s host.
+    static func isSent(_ cookie: HTTPCookie, to url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        let domain = cookie.domain.lowercased().drop { $0 == "." }
+        return host == domain || host.hasSuffix("." + domain)
+    }
 
     /// `waitsAfterLoad`: the provider redirects from script, so a loaded page is not yet a failure.
     /// `mayLoad` is asked about every address the page itself would go to.
-    init(view: WKWebView, extensionID: String, waitsAfterLoad: Bool, limit: TimeInterval,
-         mayLoad: @escaping (URL) -> Bool, done: @escaping (Result<Any?, ExtensionCompatError>) -> Void) {
+    init(view: WKWebView, extensionID: String, waitsAfterLoad: Bool, limit: TimeInterval, mayLoad: @escaping (URL) -> Bool,
+         log: ((String) -> Void)? = nil, done: @escaping (Result<Any?, ExtensionCompatError>) -> Void) {
         self.view = view
         self.extensionID = extensionID
         self.waitsAfterLoad = waitsAfterLoad
         self.mayLoad = mayLoad
+        self.log = log
         self.done = done
         super.init()
         view.navigationDelegate = self
@@ -138,7 +176,17 @@ final class ExtensionCompatSilentPage: NSObject, WKNavigationDelegate, WKUIDeleg
         DispatchQueue.main.asyncAfter(deadline: .now() + limit) { [weak self] in self?.end(.failure(Self.needsPerson)) }
     }
 
-    func load(_ url: URL) { view.load(URLRequest(url: url)) }
+    func load(_ url: URL) {
+        // A space's saved session cookies are set on its store as its profile is made, at launch with the flow. The
+        // store answers in order, so its answer comes after them and the first request carries them.
+        view.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self, self.done != nil else { return }
+            // A count: log lines are public, and cookie names are the site's own.
+            let sent = cookies.filter { Self.isSent($0, to: url) }.count
+            self.log?("silent flow of \(self.extensionID) starts at \(Self.logged(url)), cookies for the host: \(sent)")
+            self.view.load(URLRequest(url: url))
+        }
+    }
 
     func stop() {
         done = nil
@@ -150,6 +198,11 @@ final class ExtensionCompatSilentPage: NSObject, WKNavigationDelegate, WKUIDeleg
     private func end(_ result: Result<Any?, ExtensionCompatError>) {
         guard let done else { return }
         self.done = nil
+        let elapsed = String(format: "%.1f s", Date().timeIntervalSince(started))
+        switch result {
+        case .success(let address): log?("silent flow of \(extensionID) reached \(Self.logged((address as? String).flatMap(URL.init))) after \(elapsed)")
+        case .failure(let error): log?("silent flow of \(extensionID) ended after \(elapsed): \(error.message)")
+        }
         done(result)
     }
 
@@ -175,6 +228,10 @@ final class ExtensionCompatSilentPage: NSObject, WKNavigationDelegate, WKUIDeleg
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { end(.failure(Self.notLoaded)) }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        log?("silent flow of \(extensionID) committed \(Self.logged(webView.url))")
+    }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         // As in Chrome, a page that loads and stays is one that wants the person.

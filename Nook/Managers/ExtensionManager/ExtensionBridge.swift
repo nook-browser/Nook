@@ -334,7 +334,9 @@ final class ExtensionTabAdapter: NSObject, WKWebExtensionTab {
     }
 
     func zoomFactor(for extensionContext: WKWebExtensionContext) -> Double {
-        Double(session?.webView?.pageZoom ?? 1.0)
+        // The debugger's probe learns which tab the extension named from this question.
+        manager?.compatDebugger.sawTab(itemID, in: extensionContext)
+        return Double(session?.webView?.pageZoom ?? 1.0)
     }
 
     func shouldGrantPermissionsOnUserGesture(for extensionContext: WKWebExtensionContext) -> Bool {

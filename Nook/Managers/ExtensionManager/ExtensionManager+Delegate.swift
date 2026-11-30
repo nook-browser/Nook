@@ -53,6 +53,8 @@ extension ExtensionManager {
             // WKWebExtension framework uses its own internal delegate to load
             // webkit-extension:// URLs. Overriding it breaks popup loading.
             let delegate = PopupUIDelegate(webView: webView)
+            delegate.extensionName = extensionContext.webExtension.displayName
+            delegate.presentsDialogs = false
             self.popupUIDelegate = delegate
             webView.uiDelegate = delegate
 
@@ -333,6 +335,7 @@ extension ExtensionManager {
               let spaceID = window.spaceID
         else {
             if let itemID = openTabOutOfSight(url) {
+                if !configuration.shouldBeActive { loadAtOnce(itemID) }
                 completionHandler(adapter(for: itemID), nil)
             } else {
                 completionHandler(nil, Self.noWindowError())
@@ -346,9 +349,20 @@ extension ExtensionManager {
             completionHandler(nil, NSError(domain: "ExtensionManager", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not open tab"]))
             return
         }
+        if !configuration.shouldBeActive { loadAtOnce(itemID) }
         if configuration.shouldBeMuted { bm.tabs.session(for: itemID)?.setMuted(true) }
         Self.logger.info("Extension opened tab \(url.absoluteString, privacy: .public)")
         completionHandler(adapter(for: itemID), nil)
+    }
+
+    /// A tab opened behind the one in front loads now, as in Chrome: until it does, it reports itself loaded while
+    /// scripts and frames cannot reach it. It loads as background warming does, so it counts as just used within the
+    /// loaded-tab budget.
+    private func loadAtOnce(_ itemID: UUID) {
+        guard let bm = browserManagerRef, let session = bm.tabs.ensureSession(for: itemID) else { return }
+        // Nobody sees the page yet: no certificate or password question for it until a window shows it.
+        bm.authenticationManager.unseenExtensionTabs.insert(itemID)
+        bm.compositorManager.load(session)
     }
 
     /// Opens one tab for an extension. When the URL is one of its own pages, `PageSession` builds
@@ -365,30 +379,21 @@ extension ExtensionManager {
         _ url: URL, configuration: WKWebExtension.WindowConfiguration,
         extensionContext: WKWebExtensionContext, controller: WKWebExtensionController
     ) -> ExtensionPopupWindow? {
-        openExtensionPopupWindow(url, frame: configuration.frame, focused: configuration.shouldBeFocused,
-                                 extensionContext: extensionContext, controller: controller)
-    }
-
-    /// The same window for a caller that is not WebKit: the side panel page. `closed` runs when it goes.
-    func openExtensionPopupWindow(
-        _ url: URL, frame: CGRect, focused: Bool, extensionContext: WKWebExtensionContext,
-        controller: WKWebExtensionController, closed: (() -> Void)? = nil
-    ) -> ExtensionPopupWindow? {
         guard let webConfig = extensionContext.webViewConfiguration else { return nil }
         let popup = ExtensionPopupWindow(
             url: url,
-            frame: frame,
+            frame: configuration.frame,
             configuration: webConfig,
             title: extensionContext.webExtension.displayName ?? "Extension",
             controller: controller,
             onClose: { [weak self] window in
                 self?.extensionPopupWindows.removeAll { $0 === window }
-                closed?()
             })
+        popup.tab.sawTab = { [weak self] id, context in self?.compatDebugger.sawTab(id, in: context) }
         extensionPopupWindows.append(popup)
         controller.didOpenWindow(popup)
         controller.didOpenTab(popup.tab)
-        if focused { popup.show() } else { popup.window.orderFront(nil) }
+        if configuration.shouldBeFocused { popup.show() } else { popup.window.orderFront(nil) }
         Self.logger.info("Extension opened popup window \(url.lastPathComponent, privacy: .public)")
         return popup
     }
@@ -954,6 +959,11 @@ extension ExtensionManager {
         completionHandler:
             @escaping (Set<WKWebExtension.MatchPattern>, Date?) -> Void
     ) {
+        // A pattern for extension pages is never granted, and never shown to the person.
+        let refused = matchPatterns.filter { !$0.mayBeGranted }
+        refused.forEach { extensionContext.setPermissionStatus(.deniedExplicitly, for: $0) }
+        let matchPatterns = matchPatterns.subtracting(refused)
+        guard !matchPatterns.isEmpty else { return completionHandler([], nil) }
         let displayName =
             extensionContext.webExtension.displayName ?? "Extension"
         presentPermissionPrompt(
@@ -1002,9 +1012,10 @@ extension ExtensionManager {
         for extensionContext: WKWebExtensionContext,
         completionHandler: @escaping (Set<URL>, Date?) -> Void
     ) {
-        // Check each URL against the extension's granted permissions
+        // Check each URL against the extension's granted permissions. An extension page's address is never granted.
         var granted = Set<URL>()
         var needsPrompt = Set<URL>()
+        let urls = urls.filter { !ExtensionCompatPatcher.namesExtensionPages($0.absoluteString) }
 
         for url in urls {
             let status = extensionContext.permissionStatus(for: url)

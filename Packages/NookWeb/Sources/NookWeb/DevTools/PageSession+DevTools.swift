@@ -4,6 +4,7 @@
 //  Nook
 //
 //  Developer Mode on a page: the capture handler on each of its views, and the evaluate field.
+//  A debugger client forces the same capture on the page it drives.
 //
 
 import Foundation
@@ -19,13 +20,32 @@ extension PageSession {
         return views
     }
 
-    /// Developer Mode changed: script and handler on or off for every view, capture made or dropped.
+    /// Developer Mode changed: script and handler on or off for every view, capture made or dropped. A capture a
+    /// debugger client forced stays, with bodies only while Developer Mode shows them: the capture drops the ones the
+    /// document shown still posts.
+    /// ponytail: turned on while a client is attached, the document shown keeps its capture without bodies until it
+    /// loads again, and the dev MCP's `network` detail finds no bodies on a page whose capture only a client forced.
     func setDeveloperMode(_ on: Bool) {
+        let bodies = on
+        let on = on || captureForced
         for view in allViews {
-            DevCaptureScript.setInstalled(on, in: view.configuration.userContentController)
+            DevCaptureScript.setInstalled(on, bodies: bodies, in: view.configuration.userContentController)
             on ? attachDevCaptureHandler(to: view) : detachDevCaptureHandler(from: view)
         }
         if on, devCapture == nil, primaryWebView != nil { devCapture = DevCapture() }
+        devCapture?.keepsBodies = bodies
+        if !on { devCapture = nil }
+    }
+
+    /// A debugger client attached (on) or left (off): capture on this page's views, and on the document it shows
+    /// now, whatever Developer Mode says. Off leaves Developer Mode's own capture as it was.
+    public func setCaptureForced(_ on: Bool) {
+        captureForced = on
+        guard on || !developerModeOn else { return }
+        for view in allViews {
+            on ? attachDevCaptureHandler(to: view) : detachDevCaptureHandler(from: view)
+            DevCaptureScript.setForced(on, bodies: developerModeOn, in: view)
+        }
         if !on { devCapture = nil }
     }
 
@@ -36,6 +56,7 @@ extension PageSession {
         controller.removeScriptMessageHandler(forName: DevPickerScript.handlerName, contentWorld: DevPickerScript.world)
         controller.add(self, contentWorld: DevPickerScript.world, name: DevPickerScript.handlerName)
         if devCapture == nil { devCapture = DevCapture() }
+        devCapture?.keepsBodies = developerModeOn
     }
 
     func detachDevCaptureHandler(from webView: WKWebView) {
