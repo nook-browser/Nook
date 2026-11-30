@@ -252,8 +252,9 @@ struct KeyCombination: Hashable, Codable {
         self.modifiers = modifiers
     }
 
-    /// Arrow keys arrive from NSEvent as private-use function-key characters; store and match them by name.
+    /// Arrow and function keys arrive from NSEvent as private-use characters; store and match them by name.
     static func keyName(_ key: String) -> String {
+        if let functionKey = functionKeyName(for: key) { return functionKey }
         switch key {
         case "\u{F700}": return "up"
         case "\u{F701}": return "down"
@@ -263,6 +264,20 @@ struct KeyCombination: Hashable, Codable {
         case "\t", "\u{19}": return "tab"
         default: return key
         }
+    }
+
+    private static func functionKeyName(for key: String) -> String? {
+        guard key.unicodeScalars.count == 1, let scalar = key.unicodeScalars.first,
+              (NSF1FunctionKey...NSF12FunctionKey).contains(Int(scalar.value)) else { return nil }
+        return "f\(Int(scalar.value) - NSF1FunctionKey + 1)"
+    }
+
+    static func functionKeyCharacter(for name: String) -> Character? {
+        guard name.hasPrefix("f"), let number = Int(name.dropFirst()),
+              (1...12).contains(number),
+              name == "f\(number)",
+              let scalar = UnicodeScalar(NSF1FunctionKey + number - 1) else { return nil }
+        return Character(scalar)
     }
 
     /// Menu style: "⌃⌥⇧⌘T".
@@ -318,7 +333,7 @@ struct KeyCombination: Hashable, Codable {
         if event.modifierFlags.contains(.control) { modifiers.insert(.control) }
         if event.modifierFlags.contains(.shift) { modifiers.insert(.shift) }
 
-        self.key = key
+        self.key = Self.functionKeyName(for: key) ?? key
         self.modifiers = modifiers
     }
 }
