@@ -1364,7 +1364,10 @@ final class ResumeOnce<T> {
         run?(value)
     }
 
+    // A replaced dialog is released inside SwiftUI's teardown; answer WebKit on the next turn, not there.
     deinit {
-        body?(fallback)
+        guard let run = body else { return }
+        let value = fallback
+        DispatchQueue.main.async { run(value) }
     }
 }

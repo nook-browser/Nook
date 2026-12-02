@@ -1021,6 +1021,12 @@ extension ExtensionManager {
             return
         }
 
+        // No tab: a tabs.query or similar, which Chrome answers without asking. A dialog here hung the query.
+        if tab == nil {
+            completionHandler(granted, nil)
+            return
+        }
+
         // Prompt only for URLs not covered by existing permissions
         let displayName =
             extensionContext.webExtension.displayName ?? "Extension"
