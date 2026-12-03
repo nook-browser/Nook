@@ -46,6 +46,8 @@ extension ExtensionManager {
         }
 
         popover.behavior = .transient
+        // Without this, closing the popup clears focus from a field clicked behind it.
+        ExtensionPopupFocus.keepParentFocus
 
         if let webView = action.popupWebView {
             webView.isInspectable = true
