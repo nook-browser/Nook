@@ -1058,12 +1058,20 @@ extension ExtensionManager {
                         requestedHostPermissions: urlStrings,
                         optionalHostPermissions: [],
                         isRuntimeRequest: true,
+                        onGrantAll: { [weak self] in
+                            bm.closeDialog()
+                            let everywhere = ExtensionSiteAccess.allowEveryWebsite(extensionContext)
+                            self?.persistGrantedOptionalPermissions(for: extensionContext, sites: everywhere)
+                            decide(true)
+                        },
                         onGrant: {
                             bm.closeDialog()
                             decide(true)
                         },
                         onDeny: {
                             bm.closeDialog()
+                            // Only a pressed Cancel refuses; a dialog that went away some other way asks again.
+                            ExtensionSiteAccess.refuse(needsPrompt, in: extensionContext)
                             decide(false)
                         },
                         extensionLogo: extensionContext.webExtension.icon(

@@ -803,6 +803,24 @@ extension ExtensionManager {
         }
     }
 
+    /// Forgets every site the extension was allowed or refused since install, so it asks again.
+    func resetSiteAccess(_ extensionId: String) {
+        if let entity = fetchEntity(id: extensionId) {
+            entity.grantedOptionalMatchPatterns = nil
+            do {
+                try context.save()
+            } catch {
+                Self.logger.error("Failed to save site access reset: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        guard let extensionContext = extensionContexts[extensionId] else { return }
+        ExtensionSiteAccess.reset(extensionContext)
+        // The reset also took the grants navigation adds for hosts the manifest covers.
+        for session in browserManagerRef?.tabs.sessions ?? [] where openedTabIDs.contains(session.itemID) {
+            grantExtensionAccessToURL(session.url, private: session.isPrivate)
+        }
+    }
+
     func uninstallExtension(_ extensionId: String) {
         // Storage is keyed by ID, so anything left behind would be inherited by the next package
         // installed under this ID. The fetch starts before the context unloads; removal works on

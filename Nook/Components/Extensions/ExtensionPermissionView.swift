@@ -21,6 +21,8 @@ struct ExtensionPermissionView: View {
     var source: ExtensionSource? = nil
     var version: String = ""
     var replacing: InstalledExtension? = nil
+    /// Set for a prompt about one site, which then also offers every website.
+    var onGrantAll: (() -> Void)? = nil
     let onGrant: () -> Void
     let onDeny: () -> Void
     let extensionLogo: NSImage
@@ -80,6 +82,9 @@ struct ExtensionPermissionView: View {
                 }
                 .keyboardShortcut(.cancelAction)
                 Spacer()
+                if let onGrantAll {
+                    Button("Allow on Every Website", action: onGrantAll)
+                }
                 Button(grantTitle) {
                     onGrant()
                 }
