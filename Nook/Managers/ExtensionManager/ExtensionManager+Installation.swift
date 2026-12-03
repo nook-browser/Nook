@@ -555,6 +555,8 @@ extension ExtensionManager {
             for m in optionalMatches where savedMatches.contains(String(describing: m)) {
                 extensionContext.setPermissionStatus(.grantedExplicitly, for: m)
             }
+            // Sites allowed from a URL prompt are in no manifest list.
+            ExtensionSiteAccess.restore(savedMatches, to: extensionContext)
             extensionContext.hasAccessToPrivateData = entity.allowsPrivateBrowsing
         }
 

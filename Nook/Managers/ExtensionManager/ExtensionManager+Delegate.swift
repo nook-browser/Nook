@@ -251,7 +251,8 @@ extension ExtensionManager {
     private func persistGrantedOptionalPermissions(
         for extensionContext: WKWebExtensionContext,
         permissions: Set<WKWebExtension.Permission> = [],
-        matchPatterns: Set<WKWebExtension.MatchPattern> = []
+        matchPatterns: Set<WKWebExtension.MatchPattern> = [],
+        sites: Set<String> = []
     ) {
         let extensionId = extensionContext.uniqueIdentifier
         let predicate = #Predicate<ExtensionEntity> { $0.id == extensionId }
@@ -264,7 +265,7 @@ extension ExtensionManager {
         let existingPerms = Set(entity.grantedOptionalPermissions ?? [])
         entity.grantedOptionalPermissions = Array(existingPerms.union(newPerms))
 
-        let newMatches = matchPatterns.map { String(describing: $0) }
+        let newMatches = matchPatterns.map { String(describing: $0) } + sites
         let existingMatches = Set(entity.grantedOptionalMatchPatterns ?? [])
         entity.grantedOptionalMatchPatterns = Array(existingMatches.union(newMatches))
 
@@ -1038,7 +1039,13 @@ extension ExtensionManager {
         }
 
         let urlStrings = needsPrompt.map { $0.absoluteString }.sorted()
-        let decide = ResumeOnce(fallback: false) { completionHandler($0 ? urls : granted, nil) }
+        // A private page's site is never written to disk.
+        let isPrivate = (tab as? ExtensionTabAdapter)?.isPrivate == true
+        let decide = ResumeOnce(fallback: false) { [weak self] allow in
+            guard allow else { return completionHandler(granted, nil) }
+            let sites = ExtensionSiteAccess.granted(to: extensionContext) { completionHandler(urls, nil) }
+            if !isPrivate { self?.persistGrantedOptionalPermissions(for: extensionContext, sites: sites) }
+        }
 
         bm.showDialog {
             StandardDialog(
