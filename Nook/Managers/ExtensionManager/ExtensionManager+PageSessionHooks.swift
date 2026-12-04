@@ -52,6 +52,22 @@ extension ExtensionManager {
         return browserManagerRef?.tabs.selectedSession(in: window).flatMap { adapter(for: $0.itemID) }
     }
 
+    func actionContext(for id: String, in window: BrowserWindowState) -> WKWebExtensionContext? {
+        guard let context = getExtensionContext(for: id), context.isLoaded,
+              !(window.isIncognito || window.privateTree != nil) || context.hasAccessToPrivateData else { return nil }
+        return context
+    }
+
+    func triggerAction(for id: String, in window: BrowserWindowState) {
+        guard let context = actionContext(for: id, in: window) else { return }
+        if context.webExtension.hasBackgroundContent {
+            context.loadBackgroundContent { error in
+                if let error { Self.logger.error("Background wake failed: \(error.localizedDescription, privacy: .public)") }
+            }
+        }
+        performAction(context, for: actionAdapter(in: window))
+    }
+
     /// Clicks an extension's action. WebKit ignores every click while it believes a popup is
     /// open, so a popover it still holds but no longer shows is closed first. Reading
     /// `popupPopover` would build and load a new popup, hence the weak reference.

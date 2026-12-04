@@ -47,23 +47,26 @@ final class LookupManager {
     /// Whether Shift-Return may start a lookup from `window`: with the setting on, never in a
     /// private window, since the answer is a file on disk, and only with a model to write it.
     func isAvailable(in window: BrowserWindowState) -> Bool {
-        browserManager?.nookSettings?.lookupEnabled != false && !window.isIncognito && hasModel
+        browserManager?.nookSettings?.lookupEnabled != false && !window.isIncognito && window.privateTree == nil && hasModel
     }
 
     /// Asked on every palette keystroke, so it builds nothing.
     private var hasModel: Bool {
-        if browserManager?.aiService?.hasPlainProvider == true { return true }
-        if #available(macOS 26, *) { return OnDeviceLookupModel.isAvailable }
+        if browserManager?.aiService?.hasSearchProvider == true { return true }
+        return hasOnDeviceModel
+    }
+
+    private var hasOnDeviceModel: Bool {
+        if #available(macOS 26, *) {
+            return browserManager?.aiService?.usesOnDeviceLookup != false && OnDeviceLookupModel.isAvailable
+        }
         return false
     }
 
-    /// The connected provider when it is the active one and usable, else the system model.
     private func model() -> (model: LookupModel, together: Bool)? {
-        if let plain = browserManager?.aiService?.plainProvider() {
-            return (ProviderLookupModel(provider: plain.provider, model: plain.model, config: plain.config), true)
-        }
-        if #available(macOS 26, *), OnDeviceLookupModel.isAvailable { return (OnDeviceLookupModel(), false) }
-        return nil
+        if #available(macOS 26, *), hasOnDeviceModel { return (OnDeviceLookupModel(), false) }
+        guard let search = browserManager?.aiService?.searchProvider() else { return nil }
+        return (ProviderLookupModel(provider: search.provider, model: search.model, config: search.config), true)
     }
 
     // MARK: - Running
