@@ -10,6 +10,10 @@ import NookSettings
 import SwiftUI
 import NookDesign
 
+private extension AIModelConfig {
+    var selection: AIConfiguration.ModelSelection { .init(providerId: providerId, modelId: id) }
+}
+
 struct SettingsAITab: View {
     @Environment(\.nookSettings) var nookSettings
     @Environment(AIConfigService.self) var configService
@@ -27,6 +31,7 @@ struct SettingsAITab: View {
     @State private var customProviderURL: String = ""
     @State private var customProviderKey: String = ""
     @State private var addModelId: String = ""
+    @State private var addModelProviderId: String?
     @State private var showFetchedModels: Bool = false
 
     var body: some View {
@@ -158,6 +163,42 @@ struct SettingsAITab: View {
                 }
             }
 
+            Section("Search model") {
+                Toggle("Use the AI Chat model for search", isOn: Binding(
+                    get: { !configService.useSeparateSearchModel },
+                    set: { configService.useSeparateSearchModel = !$0 }
+                ))
+                if configService.useSeparateSearchModel {
+                    Picker("Model", selection: Binding(
+                        get: {
+                            guard let choice = configService.config.searchModel,
+                                  configService.searchProviders.contains(where: { $0.id == choice.providerId }) else { return nil }
+                            return choice
+                        },
+                        set: { configService.searchModelOverride = $0 }
+                    )) {
+                        Text("Choose a model").tag(nil as AIConfiguration.ModelSelection?)
+                        ForEach(configService.searchProviders) { provider in
+                            ForEach(configService.modelsForProvider(provider.id)) { model in
+                                Text("\(model.displayName) — \(provider.displayName)")
+                                    .tag(Optional(model.selection))
+                            }
+                        }
+                    }
+                    let unconfigured = configService.providers.filter {
+                        $0.isEnabled && $0.providerType != .appleIntelligence && configService.modelsForProvider($0.id).isEmpty
+                    }
+                    if !unconfigured.isEmpty {
+                        Text("No models added for \(unconfigured.map(\.displayName).joined(separator: ", ")). Add one in Models below without changing your chat model.")
+                            .font(NookDesign.Font.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text("Used by Look It Up and Find in Tabs & History with AI. Does not change AI Chat.")
+                    .font(NookDesign.Font.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             // MARK: - Models
             Section("Models") {
                 if configService.models.isEmpty {
@@ -166,7 +207,8 @@ struct SettingsAITab: View {
                         .font(NookDesign.Font.secondary)
                 }
 
-                ForEach(configService.models.filter { $0.providerId != AppleIntelligenceProvider.providerId || AppleIntelligenceProvider.isAvailable }) { model in
+                ForEach(configService.models.filter { $0.providerId != AppleIntelligenceProvider.providerId || AppleIntelligenceProvider.isAvailable }, id: \.selection) { model in
+                    let isActive = configService.activeModel?.selection == model.selection
                     HStack {
                         VStack(alignment: .leading, spacing: NookDesign.Spacing.xxs) {
                             Text(model.displayName)
@@ -177,19 +219,19 @@ struct SettingsAITab: View {
                         }
                         Spacer()
 
-                        if configService.config.activeModelId == model.id {
+                        if isActive {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(Color.accentColor)
                                 .font(NookDesign.Font.body)
                         }
 
-                        Button(action: { configService.setActiveModel(model.id) }) {
-                            Text(configService.config.activeModelId == model.id ? "Active" : "Use")
+                        Button(action: { configService.setActiveModel(model.id, providerId: model.providerId) }) {
+                            Text(isActive ? "Active" : "Use")
                                 .font(NookDesign.Font.caption)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(configService.config.activeModelId == model.id)
+                        .disabled(isActive)
 
                         Button(action: {
                             configService.removeModel(model.id, providerId: model.providerId)
@@ -202,20 +244,31 @@ struct SettingsAITab: View {
                     }
                 }
 
-                // Add by ID
-                HStack {
-                    TextField("Add model by ID (e.g., gpt-4o)", text: $addModelId)
-                        .textFieldStyle(.roundedBorder)
-                        .font(NookDesign.Font.secondary)
-                    Button("Add") {
-                        guard !addModelId.isEmpty,
-                              let providerId = configService.config.activeProviderId else { return }
-                        configService.addModelById(addModelId, displayName: nil, providerId: providerId)
-                        addModelId = ""
+                let providers = configService.providers.filter { $0.isEnabled && $0.providerType != .appleIntelligence }
+                let target = providers.first { $0.id == addModelProviderId }
+                    ?? providers.first { $0.id == configService.config.activeProviderId } ?? providers.first
+                let modelId = addModelId.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !providers.isEmpty {
+                    Picker("Add model for", selection: Binding(
+                        get: { target?.id }, set: { addModelProviderId = $0 }
+                    )) {
+                        ForEach(providers) { provider in
+                            Text(provider.displayName).tag(Optional(provider.id))
+                        }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(addModelId.isEmpty || configService.config.activeProviderId == nil)
+                    HStack {
+                        TextField("Model ID (e.g., gpt-4o)", text: $addModelId)
+                            .textFieldStyle(.roundedBorder)
+                            .font(NookDesign.Font.secondary)
+                        Button("Add") {
+                            guard !modelId.isEmpty, let target else { return }
+                            configService.addModelById(modelId, displayName: nil, providerId: target.id)
+                            addModelId = ""
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(modelId.isEmpty || target == nil)
+                    }
                 }
 
                 // Fetch from provider

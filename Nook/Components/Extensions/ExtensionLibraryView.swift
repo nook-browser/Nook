@@ -428,16 +428,7 @@ private struct ExtensionGridItem: View {
     }
 
     private func triggerExtensionAction() {
-        guard let ctx = ExtensionSetRegistry.shared.manager(for: windowState).getExtensionContext(for: ext.id) else { return }
-
-        if ctx.webExtension.hasBackgroundContent {
-            ctx.loadBackgroundContent { error in
-                if let error { Logger(subsystem: "com.nook.browser", category: "ExtensionLibrary").error("Background wake failed: \(error.localizedDescription, privacy: .public)") }
-            }
-        }
-
-        let adapter = ExtensionSetRegistry.shared.manager(for: windowState).actionAdapter(in: windowState)
-        ExtensionSetRegistry.shared.manager(for: windowState).performAction(ctx, for: adapter)
+        ExtensionSetRegistry.shared.manager(for: windowState).triggerAction(for: ext.id, in: windowState)
     }
 
     private func refreshBadge() {

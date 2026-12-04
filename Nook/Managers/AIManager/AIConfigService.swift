@@ -44,12 +44,36 @@ class AIConfigService {
         }
     }
 
+    var useSeparateSearchModel: Bool {
+        get { config.useSeparateSearchModel == true }
+        set {
+            config.useSeparateSearchModel = newValue
+            save()
+        }
+    }
+
+    var searchModelOverride: AIConfiguration.ModelSelection? {
+        get { config.searchModelOverride }
+        set {
+            config.searchModelOverride = newValue
+            save()
+        }
+    }
+
+    var searchProviders: [AIProviderConfig] {
+        providers.filter { provider in
+            guard provider.isEnabled else { return false }
+            if provider.providerType == .appleIntelligence { return AppleIntelligenceProvider.isAvailable }
+            return !provider.providerType.requiresAPIKey || !provider.apiKey.isEmpty
+        }
+    }
+
     var activeProvider: AIProviderConfig? {
         config.providers.first { $0.id == config.activeProviderId }
     }
 
     var activeModel: AIModelConfig? {
-        config.models.first { $0.id == config.activeModelId }
+        config.models.first { $0.id == config.activeModelId && $0.providerId == config.activeProviderId }
     }
 
     var activeProviderType: AIProviderType? {
@@ -61,10 +85,14 @@ class AIConfigService {
     var ollamaModels: [AIModelConfig] = []
     var isFetchingModels: Bool = false
 
-    init() {
+    convenience init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let nookDir = appSupport.appendingPathComponent(SharedSupportFolder.name)
-        self.configURL = nookDir.appendingPathComponent("ai_config.json")
+        self.init(configURL: nookDir.appendingPathComponent("ai_config.json"), defaults: .standard)
+    }
+
+    init(configURL: URL, defaults: UserDefaults) {
+        self.configURL = configURL
 
         // Load or create default config
         if let loaded = AIConfigService.load(from: configURL) {
@@ -73,10 +101,17 @@ class AIConfigService {
             self.config = AIConfigService.createDefaultConfig()
         }
 
-        // Migrate from UserDefaults if this is a fresh config
-        migrateFromUserDefaultsIfNeeded()
+        migrateFromUserDefaultsIfNeeded(defaults)
+        registerLegacyActiveModel()
         addOnDeviceProvider()
         replaceUneditedSystemPrompt()
+    }
+
+    private func registerLegacyActiveModel() {
+        // Older UserDefaults migrations saved the selection without registering its model.
+        guard let provider = activeProvider, provider.providerType != .appleIntelligence,
+              let modelId = config.activeModelId, !modelId.isEmpty, activeModel == nil else { return }
+        addModel(AIModelConfig(id: modelId, displayName: modelId, providerId: provider.id, isCustom: true))
     }
 
     // MARK: - Persistence
@@ -104,13 +139,12 @@ class AIConfigService {
     func setActiveProvider(_ providerId: String) {
         config.activeProviderId = providerId
         // Auto-select first model for this provider
-        if let firstModel = config.models.first(where: { $0.providerId == providerId }) {
-            config.activeModelId = firstModel.id
-        }
+        config.activeModelId = modelsForProvider(providerId).first?.id
         save()
     }
 
-    func setActiveModel(_ modelId: String) {
+    func setActiveModel(_ modelId: String, providerId: String? = nil) {
+        if let providerId { config.activeProviderId = providerId }
         config.activeModelId = modelId
         save()
     }
@@ -180,7 +214,7 @@ class AIConfigService {
 
     func removeModel(_ modelId: String, providerId: String) {
         config.models.removeAll { $0.id == modelId && $0.providerId == providerId }
-        if config.activeModelId == modelId {
+        if config.activeProviderId == providerId && config.activeModelId == modelId {
             config.activeModelId = config.models.first(where: { $0.providerId == providerId })?.id
         }
         save()
@@ -388,8 +422,7 @@ class AIConfigService {
 
     // MARK: - Migration from UserDefaults
 
-    private func migrateFromUserDefaultsIfNeeded() {
-        let defaults = UserDefaults.standard
+    private func migrateFromUserDefaultsIfNeeded(_ defaults: UserDefaults) {
         let migrationKey = "ai_config_migrated_v1"
         guard !defaults.bool(forKey: migrationKey) else { return }
 
