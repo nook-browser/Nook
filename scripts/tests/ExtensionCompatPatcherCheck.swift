@@ -328,6 +328,25 @@ struct ExtensionCompatPatcherCheck {
         precondition(ExtensionCompatPatcher.isBitwarden(manifest: ["name": "__MSG_extName__"], extensionId: "nngceckbapebfimnlniiiahkandclblb", knownIDs: ids))
         precondition(!ExtensionCompatPatcher.isBitwarden(manifest: ["name": "__MSG_extName__", "short_name": "Other"], extensionId: "x", knownIDs: ids))
 
+        // Bitwarden's inline menu page gains WebKit's scheme in its list of extension schemes, once.
+        let menu = { ExtensionCompatPatcher.menuAcceptingWebKitScheme($0) }
+        let built = "new Set([\n    \"chrome-extension:\",\n    \"moz-extension:\",\n    \"safari-web-extension:\",\n]);"
+        let widened = menu(built) ?? ""
+        precondition(widened.contains("\"safari-web-extension:\",\"webkit-extension:\",\n]);"), "the built list was not widened: \(widened)")
+        precondition(menu(widened) == nil, "a second run must change nothing")
+        precondition(menu("new Set([\"chrome-extension:\",\"safari-web-extension:\"])") == "new Set([\"chrome-extension:\",\"safari-web-extension:\",\"webkit-extension:\"])")
+        precondition(menu("['safari-web-extension:','moz-extension:']") == "['safari-web-extension:','webkit-extension:','moz-extension:']")
+        // Outside a list the same text is a comparison, and a comma there would make it always true.
+        precondition(menu("if(u.protocol===\"safari-web-extension:\"){ok()}") == nil)
+        precondition(menu("f(a,\"safari-web-extension:\")") == nil)
+        precondition(menu("f(a,\"safari-web-extension:\",b)") == nil)
+        precondition(menu("[\"chrome-extension://\",\"safari-web-extension://\"].some(p=>u.startsWith(p))") == nil)
+        let bitwarden = try package("bitwarden", ["manifest.json": "{}", "overlay/menu.js": built])
+        ExtensionCompatPatcher.patchBitwardenMenu(packageAt: bitwarden)
+        let menuOnDisk = try String(contentsOf: bitwarden.appendingPathComponent("overlay/menu.js"), encoding: .utf8)
+        precondition(menuOnDisk == widened, "the package's menu script was not widened")
+        ExtensionCompatPatcher.patchBitwardenMenu(packageAt: try package("no-menu", ["manifest.json": "{}"]))
+
         print("ExtensionCompatPatcherCheck passed")
     }
 }
