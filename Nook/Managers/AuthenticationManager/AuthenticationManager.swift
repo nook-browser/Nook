@@ -69,27 +69,29 @@ final class AuthenticationManager: NSObject {
             }
             return true
         case NSURLAuthenticationMethodServerTrust:
-            if let trust = challenge.protectionSpace.serverTrust {
-                var error: CFError?
-                if SecTrustEvaluateWithError(trust, &error) {
-                    completionHandler(.useCredential, URLCredential(trust: trust))
-                } else if LocalNetworkHost.contains(challenge.protectionSpace.host) {
-                    // Local network hosts (routers, NAS devices, IoT, etc.) are usually
-                    // self-signed: accept once the user has confirmed this certificate
-                    confirmUntrustedCertificate(trust, for: challenge.protectionSpace, tab: tab) { accepted in
-                        if accepted {
-                            completionHandler(.useCredential, URLCredential(trust: trust))
-                        } else {
-                            completionHandler(.performDefaultHandling, nil)
-                        }
-                    }
-                } else {
-                    // Default handling rejects the trust as a certificate error, which lets WebKit
-                    // fall back to HTTP on an upgraded load. Cancelling (-999) leaves the tab stuck.
-                    completionHandler(.performDefaultHandling, nil)
-                }
-            } else {
+            let space = challenge.protectionSpace
+            // Only a local host's certificate is Nook's call. Default handling judges the rest and
+            // rejects a bad one as a certificate error, which lets WebKit fall back to HTTP on an
+            // upgraded load. Cancelling (-999) leaves the tab stuck.
+            guard let trust = space.serverTrust, LocalNetworkHost.contains(space.host) else {
                 completionHandler(.performDefaultHandling, nil)
+                return true
+            }
+            Task {
+                // Evaluation can wait on the network, so it stays off the main thread.
+                if await Task.detached(operation: { SecTrustEvaluateWithError(trust, nil) }).value {
+                    completionHandler(.useCredential, URLCredential(trust: trust))
+                    return
+                }
+                // Local network hosts (routers, NAS devices, IoT, etc.) are usually
+                // self-signed: accept once the user has confirmed this certificate
+                confirmUntrustedCertificate(trust, for: space, tab: tab) { accepted in
+                    if accepted {
+                        completionHandler(.useCredential, URLCredential(trust: trust))
+                    } else {
+                        completionHandler(.performDefaultHandling, nil)
+                    }
+                }
             }
             return true
         case NSURLAuthenticationMethodClientCertificate:
