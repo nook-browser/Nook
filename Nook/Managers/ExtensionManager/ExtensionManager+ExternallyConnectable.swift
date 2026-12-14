@@ -998,6 +998,8 @@ extension ExtensionManager {
                 Self.logger.info("Updated nook_iframe_bridge.js for Bitwarden iframe message forwarding")
                 changed = true
             }
+            // Its menu page refuses to load the account list from a webkit-extension: URL.
+            ExtensionCompatPatcher.patchBitwardenMenu(packageAt: bridgeDir)
         }
 
         // --- Compatibility shim ---
