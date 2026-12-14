@@ -23,6 +23,18 @@ struct RowsTests {
         #expect(open.map(\.section) == [.pinned, .pinned, .pinned, .pinned, .tabs])
     }
 
+    @Test func tabIDsListEveryTabWhateverIsOpen() {
+        var f = Fixture()
+        let fav = f.tab("fav", in: .favorites(spaceID: f.spaceA))
+        let folder = f.folder("F", in: .pinned(spaceID: f.spaceA))
+        let hidden = f.tab("hidden", in: .folder(itemID: folder))
+        let parent = f.tab("parent", in: .tabs(spaceID: f.spaceA))
+        let child = f.tab("child", in: .folder(itemID: parent))
+
+        #expect(f.tree.visibleRows(space: f.spaceA, openFolders: []).map(\.item.id) == [folder, parent])
+        #expect(f.tree.tabIDs(inSpace: f.spaceA) == [fav, hidden, parent, child])
+    }
+
     @Test func dropTargetResolvesParentAndNeighbor() {
         var f = Fixture()
         let tabs = Parent.tabs(spaceID: f.spaceA)

@@ -21,6 +21,12 @@ extension TabTree {
         return rows
     }
 
+    /// Every tab of a space in sidebar order, whatever is open: favorites, pinned, tabs.
+    public func tabIDs(inSpace spaceID: UUID) -> [UUID] {
+        let rows = visibleRows(space: spaceID, openFolders: Set(items.keys))
+        return favorites(of: spaceID).map(\.id) + rows.filter { !$0.item.isFolder }.map(\.item.id)
+    }
+
     /// Where a drop lands, given the visible rows of one section.
     ///
     /// `index` is the insertion slot (0...rows.count): the drop goes before `rows[index]`, at the
