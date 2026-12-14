@@ -430,12 +430,16 @@ public final class TabsController {
         window.spaceID.map(displayOrder(inSpace:)) ?? []
     }
 
-    /// The extension adapters keep this per space until Observation reports a change
-    /// (`ExtensionTabOrder.swift` in the app), so it must read only observed state.
     public func displayOrder(inSpace spaceID: UUID) -> [UUID] {
         guard let owner = owner(ofSpace: spaceID) else { return [] }
         let favorites = tree(owner).favorites(of: spaceID).map(\.id)
         return favorites + rows(space: spaceID).filter { !$0.item.isFolder }.map(\.item.id)
+    }
+
+    /// Every tab of a space, closed folders and trails included: the list extensions get. They
+    /// keep it per space until Observation reports a change, so it must read only observed state.
+    public func allTabs(inSpace spaceID: UUID) -> [UUID] {
+        owner(ofSpace: spaceID).map { tree($0).tabIDs(inSpace: spaceID) } ?? []
     }
 
     public func isVisibleInAnyWindow(_ itemID: UUID) -> Bool {

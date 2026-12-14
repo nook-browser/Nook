@@ -44,6 +44,18 @@ public final class FaviconCache: @unchecked Sendable {
         return "\(host)_\(port)"
     }
 
+    /// The site's front page: the only page a favicon lookup may request. A page's own path or
+    /// query can hold a one-time sign-in token, and requesting it again spends the token.
+    public static func siteURL(for url: URL) -> URL? {
+        var parts = URLComponents(url: url, resolvingAgainstBaseURL: true)
+        parts?.path = "/"
+        parts?.query = nil
+        parts?.fragment = nil
+        parts?.user = nil
+        parts?.password = nil
+        return parts?.url
+    }
+
     // MARK: - Lookup
 
     /// Memory cache only, synchronous.

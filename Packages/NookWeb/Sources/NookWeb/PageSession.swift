@@ -252,7 +252,8 @@ public final class PageSession: NSObject, Identifiable {
     /// The page's main response said `Cache-Control: no-store`, so its text stays out of history.
     @ObservationIgnored var pageAskedNotToStore = false
     @ObservationIgnored var hasFavicon: Bool = false
-    @ObservationIgnored var faviconFetchInFlight: Bool = false
+    /// The cache key a favicon fetch is running for, so one page load starts one.
+    @ObservationIgnored var faviconFetchingKey: String?
     @ObservationIgnored var faviconFetchAttempts: Int = 0
     static let maxFaviconRetries = 3
 
@@ -836,12 +837,9 @@ public final class PageSession: NSObject, Identifiable {
 
     /// Starts a favicon fetch when none has loaded yet, up to `maxFaviconRetries` failures.
     public func ensureFaviconLoaded() {
-        guard !hasFavicon, !faviconFetchInFlight else { return }
-        guard faviconFetchAttempts < Self.maxFaviconRetries else { return }
-        faviconFetchInFlight = true
+        guard !hasFavicon, faviconFetchAttempts < Self.maxFaviconRetries else { return }
         Task { @MainActor in
             await fetchAndSetFavicon(for: url)
-            faviconFetchInFlight = false
         }
     }
 
@@ -872,6 +870,9 @@ public final class PageSession: NSObject, Identifiable {
             guard await FaviconCache.shared.isStale(cacheKey) else { return }
         }
 
+        guard faviconFetchingKey != cacheKey else { return }
+        faviconFetchingKey = cacheKey
+        defer { if faviconFetchingKey == cacheKey { faviconFetchingKey = nil } }
         faviconFetchAttempts += 1
 
         // FaviconFinder parses HTML <link> tags, then falls back to /favicon.ico. It only
@@ -900,8 +901,9 @@ public final class PageSession: NSObject, Identifiable {
     }
 
     private static func fetchFaviconImage(for url: URL) async -> PlatformImage? {
+        guard let site = FaviconCache.siteURL(for: url) else { return nil }
         do {
-            let favicon = try await FaviconFinder(url: url)
+            let favicon = try await FaviconFinder(url: site)
                 .fetchFaviconURLs()
                 .download()
                 .largest()
