@@ -43,6 +43,16 @@ struct ShortcutsSettingsView: View {
                 }
             }
 
+            if searchText.isEmpty || "Look It Up".localizedCaseInsensitiveContains(searchText) {
+                Section {
+                    LabeledContent("Look It Up", value: "⇧↩")
+                } header: {
+                    Text("Command Palette")
+                } footer: {
+                    Text("Available while typing a search in the command palette.")
+                }
+            }
+
             Section {
                 HStack {
                     Spacer()

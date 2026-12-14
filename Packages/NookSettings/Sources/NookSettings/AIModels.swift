@@ -249,10 +249,37 @@ public struct BrowserToolsConfig: Codable, Equatable {
 // MARK: - Full AI Configuration
 
 public struct AIConfiguration: Codable {
+    public struct ModelSelection: Codable, Hashable {
+        public let providerId: String
+        public let modelId: String
+
+        public init(providerId: String, modelId: String) {
+            self.providerId = providerId
+            self.modelId = modelId
+        }
+    }
+
     public var providers: [AIProviderConfig]
     public var models: [AIModelConfig]
     public var activeProviderId: String?
     public var activeModelId: String?
+    // Missing in older configs: search follows chat by default.
+    public var useSeparateSearchModel: Bool?
+    public var searchModelOverride: ModelSelection?
+
+    public var searchModel: ModelSelection? {
+        let selection: ModelSelection?
+        if useSeparateSearchModel == true {
+            selection = searchModelOverride
+        } else if let activeProviderId, let activeModelId {
+            selection = ModelSelection(providerId: activeProviderId, modelId: activeModelId)
+        } else {
+            selection = nil
+        }
+        guard let selection,
+              models.contains(where: { $0.id == selection.modelId && $0.providerId == selection.providerId }) else { return nil }
+        return selection
+    }
     public var generationConfig: AIGenerationConfig
     public var mcpServers: [MCPServerConfig]
     public var browserToolsConfig: BrowserToolsConfig

@@ -72,9 +72,10 @@ class AIService {
     private func createProvider(
         contextTag: String,
         request: String,
-        mcpToolsByFunctionName: [String: MCPTool]
+        mcpToolsByFunctionName: [String: MCPTool],
+        providerConfig: AIProviderConfig? = nil
     ) -> AIProviderProtocol? {
-        guard let providerConfig = configService.activeProvider else { return nil }
+        guard let providerConfig = providerConfig ?? configService.activeProvider else { return nil }
 
         switch providerConfig.providerType {
         case .appleIntelligence:
@@ -102,18 +103,25 @@ class AIService {
         }
     }
 
-    /// The active provider for a call with no tools, no chat history and no page context, which
-    /// is how Look It Up uses a connected model. Nil for Apple Intelligence, which Look It Up
-    /// calls itself, and for a provider with no key or no model.
-    func plainProvider() -> (provider: AIProviderProtocol, model: String, config: AIGenerationConfig)? {
-        guard hasPlainProvider, let model = configService.config.activeModelId,
-              let provider = createProvider(contextTag: "", request: "", mcpToolsByFunctionName: [:]) else { return nil }
+    private var searchProviderSelection: (AIProviderConfig, String)? {
+        guard let selection = configService.config.searchModel,
+              let provider = configService.searchProviders.first(where: { $0.id == selection.providerId }) else { return nil }
+        return (provider, selection.modelId)
+    }
+
+    var hasSearchProvider: Bool { searchProviderSelection != nil }
+
+    /// Search calls never include chat history, page context, or tools.
+    func searchProvider() -> (provider: AIProviderProtocol, model: String, config: AIGenerationConfig)? {
+        guard let (config, model) = searchProviderSelection,
+              let provider = createProvider(contextTag: "", request: "", mcpToolsByFunctionName: [:], providerConfig: config) else { return nil }
         return (provider, model, configService.generationConfig)
     }
 
-    /// Whether `plainProvider()` would return one, without building it.
-    var hasPlainProvider: Bool {
-        configService.activeProviderType != .appleIntelligence && hasApiKey && configService.config.activeModelId != nil
+    /// Keep the dedicated local lookup pipeline; a separate model must not silently fall back.
+    var usesOnDeviceLookup: Bool {
+        if let (provider, _) = searchProviderSelection { return provider.providerType == .appleIntelligence }
+        return !configService.useSeparateSearchModel
     }
 
     // MARK: - Has API Key
