@@ -80,6 +80,7 @@ public class BrowserConfiguration {
             forMainFrameOnly: false
         )
         config.userContentController.addUserScript(passkeySuppress)
+        config.userContentController.addUserScript(SilentAudioScript.userScript)
 
         return config
     }()
