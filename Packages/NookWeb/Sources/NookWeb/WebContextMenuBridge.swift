@@ -346,9 +346,9 @@ public final class WebContextMenuBridge: NSObject, WKScriptMessageHandler, WKScr
 
         document.addEventListener('contextmenu', capturePayload, true);
 
-        // Middle click on a link. WebKit does not deliver this as a navigation, so the
-        // page reports the href and the app opens a background tab. auxclick is the event
-        // for non-primary buttons; button 1 is the middle one.
+        // Middle click on a link. The page reports the href and the app opens a background
+        // tab; WebKit's own load of the link in this frame is cancelled in decidePolicyFor.
+        // auxclick is the event for non-primary buttons; button 1 is the middle one.
         //
         // Deliberately on the bubble phase, and skipped once the page has called
         // preventDefault. That is the contract other browsers keep: a page that wants to
@@ -357,7 +357,8 @@ public final class WebContextMenuBridge: NSObject, WKScriptMessageHandler, WKScr
         document.addEventListener('auxclick', function(event) {
             if (!event.isTrusted || event.button !== 1 || event.defaultPrevented) { return; }
             try {
-                var link = event.target && event.target.closest ? event.target.closest('a[href]') : null;
+                // The path reaches a link inside a shadow root, which event.target does not.
+                var link = event.composedPath().find(function(node) { return node.matches && node.matches('a[href]'); });
                 if (!link || !link.href) { return; }
                 var href = link.href;
                 var text = (link.title || link.textContent || '').trim().slice(0, 100);
