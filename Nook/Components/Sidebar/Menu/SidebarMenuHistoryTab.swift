@@ -406,7 +406,8 @@ struct HistoryFavicon: View {
                     favicon = SwiftUI.Image(platformImage: cached)
                     return
                 }
-                guard let image = try? await FaviconFinder(url: url).fetchFaviconURLs().download().largest().image?.image,
+                guard let site = FaviconCache.siteURL(for: url),
+                      let image = try? await FaviconFinder(url: site).fetchFaviconURLs().download().largest().image?.image,
                       !Task.isCancelled else { return }
                 FaviconCache.shared.store(image, for: host)
                 favicon = SwiftUI.Image(platformImage: FaviconCache.shared.image(for: host) ?? image)

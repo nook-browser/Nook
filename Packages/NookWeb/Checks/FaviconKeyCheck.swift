@@ -16,6 +16,8 @@ import Foundation
 struct FaviconKeyCheck {
     static func key(_ s: String) -> String? { FaviconCache.key(for: URL(string: s)!) }
 
+    static func site(_ s: String) -> String? { FaviconCache.siteURL(for: URL(string: s)!)?.absoluteString }
+
     static func main() {
         precondition(key("http://h") == "h")
         precondition(key("http://h:80") == "h")
@@ -26,6 +28,12 @@ struct FaviconKeyCheck {
         precondition(key("http://h:443") == "h_443")
         precondition(key("http://[::1]:8080") == "::1_8080")
         precondition(key("mailto:a@b") == nil)
+
+        // A lookup asks for the site's front page, never a path or query that may hold a token.
+        precondition(site("https://h/verify?token=abc#x") == "https://h/")
+        precondition(site("http://h:8080/a/b") == "http://h:8080/")
+        precondition(site("https://u:p@h/a") == "https://h/")
+        precondition(site("https://h") == "https://h/")
 
         for k in ["::1_8080", "a/b", "h_8080", "x.y-z"] {
             let name = FaviconCache.shared.fileName(k)
