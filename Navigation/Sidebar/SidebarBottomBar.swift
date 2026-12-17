@@ -71,39 +71,34 @@ struct SidebarBottomBar: View {
     }
 
     private var menuButton: some View {
-        ZStack {
-            Button("Menu", systemImage: "archivebox") {
-                onMenuTap()
-            }
-            // A finished download bounces the button its icon flew into.
-            .symbolEffect(.bounce, value: browserManager.downloadManager.completedCount)
-            .nookSidebarIconButtons()
-            .anchorPreference(key: DownloadsButtonAnchorKey.self, value: .bounds) { $0 }
-            .onHoverTracking { isHovered in
-                isMenuButtonHovered = isHovered
-                onMenuHover(isHovered)
-            }
-            // Arc's hint beside the button: where it leads.
-            .overlay(alignment: .leading) {
-                if isMenuButtonHovered {
-                    Text("View Library")
-                        .font(NookDesign.Font.label)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, NookDesign.Spacing.md)
-                        .frame(height: NookDesign.Size.iconButton)
-                        .background(Color.black.opacity(0.85), in: NookDesign.Radius.shape(NookDesign.Radius.md))
-                        .fixedSize()
-                        .offset(x: NookDesign.SidebarChrome.button + NookDesign.Spacing.xs)
-                        .allowsHitTesting(false)
-                        .transition(.opacity.combined(with: .offset(x: -4)))
-                }
-            }
-            .animation(NookDesign.Motion.quick, value: isMenuButtonHovered)
-            .zIndex(1)
-
-            DownloadIndicator()
-                .offset(x: NookDesign.Spacing.lg, y: -NookDesign.Spacing.lg)
+        Button("Menu", systemImage: "archivebox") {
+            onMenuTap()
         }
+        // A finished download bounces the button its icon flew into.
+        .symbolEffect(.bounce, value: browserManager.downloadManager.completedCount)
+        .nookSidebarIconButtons()
+        .overlay { DownloadIndicator() }
+        .anchorPreference(key: DownloadsButtonAnchorKey.self, value: .bounds) { $0 }
+        .onHoverTracking { isHovered in
+            isMenuButtonHovered = isHovered
+            onMenuHover(isHovered)
+        }
+        // Arc's hint beside the button: where it leads.
+        .overlay(alignment: .leading) {
+            if isMenuButtonHovered {
+                Text("View Library")
+                    .font(NookDesign.Font.label)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, NookDesign.Spacing.md)
+                    .frame(height: NookDesign.Size.iconButton)
+                    .background(Color.black.opacity(0.85), in: NookDesign.Radius.shape(NookDesign.Radius.md))
+                    .fixedSize()
+                    .offset(x: NookDesign.SidebarChrome.button + NookDesign.Spacing.xs)
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .offset(x: -4)))
+            }
+        }
+        .animation(NookDesign.Motion.quick, value: isMenuButtonHovered)
     }
     
     /// Arc's create menu: space and folder, then page tools, then panes and tabs.
