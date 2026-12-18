@@ -12,9 +12,20 @@ final class WindowFrameInteractionView: NSView {
     private var didDrag = false
     var doubleClickActionProvider: () -> String = { WindowFrameInteractionView.doubleClickAction() }
     private static let framesBeforeFill = NSMapTable<NSWindow, NSValue>.weakToStrongObjects()
+    private let passthrough = ScrollPassthrough()
 
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        passthrough.isPassing ? nil : super.hitTest(point)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if !passthrough.forward(event, from: self) {
+            super.scrollWheel(with: event)
+        }
+    }
 
     override func mouseDown(with event: NSEvent) {
         press = event

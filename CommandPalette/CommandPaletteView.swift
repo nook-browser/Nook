@@ -188,7 +188,6 @@ struct CommandPaletteView: View {
         return ZStack {
             Color.clear
                 .ignoresSafeArea()
-                .contentShape(Rectangle())
                 .backgroundDraggable(onClick: {
                     commandPalette.close()
                 })
@@ -332,13 +331,7 @@ struct CommandPaletteView: View {
                                         holdShift(NSEvent.modifierFlags.contains(.shift))
                                         completionSuppressed = newValue.count < userTypedText.count
                                         userTypedText = newValue
-                                        if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && activeSiteSearch == nil {
-                                            searchManager.showOpenTabs()
-                                        } else {
-                                            searchManager.searchSuggestions(
-                                                for: newValue
-                                            )
-                                        }
+                                        search(newValue)
                                         selectedSuggestionIndex = -1
                                     }
                                     .onModifierKeysChanged(mask: .shift) { _, new in
@@ -431,10 +424,16 @@ struct CommandPaletteView: View {
             }
         }
         .onChange(of: windowState.spaceID) { _, _ in
-            if commandPalette.isVisible {
-                searchManager.updateSpaceContext()
-                searchManager.clearSuggestions()
+            guard commandPalette.isVisible else { return }
+
+            selectedSuggestionIndex = -1
+
+            if text != userTypedText {
+                isNavigatingSuggestion = true
+                text = userTypedText
             }
+
+            search(userTypedText)
         }
         .onChange(of: searchManager.suggestions.count) { _, _ in
             let count = visibleSuggestions.count
@@ -582,6 +581,15 @@ struct CommandPaletteView: View {
         } else {
             selectSuggestion(suggestion)
         }
+    }
+
+    private func search(_ query: String) {
+        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && activeSiteSearch == nil {
+            searchManager.showOpenTabs()
+            return
+        }
+
+        searchManager.searchSuggestions(for: query)
     }
 
     /// Draws the Look It Up row selected once Shift has stayed down a beat, so a capital does not flash it.

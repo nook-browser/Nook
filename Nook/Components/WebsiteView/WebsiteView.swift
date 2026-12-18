@@ -714,7 +714,7 @@ struct TabCompositorWrapper: NSViewRepresentable {
             if previousCurrentId != currentId {
                 windowState.endTabSwitch()
                 DispatchQueue.main.async {
-                    guard let window = nsView.window else { return }
+                    guard let window = nsView.window, windowState.commandPalette?.isVisible != true else { return }
                     for subview in nsView.subviews.reversed() {
                         if subview is SplitDropCaptureView { continue }
                         if let webView = subview as? WKWebView, !webView.isHidden {

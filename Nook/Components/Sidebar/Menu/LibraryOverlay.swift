@@ -225,14 +225,12 @@ final class LibrarySwipeSurfaceView: NSView {
     /// nil until the swipe shows its axis; true once it is the library's.
     private var claimed: Bool?
     private var travel = CGSize.zero
-    /// The view the swipe would have gone to, for everything this one does not keep.
-    private weak var beneath: NSView?
-    private var lookingBeneath = false
+    private let passthrough = ScrollPassthrough()
     /// Momentum after a swipe this view kept is its own too.
     private var keptLast = false
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard !lookingBeneath, NSApp.currentEvent?.type == .scrollWheel else { return nil }
+        guard !passthrough.isPassing, NSApp.currentEvent?.type == .scrollWheel else { return nil }
         return super.hitTest(point)
     }
 
@@ -247,7 +245,6 @@ final class LibrarySwipeSurfaceView: NSView {
             claimed = nil
             keptLast = false
             travel = .zero
-            beneath = viewBeneath(event)
             forward(event)
         case .changed where claimed == nil:
             travel.width += event.scrollingDeltaX
@@ -326,15 +323,6 @@ final class LibrarySwipeSurfaceView: NSView {
     }
 
     private func forward(_ event: NSEvent) {
-        (beneath ?? viewBeneath(event))?.scrollWheel(with: event)
-    }
-
-    private func viewBeneath(_ event: NSEvent) -> NSView? {
-        guard let content = window?.contentView else { return nil }
-        lookingBeneath = true
-        defer { lookingBeneath = false }
-        let point = content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
-        let view = content.hitTest(point)
-        return view === self ? nil : view
+        passthrough.forward(event, from: self)
     }
 }
