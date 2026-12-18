@@ -76,9 +76,6 @@ public class BrowserWindowState {
     /// Text a pick or Send to Agent put in the Agent tab's compose box; the chat takes it and clears it.
     public var agentDraft: String?
 
-    /// Whether the command palette is visible in this window
-    public var isCommandPaletteVisible: Bool = false
-
     /// Whether the extension library panel is visible in this window
     public var isExtensionLibraryVisible: Bool = false
 

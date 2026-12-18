@@ -353,7 +353,6 @@ class BrowserManager: ObservableObject {
     @Published var sidebarWidth: CGFloat = SidebarWidth.standard
     @Published var sidebarContentWidth: CGFloat = 234
     @Published var isSidebarVisible: Bool = true
-    @Published var isCommandPaletteVisible: Bool = false
     // Frame of the URL bar within the window; used to anchor the mini palette precisely
     @Published var urlBarFrame: CGRect = .zero
     @Published var shouldShowZoomPopup: Bool = false
@@ -995,7 +994,6 @@ class BrowserManager: ObservableObject {
         windowState.sidebarContentWidth = max(sidebarWidth - 16, 0)
         windowState.isSidebarVisible = isSidebarVisible
         windowState.savedSidebarWidth = savedSidebarWidth
-        windowState.isCommandPaletteVisible = false
         windowState.sidebarPiPController = SidebarPiPController(windowState: windowState)
         // NSWindow reference is set by WindowFocusBridge.attach in ContentView
         windowState.urlBarFrame = urlBarFrame
@@ -1021,7 +1019,6 @@ class BrowserManager: ObservableObject {
         if windowState.isIncognito {
             gradientColorManager.setImmediate(.incognito)
         }
-        isCommandPaletteVisible = windowState.isCommandPaletteVisible
         // The newly active window's space is the app's login context.
         windowSpaceChanged(windowState)
         moveSidebarPiP(to: windowState)
