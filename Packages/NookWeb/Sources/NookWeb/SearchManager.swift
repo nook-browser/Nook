@@ -29,7 +29,7 @@ public class SearchManager {
     /// The last results each leg produced. Held rather than re-derived from `suggestions`, and
     /// kept across a keystroke so a leg that is still running does not blank its own rows.
     private var historyRows: [SearchSuggestion] = []
-    private var webRows: [SearchSuggestion] = []
+    private var webAnswer: (query: String, rows: [SearchSuggestion]) = ("", [])
     private var textRows: [SearchSuggestion] = []
     private var searchGeneration = UUID()
     private weak var tabs: TabsController?
@@ -103,7 +103,8 @@ public class SearchManager {
     }
 
     /// Searches `query` again for the window's new space: its tabs, history and completion. The
-    /// web suggestions belong to no space, so they stay and are not asked for again.
+    /// web suggestions belong to no space: ones that answer `query` stay, and only a query they
+    /// do not answer yet is sent to the provider.
     @MainActor public func searchAfterSpaceChange(for query: String) {
         autofillHost = nil
         historyRows = []
@@ -113,22 +114,32 @@ public class SearchManager {
 
     private enum WebSuggestions { case fetch, keep, skip }
 
+    @MainActor private var windowProfile: UUID? {
+        window.flatMap { tabs?.profile(for: $0)?.id }
+    }
+
+    /// A lookup's rows still belong to the list: no newer search started, and the window still
+    /// shows the space and profile it searched.
+    @MainActor private func isCurrent(_ generation: UUID, space: UUID?, profile: UUID?) -> Bool {
+        searchGeneration == generation && window?.spaceID == space && windowProfile == profile
+    }
+
     @MainActor private func search(_ query: String, web: WebSuggestions) {
         searchTask?.cancel()
         historyTask?.cancel()
         let generation = UUID()
         searchGeneration = generation
         isLoading = false
-        if web == .skip { webRows = [] }
+        if web == .skip { webAnswer = ("", []) }
         updateSpaceContext()
         let space = currentSpaceId
-        let profile = window.flatMap { self.tabs?.profile(for: $0)?.id }
+        let profile = windowProfile
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             autofillTask?.cancel()
             autofillHost = nil
             historyRows = []
             textRows = []
-            webRows = []
+            webAnswer = ("", [])
             updateSuggestionsIfNeeded([])
             return
         }
@@ -138,8 +149,7 @@ public class SearchManager {
         autofillTask = Task { [weak self] in
             guard let self, let historyManager = self.historyManager else { return }
             let host = await historyManager.autofillHost(prefix: query.trimmingCharacters(in: .whitespacesAndNewlines), profile: profile)
-            guard !Task.isCancelled, self.searchGeneration == generation,
-                  self.window?.spaceID == space else { return }
+            guard !Task.isCancelled, self.isCurrent(generation, space: space, profile: profile) else { return }
             self.autofillHost = host
         }
 
@@ -155,21 +165,20 @@ public class SearchManager {
             guard let self else { return }
             // Two spare rows, for when the first three turn out to be open tabs.
             let history = Array(await self.searchHistory(for: query, profile: profile).prefix(5))
-            guard !Task.isCancelled, self.searchGeneration == generation,
-                  self.window?.spaceID == space else { return }
+            guard !Task.isCancelled, self.isCurrent(generation, space: space, profile: profile) else { return }
             self.historyRows = history
             self.compose(tabs: tabs)
             // Page text second, so title and URL matches paint without waiting on it.
             let text = await self.searchPageText(for: query, profile: profile)
-            guard !Task.isCancelled, self.searchGeneration == generation,
-                  self.window?.spaceID == space else { return }
+            guard !Task.isCancelled, self.isCurrent(generation, space: space, profile: profile) else { return }
             self.textRows = text
             self.compose(tabs: tabs)
         }
 
         // Inline address editing may request local history only. In particular, a
         // complete URL must not be sent to the remote suggestion provider.
-        guard web == .fetch else { return }
+        guard web == .fetch || (web == .keep && webAnswer.query != query) else { return }
+
         isLoading = true
         searchTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(125)) } catch { return }
@@ -177,7 +186,7 @@ public class SearchManager {
             let webSuggestions = await self.fetchWebSuggestions(for: query)
             guard !Task.isCancelled, self.searchGeneration == generation,
                   self.window?.spaceID == space else { return }
-            self.webRows = webSuggestions
+            self.webAnswer = (query, webSuggestions)
             self.compose(tabs: tabs)
             self.isLoading = false
         }
@@ -203,7 +212,7 @@ public class SearchManager {
             if case .history(let entry) = row.type { return !shown.contains(Self.pageKey(entry.url)) }
             return false
         }
-        updateSuggestionsIfNeeded(Array((tabs + history + Array(text.prefix(3)) + webRows).prefix(5)))
+        updateSuggestionsIfNeeded(Array((tabs + history + Array(text.prefix(3)) + webAnswer.rows).prefix(5)))
     }
 
     /// History rows found by words in the page's text, when that setting is on.
@@ -239,7 +248,7 @@ public class SearchManager {
         autofillHost = nil
         historyRows = []
         textRows = []
-        webRows = []
+        webAnswer = ("", [])
         updateSpaceContext()
         updateSuggestionsIfNeeded(searchTabs(for: "", limit: limit))
     }
@@ -398,7 +407,7 @@ public class SearchManager {
         autofillHost = nil
         historyRows = []
         textRows = []
-        webRows = []
+        webAnswer = ("", [])
         searchGeneration = UUID()
         if !suggestions.isEmpty {
             withAnimation(.easeInOut(duration: 0.2)) {
