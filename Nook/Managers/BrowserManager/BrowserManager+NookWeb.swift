@@ -143,8 +143,14 @@ extension BrowserManager: TabEventObserver {
         guard !session.isPrivate else { return }
         // The loaded-page budget was only ever reached from startup warming and split view, so
         // opening tabs by hand never checked it and no cap could bind.
-        compositorManager.pageActivated(session.itemID)
+        compositorManager.pageLoaded(session.itemID)
         updateSidebarPiP(new: session, previous: previous)
+    }
+
+    func tabLoadedInBackground(_ session: PageSession) {
+        guard !session.isPrivate else { return }
+
+        compositorManager.pageLoaded(session.itemID)
     }
 
     func tabClosed(itemID: UUID) {

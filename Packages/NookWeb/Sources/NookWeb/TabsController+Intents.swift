@@ -15,8 +15,8 @@ extension TabsController {
 
     /// Creates a tab for `url`: at the top of `parent` when one is given; as the last child of
     /// `opener`, the tab whose page opened the link (`childTabPosition`, when nesting is on); else right below the
-    /// window's selected tab (`newTabPosition`). `.newTab` selects it, `.background` leaves
-    /// selection alone and loads nothing, `.replaceCurrent` loads `url` in the selected page.
+    /// window's selected tab (`newTabPosition`). `.newTab` selects it, `.background` loads its
+    /// page and leaves selection alone, `.replaceCurrent` loads `url` in the selected page.
     /// `title` stands in for the page title until the page loads.
     @discardableResult
     public func open(url: URL, in window: BrowserWindowState, placement: Placement, parent: Parent? = nil, from opener: UUID? = nil, title: String? = nil) -> UUID? {
@@ -27,18 +27,48 @@ extension TabsController {
         }
         guard let position = parent.map({ ($0, UUID?.none) })
                 ?? opener.flatMap({ childTabPosition(in: window, opener: $0) })
-                ?? newTabPosition(in: window, after: window.selectedItemID)
+                ?? newTabPosition(in: window, after: window.selectedItemID),
+              let id = createTab(url: url, title: title, at: position, in: window)
         else { return nil }
+
+        inheritGuard(id, from: opener)
+        if opener != nil { revealTrail(position.0) }
+
+        if placement != .background {
+            select(id, in: window)
+            return id
+        }
+
+        loadInBackground(id)
+
+        if let opener {
+            noteBackgroundOpen(id, opener: opener, in: window)
+        }
+
+        return id
+    }
+
+    /// Saves a tab at the top of `parent` with no page and no selection, for tabs brought in
+    /// rather than opened: an import, or an extension's tab in a set no window shows.
+    @discardableResult
+    public func addTab(url: URL, title: String? = nil, to parent: Parent, in window: BrowserWindowState) -> UUID? {
+        createTab(url: url, title: title, at: (parent, nil), in: window)
+    }
+
+    private func createTab(url: URL, title: String?, at position: (Parent, UUID?), in window: BrowserWindowState) -> UUID? {
         let id = UUID()
         let created = perform(owner(of: window), "open") {
             try $0.createTab(id: id, url: url, title: title ?? url.host ?? url.absoluteString, in: position.0, after: position.1)
         }
-        guard created != nil else { return nil }
-        inheritGuard(id, from: opener)
-        if opener != nil { revealTrail(position.0) }
-        if placement != .background { select(id, in: window) }
-        else if let opener { noteBackgroundOpen(id, opener: opener, in: window) }
-        return id
+
+        return created == nil ? nil : id
+    }
+
+    private func loadInBackground(_ id: UUID) {
+        guard let session = ensureSession(for: id) else { return }
+
+        session.loadWebViewIfNeeded()
+        tabEvents?.tabLoadedInBackground(session)
     }
 
     /// Feeds the "Opened in background" toast when the sidebar is hidden; gone after 2 s.

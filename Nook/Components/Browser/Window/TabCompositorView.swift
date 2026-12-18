@@ -92,12 +92,11 @@ class TabCompositorManager: ObservableObject {
         restartTimer(for: itemID)
     }
 
-    /// A page became active through normal selection.
+    /// A page TabsController loaded itself, on selection or in the background.
     ///
-    /// Deliberately does not load the view: the caller is already loading it, and routing through
-    /// `load` would re-enter `setupWebView` before its notify-once guard is set. Only the budget
-    /// work happens here, which is what selection used to skip entirely.
-    func pageActivated(_ itemID: UUID) {
+    /// Only the budget work happens here: the caller is already loading the view, and routing
+    /// through `load` would re-enter `setupWebView` before its notify-once guard is set.
+    func pageLoaded(_ itemID: UUID) {
         markTabAccessed(itemID)
         if mode.maxLoadedTabs != nil {
             enforceMaxLoadedTabs()
