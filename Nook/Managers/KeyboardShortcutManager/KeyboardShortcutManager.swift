@@ -278,7 +278,6 @@ class KeyboardShortcutManager {
            browserManager?.peekManager.windowId != windowId || browserManager?.peekManager.page == nil {
             let shouldPass = websiteShortcutDetector.shouldPassToWebsite(
                 keyCombination,
-                in: activeWebView,
                 windowId: windowId,
                 nookActionName: shortcut.action.displayName,
                 allowPageReports: !Self.neverYieldedToPageReports.contains(shortcut.action)
@@ -300,16 +299,12 @@ class KeyboardShortcutManager {
     /// Whether the shortcut being run came from Control-Tab, which opens the tab switcher.
     private var lastShortcutWasControlTab = false
     
-    /// The web view the active window shows its selected page in.
-    private var activeWebView: WKWebView? {
-        guard let window = windowRegistry?.activeWindow, let tabId = window.selectedItemID else { return nil }
-
-        return browserManager?.getWebView(for: tabId, in: window.id)
-    }
-
     /// Forward a keyboard event directly to the active WebView
     private func forwardEventToWebView(_ event: NSEvent) {
-        guard let webView = activeWebView else {
+        guard let windowState = windowRegistry?.activeWindow,
+              let tabId = windowState.selectedItemID,
+              let windowId = windowRegistry?.activeWindow?.id,
+              let webView = browserManager?.getWebView(for: tabId, in: windowId) else {
             return
         }
         

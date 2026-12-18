@@ -16,28 +16,25 @@ import WebKit
 
 // MARK: - Website Shortcut Detector
 
-private final class PageShortcutReport {
-    let host: String
-    let keys: Set<String>
-
-    init(host: String, keys: Set<String>) {
-        self.host = host
-        self.keys = keys
-    }
-}
-
 @MainActor
 @Observable
 class WebsiteShortcutDetector {
     
     // MARK: - Properties
     
+    /// The currently detected website profile based on URL
+    private(set) var currentProfile: WebsiteShortcutProfile?
+    
+    /// The current URL being monitored
+    private(set) var currentURL: URL?
+    
     /// Pending shortcut presses waiting for a second press (windowId -> pending info)
     private var pendingShortcuts: [UUID: PendingShortcut] = [:]
     
-    /// The shortcuts each page reported, and the host it reported them from.
-    @ObservationIgnored
-    private let pageReports = NSMapTable<WKWebView, PageShortcutReport>.weakToStrongObjects()
+    /// Cache of detected shortcuts from JS injection (host -> Set of lookup keys)
+    private var jsDetectedShortcuts: [String: Set<String>] = [:]
+    /// Hosts in the order they were first cached, so the cache can drop its oldest entry.
+    private var jsDetectedHostOrder: [String] = []
     
     /// The timeout duration for double-press detection (1 second as specified)
     let conflictTimeout: TimeInterval = 1.0
@@ -61,7 +58,8 @@ class WebsiteShortcutDetector {
                 let enabled = WebsiteShortcutProfile.isFeatureEnabled
                 guard enabled != self.detectionEnabled else { return }
                 self.detectionEnabled = enabled
-                self.pageReports.removeAllObjects()
+                self.jsDetectedShortcuts.removeAll()
+                self.jsDetectedHostOrder.removeAll()
                 self.clearAllPendingShortcuts()
                 for webView in self.instrumentedWebViews.allObjects {
                     self.configure(webView: webView)
@@ -82,33 +80,42 @@ class WebsiteShortcutDetector {
         webView.evaluateJavaScript(script, completionHandler: nil)
     }
     
-    private static func profile(for url: URL) -> WebsiteShortcutProfile? {
-        WebsiteShortcutProfile.knownProfiles.first { $0.matches(url: url) }
-    }
-
     // MARK: - Public Interface
     
-    /// The page `webView` shows: the last one it committed, which a slow navigation leaves on screen.
-    private static func displayedURL(in webView: WKWebView?) -> URL? {
-        webView?.backForwardList.currentItem?.url
-    }
-
-    /// The shortcut `keyCombination` is on the page `webView` shows, nil when it is none.
-    /// `allowPageReports` is false for shortcuts a page's own report must not claim.
-    func isKnownWebsiteShortcut(_ keyCombination: KeyCombination, in webView: WKWebView?, allowPageReports: Bool) -> WebsiteShortcut? {
-        guard WebsiteShortcutProfile.isFeatureEnabled, let url = Self.displayedURL(in: webView) else {
-            return nil
+    /// Update the current website profile based on URL
+    /// Called when the active tab's URL changes
+    func updateCurrentURL(_ url: URL?) {
+        currentURL = url
+        
+        // Find matching profile
+        if let url = url {
+            let matchedProfile = WebsiteShortcutProfile.knownProfiles.first { $0.matches(url: url) }
+            currentProfile = matchedProfile
+        } else {
+            currentProfile = nil
         }
-
-        if let shortcut = Self.profile(for: url)?.hasShortcut(matching: keyCombination) {
+    }
+    
+    /// Check if a key combination is a known website shortcut
+    /// Returns the website shortcut info if found, nil otherwise
+    /// `allowPageReports` is false for shortcuts a page's own report must not claim.
+    func isKnownWebsiteShortcut(_ keyCombination: KeyCombination, allowPageReports: Bool = true) -> WebsiteShortcut? {
+        guard WebsiteShortcutProfile.isFeatureEnabled else { 
+            return nil 
+        }
+        
+        
+        // Check known profile first
+        if let profile = currentProfile,
+           let shortcut = profile.hasShortcut(matching: keyCombination) {
             return shortcut
         }
-
+        
         // Check JS-detected shortcuts
         if allowPageReports,
-           let report = webView.flatMap(pageReports.object(forKey:)),
-           report.host == url.host,
-           report.keys.contains(keyCombination.lookupKey) {
+           let host = currentURL?.host,
+           let detectedKeys = jsDetectedShortcuts[host],
+           detectedKeys.contains(keyCombination.lookupKey) {
             // Return a generic detected shortcut
             return WebsiteShortcut(key: keyCombination.key, modifiers: keyCombination.modifiers, description: nil)
         }
@@ -121,7 +128,6 @@ class WebsiteShortcutDetector {
     /// Also triggers the conflict toast and sets pending state
     func shouldPassToWebsite(
         _ keyCombination: KeyCombination,
-        in webView: WKWebView?,
         windowId: UUID,
         nookActionName: String,
         allowPageReports: Bool
@@ -130,7 +136,7 @@ class WebsiteShortcutDetector {
             return false
         }
 
-        guard let websiteShortcut = isKnownWebsiteShortcut(keyCombination, in: webView, allowPageReports: allowPageReports) else {
+        guard let websiteShortcut = isKnownWebsiteShortcut(keyCombination, allowPageReports: allowPageReports) else {
             return false
         }
 
@@ -150,7 +156,7 @@ class WebsiteShortcutDetector {
         }
         
         // This is the FIRST press - set pending state and show toast
-        let websiteName = Self.displayedURL(in: webView).flatMap(Self.profile(for:))?.name ?? "Website"
+        let websiteName = currentProfile?.name ?? "Website"
         pendingShortcuts[windowId] = PendingShortcut(
             keyCombination: keyCombination,
             timestamp: now,
@@ -187,14 +193,19 @@ class WebsiteShortcutDetector {
         pendingShortcuts.removeAll()
     }
     
-    /// Keeps the shortcuts the page in `webView` reported, under the host it showed. A single-page
-    /// app reports again on every route, and the host still matches.
-    func recordPageShortcuts(_ shortcuts: Set<String>, in webView: WKWebView) {
-        guard let host = Self.displayedURL(in: webView)?.host else { return }
-
-        pageReports.setObject(PageShortcutReport(host: host, keys: shortcuts), forKey: webView)
+    /// Update JS-detected shortcuts for a URL's host
+    /// Called from Tab when JS injection reports detected listeners
+    func updateJSDetectedShortcuts(for url: String, shortcuts: Set<String>) {
+        guard let host = URL(string: url)?.host else { return }
+        // Keyed by host and capped: a single-page app reports under a new URL on every route.
+        if jsDetectedShortcuts.updateValue(shortcuts, forKey: host) == nil {
+            jsDetectedHostOrder.append(host)
+            if jsDetectedHostOrder.count > 200 {
+                jsDetectedShortcuts.removeValue(forKey: jsDetectedHostOrder.removeFirst())
+            }
+        }
     }
-
+    
     // MARK: - Private Methods
 
     private func cleanupExpiredPendingShortcuts() {
