@@ -122,7 +122,7 @@ public class SearchManager {
         if web == .skip { webRows = [] }
         updateSpaceContext()
         let space = currentSpaceId
-        let profile = window.flatMap { tabs?.profile(for: $0)?.id }
+        let profile = window.flatMap { self.tabs?.profile(for: $0)?.id }
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             autofillTask?.cancel()
             autofillHost = nil
