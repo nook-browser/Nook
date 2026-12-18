@@ -433,6 +433,7 @@ struct CommandPaletteView: View {
                 text = userTypedText
             }
 
+            searchManager.clearSuggestions()
             search(userTypedText)
         }
         .onChange(of: searchManager.suggestions.count) { _, _ in
