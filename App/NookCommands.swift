@@ -54,7 +54,7 @@ struct NookCommands: Commands {
                let char = shortcut.keyCombination.key.first {
                 return KeyEquivalent(char)
             }
-            return nil
+            return KeyCombination.functionKeyCharacter(for: shortcut.keyCombination.key).map { KeyEquivalent($0) }
         }
     }
 

@@ -58,6 +58,7 @@ struct ExtensionsSettingsView: View {
                             onUpdate: update.map { info in { install(info) } },
                             onSwitch: alternative.map { info in { install(info) } },
                             onOpenOptions: { extensionManager.openOptionsPage(ext.id) },
+                            onResetSiteAccess: { extensionManager.resetSiteAccess(ext.id) },
                             onRemove: { pendingRemoval = ext }
                         )
                     }
@@ -264,6 +265,7 @@ private struct ExtensionRowView: View {
     let onUpdate: (() -> Void)?
     let onSwitch: (() -> Void)?
     let onOpenOptions: () -> Void
+    let onResetSiteAccess: () -> Void
     let onRemove: () -> Void
 
     var body: some View {
@@ -325,6 +327,7 @@ private struct ExtensionRowView: View {
                     Button("Settings…", systemImage: "gearshape", action: onOpenOptions)
                     Divider()
                 }
+                Button("Reset Site Access", systemImage: "arrow.counterclockwise", action: onResetSiteAccess)
                 Button("Remove…", systemImage: "trash", role: .destructive, action: onRemove)
             } label: {
                 Image(systemName: "ellipsis.circle")

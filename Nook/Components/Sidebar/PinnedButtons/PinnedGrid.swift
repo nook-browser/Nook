@@ -53,43 +53,45 @@ struct PinnedGrid: View {
         if let spaceID = effectiveSpaceID {
             let zone = DropZoneID.favorites(spaceID: spaceID)
             if items.isEmpty {
-                let isDragging = dragSession.isDragging
-
-                NookDropZoneHostView(
-                    zoneID: zone,
-                    layout: .grid(count: 0, columns: colsCount),
-                    manager: dragSession,
-                    onDrop: { id, position in dropOnFavorites(id, spaceID: spaceID, index: position.index) }
-                ) {
-                    VStack(spacing: NookDesign.Spacing.md) {
-                        Image(systemName: "star.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(.secondary)
-
-                        VStack(spacing: NookDesign.Spacing.xxs) {
-                            Text("Drag to add Favorites")
-                                .font(NookDesign.Font.label)
+                // An empty section shows its drop target only during a drag.
+                if dragSession.isDragging {
+                    NookDropZoneHostView(
+                        zoneID: zone,
+                        layout: .grid(count: 0, columns: colsCount),
+                        manager: dragSession,
+                        onDrop: { id, position in dropOnFavorites(id, spaceID: spaceID, index: position.index) }
+                    ) {
+                        VStack(spacing: NookDesign.Spacing.md) {
+                            Image(systemName: "star.circle.fill")
+                                .font(.title2)
                                 .foregroundStyle(.secondary)
 
-                            Text("Favorites keep your most\nused sites and apps close")
-                                .font(NookDesign.Font.secondary)
-                                .foregroundStyle(.tertiary)
-                                .multilineTextAlignment(.center)
+                            VStack(spacing: NookDesign.Spacing.xxs) {
+                                Text("Drag to add Favorites")
+                                    .font(NookDesign.Font.label)
+                                    .foregroundStyle(.secondary)
+
+                                Text("Favorites keep your most\nused sites and apps close")
+                                    .font(NookDesign.Font.secondary)
+                                    .foregroundStyle(.tertiary)
+                                    .multilineTextAlignment(.center)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, NookDesign.Spacing.xl)
+                        .padding(.horizontal, NookDesign.Spacing.lg)
+                        .background {
+                            NookDesign.Radius.shape(NookDesign.Radius.lg)
+                                .strokeBorder(style: StrokeStyle(lineWidth: NookDesign.Size.hairlineWidth, dash: [NookDesign.Spacing.sm, NookDesign.Spacing.xs]))
+                                .foregroundStyle(NookDesign.Surface.dropBorderActive)
+                        }
+                        .background {
+                            NookDesign.Radius.shape(NookDesign.Radius.lg)
+                                .fill(NookDesign.Surface.fillPressed)
                         }
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, NookDesign.Spacing.xl)
-                    .padding(.horizontal, NookDesign.Spacing.lg)
-                    .background {
-                        NookDesign.Radius.shape(NookDesign.Radius.lg)
-                            .strokeBorder(style: StrokeStyle(lineWidth: NookDesign.Size.hairlineWidth, dash: [NookDesign.Spacing.sm, NookDesign.Spacing.xs]))
-                            .foregroundStyle(isDragging ? NookDesign.Surface.dropBorderActive : NookDesign.Surface.dropBorderIdle)
-                    }
-                    .background {
-                        NookDesign.Radius.shape(NookDesign.Radius.lg)
-                            .fill(isDragging ? NookDesign.Surface.fillPressed : Color.clear)
-                    }
-                    .animation(NookDesign.Motion.quick, value: isDragging)
+                    .padding(.horizontal, NookDesign.Spacing.sidebarInset)
+                    .padding(.bottom, NookDesign.Spacing.sectionGap)
                 }
             } else {
                 NookDropZoneHostView(
@@ -118,6 +120,8 @@ struct PinnedGrid: View {
                 .animation(shouldAnimate ? NookDesign.Motion.standard : nil, value: colsCount)
                 .animation(shouldAnimate ? NookDesign.Motion.standard : nil, value: items.count)
                 .allowsHitTesting(!browserManager.isSwitchingSpace)
+                .padding(.horizontal, NookDesign.Spacing.sidebarInset)
+                .padding(.bottom, NookDesign.Spacing.sectionGap)
             }
         }
     }
