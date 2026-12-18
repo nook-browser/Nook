@@ -71,9 +71,13 @@ struct SidebarBottomBar: View {
     }
 
     private var menuButton: some View {
-        Button("Menu", systemImage: "archivebox") {
+        let isDownloading = browserManager.downloadManager.currentTransfer != nil
+
+        return Button("Menu", systemImage: isDownloading ? "arrow.down" : "archivebox") {
             onMenuTap()
         }
+        .contentTransition(.symbolEffect(.replace))
+        .animation(NookDesign.Motion.spring, value: isDownloading)
         // A finished download bounces the button its icon flew into.
         .symbolEffect(.bounce, value: browserManager.downloadManager.completedCount)
         .nookSidebarIconButtons()

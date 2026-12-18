@@ -318,6 +318,12 @@ public class DownloadManager: NSObject {
         return Array(downloads.values).filter { $0.state == .downloading || $0.state == .pending }
     }
 
+    var currentTransfer: Download? {
+        downloads.values
+            .filter { $0.state == .downloading }
+            .max { $0.startDate < $1.startDate }
+    }
+
     var allDownloads: [Download] {
         restoreIfNeeded()
         return Array(downloads.values).sorted { $0.startDate > $1.startDate }

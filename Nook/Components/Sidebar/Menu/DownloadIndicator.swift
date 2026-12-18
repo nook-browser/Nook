@@ -12,26 +12,22 @@ import NookDesign
 struct DownloadIndicator: View {
     @EnvironmentObject var browserManager: BrowserManager
 
-    var currentDownload: Download? {
-        browserManager.downloadManager.activeDownloads
-            .filter { $0.state == .downloading }
-            .max { $0.startDate < $1.startDate }
-    }
-
     var body: some View {
+        let download = browserManager.downloadManager.currentTransfer
+
         ZStack {
-            if let download = currentDownload {
+            if let download {
                 Circle()
-                    .stroke(Color.secondary.opacity(0.4), lineWidth: 2)
+                    .stroke(Color.secondary.opacity(0.4), lineWidth: 4)
                 Circle()
                     .trim(from: 0, to: download.progress)
-                    .stroke(Color.primary, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .stroke(Color.primary, style: StrokeStyle(lineWidth: 3, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                     .animation(NookDesign.Motion.standard, value: download.progress)
             }
         }
-        .padding(1)
-        .animation(NookDesign.Motion.spring, value: currentDownload?.id)
+        .padding(2)
+        .animation(NookDesign.Motion.spring, value: download?.id)
         .allowsHitTesting(false)
     }
 }
