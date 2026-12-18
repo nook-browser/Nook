@@ -12,29 +12,23 @@ import NookDesign
 struct DownloadIndicator: View {
     @EnvironmentObject var browserManager: BrowserManager
 
-    /// The newest active download. `.first` was whichever the dictionary yielded, so with two
-    /// running the ring could jump between them.
-    var currentDownload: Download? {
-        browserManager.downloadManager.activeDownloads.max { $0.startDate < $1.startDate }
-    }
-
     var body: some View {
-        Group {
-            if let download = currentDownload {
-                CircularProgressView(progress: download.progress)
-                    .transition(.slideFromTop)
+        let download = browserManager.downloadManager.currentTransfer
+
+        ZStack {
+            if let download {
+                Circle()
+                    .stroke(Color.secondary.opacity(0.4), lineWidth: 4)
+                Circle()
+                    .trim(from: 0, to: download.progress)
+                    .stroke(Color.primary, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(NookDesign.Motion.standard, value: download.progress)
             }
         }
-        .animation(NookDesign.Motion.spring, value: currentDownload?.id)
-    }
-}
-
-extension AnyTransition {
-    static var slideFromTop: AnyTransition {
-        .asymmetric(
-            insertion: .offset(y: -10).combined(with: .opacity),
-            removal: .offset(y: -30).combined(with: .opacity)
-        )
+        .frame(width: 20, height: 20)
+        .animation(NookDesign.Motion.spring, value: download?.id)
+        .allowsHitTesting(false)
     }
 }
 
