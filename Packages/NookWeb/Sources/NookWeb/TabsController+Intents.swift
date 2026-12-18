@@ -64,6 +64,8 @@ extension TabsController {
         return created == nil ? nil : id
     }
 
+    /// WebKit holds a page's media back until its view first joins a window, so the page loads
+    /// now and its media starts once the tab is shown.
     private func loadInBackground(_ id: UUID) {
         guard let session = ensureSession(for: id) else { return }
 
