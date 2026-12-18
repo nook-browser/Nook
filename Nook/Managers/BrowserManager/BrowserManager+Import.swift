@@ -147,7 +147,7 @@ extension BrowserManager {
             switch node {
             case let .tab(string, title, customTitle):
                 guard let url = URL(string: string), ["http", "https", "file"].contains(url.scheme?.lowercased()),
-                      let id = tabs.open(url: url, in: window, placement: .background, parent: parent, title: title)
+                      let id = tabs.addTab(url: url, title: title, to: parent, in: window)
                 else { continue }
                 tabCount += 1
                 if let customTitle { tabs.rename(id, customTitle) }
@@ -163,11 +163,11 @@ extension BrowserManager {
     }
 
     /// Adds tabs under `parent` in source order without loading pages or changing selection.
-    /// `open` inserts at the top, so the list goes in reversed.
+    /// `addTab` inserts at the top, so the list goes in reversed.
     private func importTabs(_ urls: [String], into parent: Parent, window: BrowserWindowState) {
         for string in urls.reversed() {
             guard let url = URL(string: string), url.scheme != nil else { continue }
-            tabs.open(url: url, in: window, placement: .background, parent: parent)
+            tabs.addTab(url: url, to: parent, in: window)
         }
     }
 }
