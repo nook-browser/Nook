@@ -194,10 +194,9 @@ struct HistoryPageView: View {
                 do { try await Task.sleep(for: .milliseconds(125)) } catch { return }
             }
             let history = browserManager.historyManager
-            let profile = history.currentProfileId
             let result = text.isEmpty
-                ? await history.getHistory(days: HistoryManager.retentionDays, profile: profile, offset: offset, limit: pageSize)
-                : await history.searchHistory(query: text, profile: profile, offset: offset, limit: pageSize)
+                ? await history.getHistory(days: HistoryManager.retentionDays, offset: offset, limit: pageSize)
+                : await history.searchHistory(query: text, offset: offset, limit: pageSize)
             guard !Task.isCancelled else { return }
             entries = reset ? result.entries : entries + result.entries
             hasMore = result.hasMore
