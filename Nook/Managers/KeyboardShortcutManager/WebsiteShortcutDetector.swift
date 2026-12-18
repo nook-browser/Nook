@@ -22,12 +22,6 @@ class WebsiteShortcutDetector {
     
     // MARK: - Properties
     
-    /// The currently detected website profile based on URL
-    private(set) var currentProfile: WebsiteShortcutProfile?
-    
-    /// The current URL being monitored
-    private(set) var currentURL: URL?
-    
     /// Pending shortcut presses waiting for a second press (windowId -> pending info)
     private var pendingShortcuts: [UUID: PendingShortcut] = [:]
     
@@ -80,40 +74,26 @@ class WebsiteShortcutDetector {
         webView.evaluateJavaScript(script, completionHandler: nil)
     }
     
+    private static func profile(for url: URL) -> WebsiteShortcutProfile? {
+        WebsiteShortcutProfile.knownProfiles.first { $0.matches(url: url) }
+    }
+
     // MARK: - Public Interface
     
-    /// Update the current website profile based on URL
-    /// Called when the active tab's URL changes
-    func updateCurrentURL(_ url: URL?) {
-        currentURL = url
-        
-        // Find matching profile
-        if let url = url {
-            let matchedProfile = WebsiteShortcutProfile.knownProfiles.first { $0.matches(url: url) }
-            currentProfile = matchedProfile
-        } else {
-            currentProfile = nil
-        }
-    }
-    
-    /// Check if a key combination is a known website shortcut
-    /// Returns the website shortcut info if found, nil otherwise
+    /// The shortcut `keyCombination` is on the page at `url`, nil when it is none.
     /// `allowPageReports` is false for shortcuts a page's own report must not claim.
-    func isKnownWebsiteShortcut(_ keyCombination: KeyCombination, allowPageReports: Bool = true) -> WebsiteShortcut? {
-        guard WebsiteShortcutProfile.isFeatureEnabled else { 
-            return nil 
+    func isKnownWebsiteShortcut(_ keyCombination: KeyCombination, on url: URL?, allowPageReports: Bool) -> WebsiteShortcut? {
+        guard WebsiteShortcutProfile.isFeatureEnabled, let url else {
+            return nil
         }
-        
-        
-        // Check known profile first
-        if let profile = currentProfile,
-           let shortcut = profile.hasShortcut(matching: keyCombination) {
+
+        if let shortcut = Self.profile(for: url)?.hasShortcut(matching: keyCombination) {
             return shortcut
         }
-        
+
         // Check JS-detected shortcuts
         if allowPageReports,
-           let host = currentURL?.host,
+           let host = url.host,
            let detectedKeys = jsDetectedShortcuts[host],
            detectedKeys.contains(keyCombination.lookupKey) {
             // Return a generic detected shortcut
@@ -128,6 +108,7 @@ class WebsiteShortcutDetector {
     /// Also triggers the conflict toast and sets pending state
     func shouldPassToWebsite(
         _ keyCombination: KeyCombination,
+        on url: URL?,
         windowId: UUID,
         nookActionName: String,
         allowPageReports: Bool
@@ -136,7 +117,7 @@ class WebsiteShortcutDetector {
             return false
         }
 
-        guard let websiteShortcut = isKnownWebsiteShortcut(keyCombination, allowPageReports: allowPageReports) else {
+        guard let websiteShortcut = isKnownWebsiteShortcut(keyCombination, on: url, allowPageReports: allowPageReports) else {
             return false
         }
 
@@ -156,7 +137,7 @@ class WebsiteShortcutDetector {
         }
         
         // This is the FIRST press - set pending state and show toast
-        let websiteName = currentProfile?.name ?? "Website"
+        let websiteName = url.flatMap(Self.profile(for:))?.name ?? "Website"
         pendingShortcuts[windowId] = PendingShortcut(
             keyCombination: keyCombination,
             timestamp: now,

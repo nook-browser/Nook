@@ -80,8 +80,6 @@ extension PageSession: WKNavigationDelegate {
             controller?.sessionDelegate?.navigateAcrossWindows(itemID, to: newURL)
             // At commit, before first paint, so a zoomed site never flashes at 100%.
             controller?.sessionDelegate?.loadZoom(for: itemID)
-            // Update website shortcut detector with new URL; it follows the window's tab, not Peek.
-            if !isDetached { controller?.sessionDelegate?.shortcutDetectorDidNavigate(to: newURL) }
             // Grant extension access to the committed URL. This is critical for
             // server-side redirects (e.g. appstoreconnect.apple.com → idmsa.apple.com)
             // where decidePolicyFor only granted access to the initial URL, not the

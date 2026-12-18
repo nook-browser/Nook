@@ -114,7 +114,6 @@ extension BrowserModel: PageSessionDelegate {
     func setMuteState(_ muted: Bool, for itemID: UUID) {}
     func requestPictureInPicture(for session: PageSession, webView: WKWebView?) {}
     func configureShortcutDetection(in webView: WKWebView) {}
-    func shortcutDetectorDidNavigate(to url: URL) {}
     func updateDetectedShortcuts(for url: String, shortcuts: Set<String>) {}
     func installWebStoreScript(in webView: WKWebView) -> AnyObject? { nil }
     func removeWebStoreHandler(from controller: WKUserContentController) {}

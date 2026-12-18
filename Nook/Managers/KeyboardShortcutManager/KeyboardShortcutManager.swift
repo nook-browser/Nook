@@ -278,6 +278,7 @@ class KeyboardShortcutManager {
            browserManager?.peekManager.windowId != windowId || browserManager?.peekManager.page == nil {
             let shouldPass = websiteShortcutDetector.shouldPassToWebsite(
                 keyCombination,
+                on: browserManager?.tabs.activeWindowSession?.url,
                 windowId: windowId,
                 nookActionName: shortcut.action.displayName,
                 allowPageReports: !Self.neverYieldedToPageReports.contains(shortcut.action)
