@@ -46,12 +46,12 @@ struct HistoryRegression {
         await store.addVisits([HistoryVisit(url: URL(string: "https://stale.example")!, title: "Stale", timestamp: stale, tabId: nil, profileId: other)])
         let manager = await MainActor.run { HistoryManager(context: ModelContext(container), profileId: profile) }
         manager.addVisit(url: URL(string: "https://queued.example")!, title: "Queued", tabId: nil)
-        let queued = await manager.searchHistory(query: "queued")
+        let queued = await manager.searchHistory(query: "queued", profile: profile)
         precondition(queued.count == 1, "Reads must wait for queued writes")
         let pruned = await store.history(days: HistoryManager.retentionDays * 2, profile: other, offset: 0, limit: 1000)
         precondition(!pruned.entries.contains { $0.title == "Stale" }, "The launch prune must reach every space, not only the launch one")
         manager.addVisit(url: URL(string: "https://private.example")!, title: "Private", tabId: nil, isEphemeral: true)
-        let privateRows = await manager.searchHistory(query: "private.example")
+        let privateRows = await manager.searchHistory(query: "private.example", profile: profile)
         precondition(privateRows.isEmpty)
         print("PASS: index migration, profile isolation/adoption, batched writes, recency, localized paginated search, write ordering, incognito and retention across spaces")
     }

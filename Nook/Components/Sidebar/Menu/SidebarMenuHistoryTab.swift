@@ -213,9 +213,9 @@ struct SidebarMenuHistoryTab: View {
             }
             let result: (entries: [HistoryEntry], hasMore: Bool)
             if query.isEmpty {
-                result = await browserManager.historyManager.getHistory(days: days, offset: offset, limit: pageSize)
+                result = await browserManager.historyManager.getHistory(days: days, profile: profile, offset: offset, limit: pageSize)
             } else {
-                result = await browserManager.historyManager.searchHistory(query: query, offset: offset, limit: pageSize)
+                result = await browserManager.historyManager.searchHistory(query: query, profile: profile, offset: offset, limit: pageSize)
             }
             guard !Task.isCancelled, requestID == id,
                   browserManager.historyManager.currentProfileId == profile else { return }

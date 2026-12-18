@@ -107,6 +107,7 @@ public class SearchManager {
         if !includeWebSuggestions { webRows = [] }
         updateSpaceContext()
         let space = currentSpaceId
+        let profile = historyManager?.currentProfileId
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             autofillTask?.cancel()
             autofillHost = nil
@@ -121,7 +122,7 @@ public class SearchManager {
         autofillTask?.cancel()
         autofillTask = Task { [weak self] in
             guard let self, let historyManager = self.historyManager else { return }
-            let host = await historyManager.autofillHost(prefix: query.trimmingCharacters(in: .whitespacesAndNewlines))
+            let host = await historyManager.autofillHost(prefix: query.trimmingCharacters(in: .whitespacesAndNewlines), profile: profile)
             guard !Task.isCancelled, self.searchGeneration == generation,
                   self.window?.spaceID == space else { return }
             self.autofillHost = host
@@ -138,13 +139,13 @@ public class SearchManager {
         historyTask = Task { [weak self] in
             guard let self else { return }
             // Two spare rows, for when the first three turn out to be open tabs.
-            let history = Array(await self.searchHistory(for: query).prefix(5))
+            let history = Array(await self.searchHistory(for: query, profile: profile).prefix(5))
             guard !Task.isCancelled, self.searchGeneration == generation,
                   self.window?.spaceID == space else { return }
             self.historyRows = history
             self.compose(tabs: tabs)
             // Page text second, so title and URL matches paint without waiting on it.
-            let text = await self.searchPageText(for: query)
+            let text = await self.searchPageText(for: query, profile: profile)
             guard !Task.isCancelled, self.searchGeneration == generation,
                   self.window?.spaceID == space else { return }
             self.textRows = text
@@ -191,11 +192,11 @@ public class SearchManager {
     }
 
     /// History rows found by words in the page's text, when that setting is on.
-    @MainActor private func searchPageText(for query: String) async -> [SearchSuggestion] {
+    @MainActor private func searchPageText(for query: String, profile: UUID?) async -> [SearchSuggestion] {
         guard let historyManager, tabs?.settings.searchPageTextInHistory == true,
               query.trimmingCharacters(in: .whitespacesAndNewlines).count >= 3 else { return [] }
         // Spare rows for the ones the dedupe in compose drops.
-        return await historyManager.searchPageText(query: query, limit: 8).map {
+        return await historyManager.searchPageText(query: query, profile: profile, limit: 8).map {
             SearchSuggestion(text: $0.displayTitle, type: .history($0))
         }
     }
@@ -282,12 +283,12 @@ public class SearchManager {
         return sorted.prefix(limit).map { SearchSuggestion(text: $0.title, type: .tab($0)) }
     }
 
-    @MainActor private func searchHistory(for query: String) async -> [SearchSuggestion] {
+    @MainActor private func searchHistory(for query: String, profile: UUID?) async -> [SearchSuggestion] {
         guard let historyManager = historyManager else { return [] }
         
         let words = Self.words(of: query)
         // Enough matches that the sort below, not recency alone, picks the rows shown.
-        let historyEntries = await historyManager.searchHistory(query: query, offset: 0, limit: 100)
+        let historyEntries = await historyManager.searchHistory(query: query, profile: profile, offset: 0, limit: 100)
         
         let matchingHistory = historyEntries.entries.map {
             SearchSuggestion(text: $0.displayTitle, type: .history($0))

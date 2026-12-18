@@ -63,18 +63,16 @@ public final class HistoryManager {
     }
 
     /// Paged by offset, so a caller that deleted rows it already shows asks for exactly the next ones.
-    public func getHistory(days: Int = 7, offset: Int = 0, limit: Int = 50) async -> (entries: [HistoryEntry], hasMore: Bool) {
-        let profile = currentProfileId
+    public func getHistory(days: Int = 7, profile: UUID?, offset: Int = 0, limit: Int = 50) async -> (entries: [HistoryEntry], hasMore: Bool) {
         await pendingWrite?.value
         return await storeTask.value.history(days: days, profile: profile, offset: offset, limit: limit)
     }
 
-    public func searchHistory(query: String) async -> [HistoryEntry] {
-        await searchHistory(query: query, offset: 0, limit: 1000).entries
+    public func searchHistory(query: String, profile: UUID?) async -> [HistoryEntry] {
+        await searchHistory(query: query, profile: profile, offset: 0, limit: 1000).entries
     }
 
-    public func searchHistory(query: String, offset: Int = 0, limit: Int = 50) async -> (entries: [HistoryEntry], hasMore: Bool) {
-        let profile = currentProfileId
+    public func searchHistory(query: String, profile: UUID?, offset: Int = 0, limit: Int = 50) async -> (entries: [HistoryEntry], hasMore: Bool) {
         await pendingWrite?.value
         guard !Task.isCancelled else { return ([], false) }
         return await storeTask.value.search(query: query, profile: profile, offset: offset, limit: limit)
@@ -83,8 +81,7 @@ public final class HistoryManager {
     /// Bare host for omnibox inline autofill, e.g. `facebo` -> `facebook.com`. Nil when nothing qualifies.
     /// Skips the pending-write await the other reads take: a keystroke-rate query wants speed, and a
     /// host that is one visit stale autofills the same either way.
-    public func autofillHost(prefix: String, minVisits: Int = 2) async -> String? {
-        let profile = currentProfileId
+    public func autofillHost(prefix: String, profile: UUID?, minVisits: Int = 2) async -> String? {
         guard !Task.isCancelled else { return nil }
         return await storeTask.value.autofillHost(prefix: prefix, profile: profile, minVisits: minVisits)
     }
@@ -119,9 +116,8 @@ public final class HistoryManager {
     }
 
     /// History rows whose page text matches every word of `query`, best match first.
-    public func searchPageText(query: String, limit: Int) async -> [HistoryEntry] {
+    public func searchPageText(query: String, profile: UUID?, limit: Int) async -> [HistoryEntry] {
         guard let pageText else { return [] }
-        let profile = currentProfileId
         let urls = await pageText.search(query, limit: limit * 3).map(\.url)
         guard !Task.isCancelled, !urls.isEmpty else { return [] }
         // Through the history store, so only rows this space can see come back.
