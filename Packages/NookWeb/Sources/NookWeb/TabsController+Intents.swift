@@ -135,7 +135,7 @@ extension TabsController {
     @discardableResult
     public func adopt(_ session: PageSession, in window: BrowserWindowState, from opener: UUID? = nil) -> UUID? {
         guard session.isDetached else { return nil }
-        let store = window.privateTree != nil ? window.ephemeralProfile : window.spaceID.flatMap { profile(forSpace: $0) }
+        let store = profile(for: window)
         guard store === session.detachedProfile,
               let position = opener.flatMap({ childTabPosition(in: window, opener: $0) })
                 ?? newTabPosition(in: window, after: window.selectedItemID),

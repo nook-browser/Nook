@@ -512,6 +512,11 @@ public final class TabsController {
         return profile
     }
 
+    /// The data store `window` shows: a private window's ephemeral one, else its space's.
+    public func profile(for window: BrowserWindowState) -> Profile? {
+        window.privateTree != nil ? window.ephemeralProfile : window.spaceID.flatMap { profile(forSpace: $0) }
+    }
+
     /// Every space's data store, made if it does not exist yet. For whole-app cleanup only.
     var allSpaceProfiles: [Profile] {
         var seen = Set<UUID>()

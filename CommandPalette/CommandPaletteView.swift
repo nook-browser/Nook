@@ -331,7 +331,7 @@ struct CommandPaletteView: View {
                                         holdShift(NSEvent.modifierFlags.contains(.shift))
                                         completionSuppressed = newValue.count < userTypedText.count
                                         userTypedText = newValue
-                                        search(newValue)
+                                        search(newValue, afterSpaceChange: false)
                                         selectedSuggestionIndex = -1
                                     }
                                     .onModifierKeysChanged(mask: .shift) { _, new in
@@ -426,6 +426,7 @@ struct CommandPaletteView: View {
         .onChange(of: windowState.spaceID) { _, _ in
             guard commandPalette.isVisible else { return }
 
+            commandPalette.shouldNavigateCurrentTab = false
             selectedSuggestionIndex = -1
 
             if text != userTypedText {
@@ -433,8 +434,7 @@ struct CommandPaletteView: View {
                 text = userTypedText
             }
 
-            searchManager.clearSuggestions()
-            search(userTypedText)
+            search(userTypedText, afterSpaceChange: true)
         }
         .onChange(of: searchManager.suggestions.count) { _, _ in
             let count = visibleSuggestions.count
@@ -584,9 +584,14 @@ struct CommandPaletteView: View {
         }
     }
 
-    private func search(_ query: String) {
+    private func search(_ query: String, afterSpaceChange: Bool) {
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && activeSiteSearch == nil {
             searchManager.showOpenTabs()
+            return
+        }
+
+        if afterSpaceChange {
+            searchManager.searchAfterSpaceChange(for: query)
             return
         }
 
