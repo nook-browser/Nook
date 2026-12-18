@@ -70,7 +70,7 @@ extension TabsController {
         guard let session = ensureSession(for: id) else { return }
 
         session.loadWebViewIfNeeded()
-        tabEvents?.tabLoadedInBackground(session)
+        tabEvents?.tabLoaded(session)
     }
 
     /// Feeds the "Opened in background" toast when the sidebar is hidden; gone after 2 s.
@@ -283,6 +283,7 @@ extension TabsController {
                 dropStaleSwitcherSnapshots()
             }
             session.loadWebViewIfNeeded()
+            tabEvents?.tabLoaded(session)
             session.checkMediaState()
             if session !== previous {
                 tabEvents?.tabActivated(new: session, previous: previous)

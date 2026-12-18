@@ -13,7 +13,7 @@ import WebKit
 public protocol TabEventObserver: AnyObject {
     func tabOpened(_ session: PageSession)
     func tabActivated(new session: PageSession, previous: PageSession?)
-    func tabLoadedInBackground(_ session: PageSession)
+    func tabLoaded(_ session: PageSession)
     func tabClosed(itemID: UUID)
     func tabMoved(itemID: UUID, from oldIndex: Int?, in oldWindow: BrowserWindowState?, pinnedChanged: Bool)
     func tabPropertiesChanged(_ session: PageSession, properties: WKWebExtension.TabChangedProperties)
