@@ -405,6 +405,12 @@ extension PageSession: WKNavigationDelegate {
             return
         }
 
+        // A middle click on a web link: the context menu bridge opens its tab, so it must not load here too.
+        if navigationAction.nookIsMiddleClickedLink, ["http", "https"].contains(navigationAction.request.url?.scheme?.lowercased()) {
+            decisionHandler(.cancel)
+            return
+        }
+
         // An extension page's view cannot show a web page, so a link out of one gets a new view.
         if viewExtensionOrigin != nil, webView === primaryWebView, navigationAction.targetFrame?.isMainFrame == true,
            let url = navigationAction.request.url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",

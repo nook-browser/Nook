@@ -96,6 +96,29 @@ enum ExtensionCompatPatcher {
             || [manifest["name"], manifest["short_name"]].contains { ($0 as? String)?.contains("Bitwarden") == true }
     }
 
+    // MARK: - Bitwarden
+
+    static let bitwardenMenu = "overlay/menu.js"
+
+    /// Bitwarden's inline menu page loads its list only from a URL whose scheme it names, and it
+    /// names Chrome's, Firefox's and Safari's. Adds WebKit's to the package's copy of that list.
+    static func patchBitwardenMenu(packageAt root: URL) {
+        guard let url = location(of: bitwardenMenu, in: root),
+              let script = try? String(contentsOf: url, encoding: .utf8),
+              let patched = menuAcceptingWebKitScheme(script)
+        else { return }
+        write(patched, to: bitwardenMenu, in: root)
+    }
+
+    /// `script` with WebKit's scheme after Safari's in a list of extension schemes. Nil when it
+    /// has no such list or names WebKit's already. Only a list: in a comparison a comma changes the test.
+    static func menuAcceptingWebKitScheme(_ script: String) -> String? {
+        guard !script.contains("webkit-extension:") else { return nil }
+        let item = #"((?:\[|["'][a-z-]+-extension:["']\s*,)\s*)(["'])safari-web-extension:\2(?=\s*[,\]])"#
+        let patched = script.replacingOccurrences(of: item, with: "$0,$2webkit-extension:$2", options: .regularExpression)
+        return patched == script ? nil : patched
+    }
+
     // MARK: - Background
 
     /// A service worker is replaced by a wrapper beside it that loads the shim, then the worker.

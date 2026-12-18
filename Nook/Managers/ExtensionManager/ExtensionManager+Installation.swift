@@ -555,6 +555,8 @@ extension ExtensionManager {
             for m in optionalMatches where savedMatches.contains(String(describing: m)) {
                 extensionContext.setPermissionStatus(.grantedExplicitly, for: m)
             }
+            // Sites allowed from a URL prompt are in no manifest list.
+            ExtensionSiteAccess.restore(savedMatches, to: extensionContext)
             extensionContext.hasAccessToPrivateData = entity.allowsPrivateBrowsing
         }
 
@@ -798,6 +800,24 @@ extension ExtensionManager {
         extensionContexts[extensionId]?.hasAccessToPrivateData = allowed
         if let index = installedExtensions.firstIndex(where: { $0.id == extensionId }) {
             installedExtensions[index] = InstalledExtension(from: entity, manifest: installedExtensions[index].manifest)
+        }
+    }
+
+    /// Forgets every site the extension was allowed or refused since install, so it asks again.
+    func resetSiteAccess(_ extensionId: String) {
+        if let entity = fetchEntity(id: extensionId) {
+            entity.grantedOptionalMatchPatterns = nil
+            do {
+                try context.save()
+            } catch {
+                Self.logger.error("Failed to save site access reset: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        guard let extensionContext = extensionContexts[extensionId] else { return }
+        ExtensionSiteAccess.reset(extensionContext)
+        // The reset also took the grants navigation adds for hosts the manifest covers.
+        for session in browserManagerRef?.tabs.sessions ?? [] where openedTabIDs.contains(session.itemID) {
+            grantExtensionAccessToURL(session.url, private: session.isPrivate)
         }
     }
 
@@ -1364,7 +1384,10 @@ final class ResumeOnce<T> {
         run?(value)
     }
 
+    // A replaced dialog is released inside SwiftUI's teardown; answer WebKit on the next turn, not there.
     deinit {
-        body?(fallback)
+        guard let run = body else { return }
+        let value = fallback
+        DispatchQueue.main.async { run(value) }
     }
 }
