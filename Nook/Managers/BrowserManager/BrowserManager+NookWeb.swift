@@ -95,9 +95,8 @@ extension BrowserManager: PageSessionDelegate {
         keyboardShortcutManager?.websiteShortcutDetector.configure(webView: webView)
     }
 
-    func updateDetectedShortcuts(for url: String, shortcuts: Set<String>) {
-        keyboardShortcutManager?.websiteShortcutDetector.updateJSDetectedShortcuts(
-            for: url, shortcuts: shortcuts)
+    func updateDetectedShortcuts(_ shortcuts: Set<String>, in webView: WKWebView) {
+        keyboardShortcutManager?.websiteShortcutDetector.recordPageShortcuts(shortcuts, in: webView)
     }
 
     func installWebStoreScript(in webView: WKWebView) -> AnyObject? {

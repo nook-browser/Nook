@@ -408,14 +408,9 @@ extension PageSession: WKScriptMessageHandler {
         // Handle detected shortcuts from JS injection
         guard let shortcutsString = message.body as? String else { return }
         
-        // Use the frame's webView URL for correct attribution, fallback to primaryWebView
-        let currentURL = message.frameInfo.webView?.url?.absoluteString ?? primaryWebView?.url?.absoluteString
-        guard let url = currentURL else { return }
-        
-        // Parse the comma-separated shortcuts
+        guard let webView = message.frameInfo.webView ?? primaryWebView else { return }
+
         let shortcuts = Set(shortcutsString.split(separator: ",").map { String($0) })
-        
-        // Update the detector with detected shortcuts for this URL
-        controller?.sessionDelegate?.updateDetectedShortcuts(for: url, shortcuts: shortcuts)
+        controller?.sessionDelegate?.updateDetectedShortcuts(shortcuts, in: webView)
     }
 }

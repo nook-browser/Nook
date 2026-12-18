@@ -61,7 +61,7 @@ public protocol PageSessionDelegate: AnyObject {
     // MARK: Website keyboard shortcuts
 
     func configureShortcutDetection(in webView: WKWebView)
-    func updateDetectedShortcuts(for url: String, shortcuts: Set<String>)
+    func updateDetectedShortcuts(_ shortcuts: Set<String>, in webView: WKWebView)
 
     // MARK: Chrome Web Store
 
