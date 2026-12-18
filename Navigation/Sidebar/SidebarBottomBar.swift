@@ -76,6 +76,7 @@ struct SidebarBottomBar: View {
         return Button("Menu", systemImage: isDownloading ? "arrow.down" : "archivebox") {
             onMenuTap()
         }
+        .font(isDownloading ? NookDesign.Font.caption : .system(size: NookDesign.SidebarChrome.icon))
         .contentTransition(.symbolEffect(.replace))
         .animation(NookDesign.Motion.spring, value: isDownloading)
         // A finished download bounces the button its icon flew into.

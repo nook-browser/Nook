@@ -26,7 +26,7 @@ struct DownloadIndicator: View {
                     .animation(NookDesign.Motion.standard, value: download.progress)
             }
         }
-        .padding(2)
+        .frame(width: 20, height: 20)
         .animation(NookDesign.Motion.spring, value: download?.id)
         .allowsHitTesting(false)
     }
