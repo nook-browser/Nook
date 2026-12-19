@@ -339,9 +339,15 @@ class AIConfigService {
             providerType: .ollama,
             baseURL: "http://localhost:11434"
         )
+        let rapidMLXProvider = AIProviderConfig(
+            id: "rapid-mlx",
+            displayName: "Rapid-MLX (Local)",
+            providerType: .openAICompatible,
+            baseURL: "http://localhost:8000/v1"
+        )
 
         return AIConfiguration(
-            providers: [geminiProvider, openRouterProvider, ollamaProvider],
+            providers: [geminiProvider, openRouterProvider, ollamaProvider, rapidMLXProvider],
             models: [],
             activeProviderId: nil,
             activeModelId: nil,
