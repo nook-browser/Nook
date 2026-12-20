@@ -103,10 +103,9 @@ class AIConfigService {
 
     func setActiveProvider(_ providerId: String) {
         config.activeProviderId = providerId
-        // Auto-select first model for this provider
-        if let firstModel = config.models.first(where: { $0.providerId == providerId }) {
-            config.activeModelId = firstModel.id
-        }
+        // Auto-select first model for this provider. With none, clear the selection so a
+        // request never sends another provider's model id to this one.
+        config.activeModelId = config.models.first(where: { $0.providerId == providerId })?.id
         save()
     }
 
@@ -339,9 +338,15 @@ class AIConfigService {
             providerType: .ollama,
             baseURL: "http://localhost:11434"
         )
+        let rapidMLXProvider = AIProviderConfig(
+            id: "rapid-mlx",
+            displayName: "Rapid-MLX (Local)",
+            providerType: .openAICompatible,
+            baseURL: "http://localhost:8000/v1"
+        )
 
         return AIConfiguration(
-            providers: [geminiProvider, openRouterProvider, ollamaProvider],
+            providers: [geminiProvider, openRouterProvider, ollamaProvider, rapidMLXProvider],
             models: [],
             activeProviderId: nil,
             activeModelId: nil,
