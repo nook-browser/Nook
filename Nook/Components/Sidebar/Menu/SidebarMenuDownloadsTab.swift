@@ -158,6 +158,21 @@ enum DownloadKind: Hashable {
     }
 }
 
+/// Stops a running download; the unfinished file goes with it.
+struct CancelDownloadButton: View {
+    let download: Download
+
+    var body: some View {
+        Button("Cancel Download", systemImage: "xmark") {
+            withAnimation(NookDesign.Motion.standard) { DownloadManager.shared.cancelDownload(download.id) }
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(NookIconButtonStyle())
+        .foregroundStyle(.secondary)
+        .help("Cancel Download")
+    }
+}
+
 struct DownloadItem: View {
     @EnvironmentObject var browserManager: BrowserManager
     @State private var isHovering: Bool = false
@@ -199,8 +214,15 @@ struct DownloadItem: View {
                     }
                 }
 
-                Text(subtitle)
+                if download.state == .downloading, download.fileSize != nil {
+                    ProgressView(value: download.progress)
+                        .controlSize(.small)
+                        .tint(.primary)
+                }
+
+                Text(download.state == .completed ? subtitle : download.statusText)
                     .font(NookDesign.Font.body)
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -208,7 +230,16 @@ struct DownloadItem: View {
 
             Spacer(minLength: 0)
 
-            if isHovering {
+            if download.isRunning {
+                CancelDownloadButton(download: download)
+            } else if isHovering, download.state != .completed {
+                Button("Remove from List", systemImage: "xmark") {
+                    withAnimation(NookDesign.Motion.standard) { browserManager.downloadManager.removeDownload(download.id) }
+                }
+                .labelStyle(.iconOnly)
+                .buttonStyle(NookIconButtonStyle())
+                .help("Remove from List")
+            } else if isHovering {
                 Menu {
                     Button(action: openFile) {
                         Label("Open", systemImage: "doc")
