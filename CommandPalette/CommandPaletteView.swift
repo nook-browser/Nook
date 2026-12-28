@@ -145,8 +145,12 @@ struct CommandPaletteView: View {
         }
         let typed = lookupRowIndex == nil ? [primary] : [primary, primary]
         let first = ((leadTab.map { [$0] } ?? []) + typed).map(PaletteRow.suggestion)
-        return Array((first + paletteActions.map(PaletteRow.action) + rest.map(PaletteRow.suggestion)).prefix(5))
+        let slots = PaletteQuery.extensionSlots(limit: Self.rowLimit, leading: first.count, others: rest.count)
+        let actions = paletteActions.prefix(slots).map(PaletteRow.action)
+        return Array((first + actions + rest.map(PaletteRow.suggestion)).prefix(Self.rowLimit))
     }
+
+    private static let rowLimit = 5
 
     private var calculationResult: String? {
         guard activeSiteSearch == nil else { return nil }
@@ -155,19 +159,18 @@ struct CommandPaletteView: View {
 
     private var paletteActions: [PaletteAction] {
         guard commandPalette.isVisible, activeSiteSearch == nil else { return [] }
-        return Array(extensionActions(for: userTypedText).prefix(2))
+        return extensionActions(for: userTypedText)
     }
 
     private func extensionActions(for query: String) -> [PaletteAction] {
-        let words = query.split(whereSeparator: \.isWhitespace)
-        guard !words.isEmpty, !isLikelyURL(query),
+        guard !isLikelyURL(query),
               let manager = browserManager.extensionManager(for: windowState) else { return [] }
         let tab = manager.actionAdapter(in: windowState)
         return manager.installedExtensions.compactMap { ext in
             guard ext.isEnabled, let context = manager.actionContext(for: ext.id, in: windowState) else { return nil }
             // Like the extension library, list the extension even if this tab has no enabled toolbar action.
             let labels = [ext.name, context.action(for: tab)?.label ?? "", context.action(for: nil)?.label ?? ""]
-            guard words.allSatisfy({ word in labels.contains { $0.localizedStandardContains(String(word)) } }) else { return nil }
+            guard PaletteQuery.matches(query, labels: labels) else { return nil }
             return PaletteAction(id: "extension:\(ext.id)", title: ext.name, icon: "puzzlepiece.extension", label: "Extension") {
                 guard browserManager.extensionManager(for: windowState) === manager else { return }
                 commandPalette.close()
@@ -302,7 +305,7 @@ struct CommandPaletteView: View {
                                     TextField(
                                         activeSiteSearch != nil
                                             ? "Search \(activeSiteSearch!.name)..."
-                                            : "Search tabs, history, extensions, or web…",
+                                            : "Search or enter URL...",
                                         text: $text
                                     )
                                     .textFieldStyle(.plain)
@@ -445,7 +448,7 @@ struct CommandPaletteView: View {
                         .nookFloatingSurface(in: NookDesign.Radius.shape(NookDesign.Radius.xxl))
                         .animation(
                             NookDesign.Motion.quick,
-                            value: searchManager.suggestions.count
+                            value: [searchManager.suggestions.count, extensionSetRevision]
                         )
                         Spacer()
                     }
@@ -591,6 +594,7 @@ struct CommandPaletteView: View {
                     GenericSuggestionItem(icon: Image(systemName: action.icon), text: action.title)
                     Text(action.label).font(NookDesign.Font.caption).foregroundStyle(.secondary)
                 }
+                .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isButton)
             }
         }
@@ -852,88 +856,5 @@ struct CommandPaletteView: View {
                 .lineLimit(1)
                 .allowsHitTesting(false)
         }
-    }
-}
-
-/// A bounded arithmetic grammar, not a general expression evaluator.
-struct PaletteCalculator {
-    private var input: String.SubSequence
-    private var hasOperator = false
-    /// Integers at or beyond this magnitude lose exactness in Double and in the
-    /// 15-significant-digit copy format, so reject rather than copy a rounded number.
-    private static let exactLimit = 1e15
-
-    static func result(for query: String) -> String? {
-        guard query.utf8.count <= 120 else { return nil }
-        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let explicit = text.last == "="
-        var parser = Self(input: explicit ? text.dropLast() : text[...])
-        guard let value = parser.expression(), parser.take() == nil,
-              explicit || parser.hasOperator, value.isFinite else { return nil }
-        // Dates and phone numbers like 2026-12-28 or 1-800-555-1234 stay searchable;
-        // an explicit "=" still asks for the arithmetic.
-        if !explicit, Self.looksLikeGroupedNumbers(text) { return nil }
-        return (value == 0 ? 0 : value).formatted(.number.grouping(.never).precision(.significantDigits(1...15)))
-    }
-
-    private static func looksLikeGroupedNumbers(_ text: String) -> Bool {
-        let groups = text.split(separator: "-", omittingEmptySubsequences: true)
-        guard groups.count >= 3 else { return false }
-        return groups.allSatisfy { group in
-            group.allSatisfy { "0123456789".contains($0) }
-        }
-    }
-
-    private mutating func take() -> Character? {
-        while input.first?.isWhitespace == true { input.removeFirst() }
-        return input.first
-    }
-
-    private mutating func expression(_ minPrecedence: Int = 0) -> Double? {
-        guard var value = operand() else { return nil }
-        while let op = take(), let priority = precedence(of: op), priority >= minPrecedence {
-            input.removeFirst()
-            hasOperator = true
-            guard let rhs = expression(priority + 1) else { return nil }
-            switch op {
-            case "+": value += rhs
-            case "-", "−": value -= rhs
-            case "*", "×": value *= rhs
-            default: value /= rhs
-            }
-            guard value.isFinite, abs(value) < Self.exactLimit else { return nil }
-        }
-        return value
-    }
-
-    private func precedence(of op: Character) -> Int? {
-        switch op {
-        case "+", "-", "−": 1
-        case "*", "×", "/", "÷": 2
-        default: nil
-        }
-    }
-
-    private mutating func operand() -> Double? {
-        if let sign = take(), "+-−".contains(sign) {
-            input.removeFirst()
-            return operand().map { sign == "+" ? $0 : -$0 }
-        }
-        if take() == "(" {
-            input.removeFirst()
-            guard let value = expression(), take() == ")" else { return nil }
-            input.removeFirst()
-            return value
-        }
-        let digits = input.prefix { "0123456789.".contains($0) }
-        input = input.dropFirst(digits.count)
-        guard let value = Double(digits), abs(value) < Self.exactLimit else { return nil }
-        // The copy format holds 15 significant digits; a literal carrying more decimal
-        // precision would be silently rounded when it is displayed or copied.
-        var significant = String(digits.split(separator: ".").joined())
-        while significant.hasPrefix("0") { significant.removeFirst() }
-        while significant.hasSuffix("0") { significant.removeLast() }
-        guard significant.count <= 15 else { return nil }
-        return value
     }
 }

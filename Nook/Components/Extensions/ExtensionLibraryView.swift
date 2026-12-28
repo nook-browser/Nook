@@ -438,14 +438,13 @@ private struct ExtensionGridItem: View {
 
     private func triggerExtensionAction() {
         let manager = ExtensionSetRegistry.shared.manager(for: windowState)
-        // Mirror actionContext's checks so a rejected activation explains itself instead of
-        // silently returning while the tile still advertises activation.
+        // The checks in actionContext, with a reason shown for each.
         guard let context = manager.getExtensionContext(for: ext.id), context.isLoaded else {
             rejection = "\(ext.name) hasn't finished loading. Try again in a moment."
             return
         }
         if (windowState.isIncognito || windowState.privateTree != nil), !context.hasAccessToPrivateData {
-            rejection = "\(ext.name) needs access to private data, which this private window doesn't grant."
+            rejection = "\(ext.name) isn't allowed in private windows. Turn on Allow in Private Browsing in Settings > Extensions."
             return
         }
         manager.triggerAction(for: ext.id, in: windowState)
