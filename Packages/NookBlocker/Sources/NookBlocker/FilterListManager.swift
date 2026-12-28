@@ -55,7 +55,8 @@ public final class FilterListManager {
         FilterList(name: "uBlock Privacy", url: URL(string: "https://ublockorigin.github.io/uAssetsCDN/filters/privacy.min.txt")!, filename: "ublock-privacy.min.txt", knownSizeRange: 5_000...2_000_000, category: .privacy, isTrusted: true),
         FilterList(name: "uBlock Quick Fixes", url: URL(string: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt")!, filename: "ublock-quick-fixes.txt", knownSizeRange: 1_000...2_000_000, category: .ads, isTrusted: true),
         FilterList(name: "AdGuard URL Tracking Protection", url: URL(string: "https://filters.adtidy.org/extension/ublock/filters/17.txt")!, filename: "adguard-url-tracking.txt", knownSizeRange: 20_000...5_000_000, category: .privacy),
-        FilterList(name: "Online Malicious URL Blocklist", url: URL(string: "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-online.txt")!, filename: "urlhaus-filter.txt", knownSizeRange: 10_000...30_000_000, category: .malware),
+        // The domain version, as uBlock Origin uses. The full one names every infected file on GitHub: 364,000 rules.
+        FilterList(name: "Online Malicious URL Blocklist", url: URL(string: "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-agh-online.txt")!, filename: "urlhaus-filter.txt", knownSizeRange: 10_000...5_000_000, category: .malware),
     ]
 
     /// Lists shipped only in the app bundle (no remote source). Resource name without extension.
@@ -235,13 +236,11 @@ public final class FilterListManager {
     private func checkedFile(for list: FilterList) -> URL { etagDir.appendingPathComponent(list.filename + ".checked") }
 
     private func isDue(_ list: FilterList) -> Bool {
-        // The removals list may not exist upstream yet, so its bundled copy counts as cached.
-        guard list.filename == Self.removals.filename
-                || FileManager.default.fileExists(atPath: cacheDir.appendingPathComponent(list.filename).path) else { return true }
         guard let stamp = try? String(contentsOf: checkedFile(for: list), encoding: .utf8), let t = TimeInterval(stamp) else { return true }
         return Date().timeIntervalSince1970 - t >= updateInterval(for: list)
     }
 
+    /// Also called for a body that is refused, or every hourly check would download it again.
     private func markChecked(_ list: FilterList) {
         try? String(Date().timeIntervalSince1970).write(to: checkedFile(for: list), atomically: true, encoding: .utf8)
     }
@@ -318,17 +317,20 @@ public final class FilterListManager {
             if let maxSize = list.knownSizeRange?.upperBound,
                max(Int64(data.count), httpResponse.expectedContentLength) > Int64(maxSize) {
                 Self.log.warning("\(list.name, privacy: .public): body exceeds \(maxSize) bytes, keeping previous cached version")
+                markChecked(list)
                 return false
             }
 
             // Validate content before writing to disk
             guard let content = String(data: data, encoding: .utf8) else {
                 Self.log.warning("\(list.name): downloaded data is not valid UTF-8")
+                markChecked(list)
                 return false
             }
 
             if !validateFilterListContent(content, for: list) {
                 Self.log.warning("\(list.name, privacy: .public): validation failed, keeping previous cached version")
+                markChecked(list)
                 return false
             }
 
