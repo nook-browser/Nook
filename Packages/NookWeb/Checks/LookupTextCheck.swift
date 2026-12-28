@@ -84,10 +84,11 @@ struct LookupTextCheck {
         precondition(LookupText.straightQuotes("user.name \u{201C}Your Name\u{201D}, a 48\u{201D} TV") == "user.name \"Your Name\", a 48\" TV")
 
         // a tag that never closes costs nothing extra: these took 5 s and 23 s as regular expressions
+        // CPU time of this thread, so other work on the machine does not count.
         func seconds(_ body: () -> Void) -> Double {
-            let start = Date()
+            let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
             body()
-            return Date().timeIntervalSince(start)
+            return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e9
         }
         let filler = String(repeating: "word and another word. ", count: 30_000)
         for hostile in ["<nav>" + filler, "<title>" + filler, "<article>" + filler, String(repeating: "<", count: 600_000),

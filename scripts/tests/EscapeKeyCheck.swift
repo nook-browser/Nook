@@ -55,22 +55,31 @@ struct EscapeKeyCheck {
                                          windowNumber: w.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
                                          isARepeat: false, keyCode: 53)!)
         }
+        // Waits for the event, not a fixed time: a busy machine can take seconds over each step.
+        func wait(_ what: @autoclosure () -> String, until done: () -> Bool) async {
+            let deadline = ContinuousClock.now + .seconds(60)
+            while !done() {
+                guard ContinuousClock.now < deadline else { fatalError(what()) }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        func count(_ w: NSWindow) -> Int { escapes.filter { $0 === w }.count }
         // WebKit sends a fresh view's first Escape up twice, so count against what each window saw.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { press(in: routed, routedWeb) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { press(in: plain, plainWeb) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { press(in: full, fullWeb) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { press(in: plainFull, plainFullWeb) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 7) {
-            guard routed.seen > 0, plain.seen > 0 else {
-                fatalError("the web view no longer forwards an unhandled Escape to the window: \(routed.seen), \(plain.seen)")
+        Task {
+            await wait("the test pages never loaded") { ![routedWeb, plainWeb, fullWeb, plainFullWeb].contains { $0.isLoading } }
+            for (w, web) in [(routed, routedWeb), (plain, plainWeb)] {
+                press(in: w, web)
+                await wait("the web view no longer forwards an unhandled Escape to the window: \(routed.seen), \(plain.seen)") { w.seen > 0 }
             }
-            guard plainFull.exits > 0 else {
-                fatalError("the fake no longer reaches AppKit's full-screen exit, so the full-screen case proves nothing")
-            }
+            press(in: full, fullWeb)
+            await wait("no Escape came from the full-screen window") { count(full) > 0 }
+            press(in: plainFull, plainFullWeb)
+            await wait("the fake no longer reaches AppKit's full-screen exit, so the full-screen case proves nothing") { plainFull.exits > 0 }
+            // Time for a late second Escape to do harm.
+            try? await Task.sleep(for: .seconds(1))
             guard full.exits == 0 else { fatalError("a routed window left full screen on Escape") }
-            let fromRouted = escapes.filter { $0 === routed }.count, fromFull = escapes.filter { $0 === full }.count
-            guard fromRouted == routed.seen, fromFull > 0, fromRouted + fromFull == escapes.count else {
-                fatalError("expected \(routed.seen) from the routed window and some from full screen, got \(fromRouted), \(fromFull) of \(escapes.count)")
+            guard count(routed) == routed.seen, count(routed) + count(full) == escapes.count else {
+                fatalError("expected \(routed.seen) from the routed window and the rest from full screen, got \(count(routed)), \(count(full)) of \(escapes.count)")
             }
             print("EscapeKey ok: routed windows hand over Escape and stay in full screen")
             exit(0)
