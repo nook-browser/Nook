@@ -44,7 +44,7 @@ struct WindowView: View {
             // In its own view, so a swipe re-renders the push and not this whole window.
             // The window buttons sit in the sidebar's header, so they come and go with it, and
             // with the library while it is out (the container knows how far that is).
-            LibraryPushContainer(lightsVisible: windowState.isSidebarVisible || hoverSidebarManager.isOverlayVisible) {
+            LibraryPushContainer(lightsVisible: windowButtonsVisible) {
                 SidebarWebViewStack()
             }
             .environmentObject(browserManager)
@@ -254,6 +254,10 @@ struct WindowView: View {
         windowState.spaceID != nil && windowState.spaceID == tabs.agentSpaceID
     }
 
+    private var windowButtonsVisible: Bool {
+        windowState.isSidebarVisible || hoverSidebarManager.isOverlayVisible
+    }
+
     // MARK: - Layout Components
 
     @ViewBuilder
@@ -342,6 +346,10 @@ struct WindowView: View {
         let cornerRadius = NookDesign.Radius.page
         let hasTopBar = nookSettings.topBarAddressView
         let bordered = !nookSettings.hideWebContentBorder
+        // With the sidebar on the right, the window buttons sit over the first bar above the page.
+        let underButtons = nookSettings.sidebarPosition == .right && windowButtonsVisible && !windowState.isSidebarAIChatVisible
+        let buttonsInset = underButtons
+            ? NookDesign.SidebarChrome.trafficLightsInset - (bordered ? NookDesign.Chrome.pageInset : 0) : 0
 
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
@@ -352,7 +360,7 @@ struct WindowView: View {
 
                 VStack(spacing: 0) {
                 if hasTopBar {
-                    TopBarView()
+                    TopBarView(leadingInset: buttonsInset)
                         .environmentObject(browserManager)
                         .environment(windowState)
                         .zIndex(2500)
@@ -361,7 +369,7 @@ struct WindowView: View {
                 // Developer Mode on this site: Arc's address and tools bar over the page.
                 if browserManager.showsDeveloperBar(in: windowState),
                    let session = browserManager.tabs.selectedSession(in: windowState) {
-                    DeveloperBar(session: session)
+                    DeveloperBar(session: session, leadingInset: hasTopBar ? 0 : buttonsInset)
                         .environmentObject(browserManager)
                         .environment(windowState)
                         .clipShape(UnevenRoundedRectangle(
@@ -412,6 +420,8 @@ struct WindowView: View {
         
         DevPanelColumn()
             .frame(width: windowState.aiSidebarWidth)
+            // On the left it starts below the window buttons, as the tab sidebar does there.
+            .padding(.top, nookSettings.sidebarPosition == .right ? NookDesign.Spacing.sidebarTop : 0)
             .overlay(alignment: handleAlignment) {
                 AISidebarResizeView()
                     .frame(maxHeight: .infinity)
