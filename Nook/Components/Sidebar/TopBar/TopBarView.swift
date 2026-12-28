@@ -24,6 +24,8 @@ struct TopBarView: View {
     @Environment(BrowserWindowState.self) private var windowState
     @Environment(CommandPalette.self) private var commandPalette
     @Environment(\.nookSettings) var nookSettings
+    /// Room for the window buttons when they sit over the bar.
+    var leadingInset: CGFloat = 0
     @State private var isHovering: Bool = false
     @State private var previousTabId: UUID? = nil
 
@@ -49,7 +51,8 @@ struct TopBarView: View {
                 }
 
             }
-            .padding(.horizontal, TopBarMetrics.horizontalPadding)
+            .padding(.leading, max(leadingInset, TopBarMetrics.horizontalPadding))
+            .padding(.trailing, TopBarMetrics.horizontalPadding)
             .padding(.vertical, TopBarMetrics.verticalPadding)
             .frame(maxWidth: .infinity)
             .frame(height: TopBarMetrics.height)
