@@ -60,12 +60,19 @@ class AIConfigService {
         }
     }
 
-    var searchProviders: [AIProviderConfig] {
-        providers.filter { provider in
-            guard provider.isEnabled else { return false }
-            if provider.providerType == .appleIntelligence { return AppleIntelligenceProvider.isAvailable }
-            return !provider.providerType.requiresAPIKey || !provider.apiKey.isEmpty
-        }
+    var searchProviders: [AIProviderConfig] { providers.filter(canSearch) }
+
+    /// The chosen search model and its provider. Reads only that provider's key from the Keychain.
+    var searchSelection: (provider: AIProviderConfig, modelId: String)? {
+        guard let selection = config.searchModel,
+              let provider = providers.first(where: { $0.id == selection.providerId }), canSearch(provider) else { return nil }
+        return (provider, selection.modelId)
+    }
+
+    private func canSearch(_ provider: AIProviderConfig) -> Bool {
+        guard provider.isEnabled else { return false }
+        if provider.providerType == .appleIntelligence { return AppleIntelligenceProvider.isAvailable }
+        return !provider.providerType.requiresAPIKey || !provider.apiKey.isEmpty
     }
 
     var activeProvider: AIProviderConfig? {
@@ -108,9 +115,11 @@ class AIConfigService {
     }
 
     private func registerLegacyActiveModel() {
-        // Older UserDefaults migrations saved the selection without registering its model.
+        // Older UserDefaults migrations saved the selection without registering its model. An id
+        // listed under another provider is that provider's, picked with the old Use button.
         guard let provider = activeProvider, provider.providerType != .appleIntelligence,
-              let modelId = config.activeModelId, !modelId.isEmpty, activeModel == nil else { return }
+              let modelId = config.activeModelId, !modelId.isEmpty,
+              !config.models.contains(where: { $0.id == modelId }) else { return }
         addModel(AIModelConfig(id: modelId, displayName: modelId, providerId: provider.id, isCustom: true))
     }
 

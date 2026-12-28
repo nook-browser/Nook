@@ -103,24 +103,18 @@ class AIService {
         }
     }
 
-    private var searchProviderSelection: (AIProviderConfig, String)? {
-        guard let selection = configService.config.searchModel,
-              let provider = configService.searchProviders.first(where: { $0.id == selection.providerId }) else { return nil }
-        return (provider, selection.modelId)
-    }
-
-    var hasSearchProvider: Bool { searchProviderSelection != nil }
+    var hasSearchProvider: Bool { configService.searchSelection != nil }
 
     /// Search calls never include chat history, page context, or tools.
     func searchProvider() -> (provider: AIProviderProtocol, model: String, config: AIGenerationConfig)? {
-        guard let (config, model) = searchProviderSelection,
+        guard let (config, model) = configService.searchSelection,
               let provider = createProvider(contextTag: "", request: "", mcpToolsByFunctionName: [:], providerConfig: config) else { return nil }
         return (provider, model, configService.generationConfig)
     }
 
     /// Keep the dedicated local lookup pipeline; a separate model must not silently fall back.
     var usesOnDeviceLookup: Bool {
-        if let (provider, _) = searchProviderSelection { return provider.providerType == .appleIntelligence }
+        if let (provider, _) = configService.searchSelection { return provider.providerType == .appleIntelligence }
         return !configService.useSeparateSearchModel
     }
 

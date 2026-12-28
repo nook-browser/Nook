@@ -186,7 +186,7 @@ struct SettingsAITab: View {
                         Text("Choose a model").tag(nil as AIConfiguration.ModelSelection?)
                         ForEach(configService.searchProviders) { provider in
                             ForEach(configService.modelsForProvider(provider.id)) { model in
-                                Text("\(model.displayName) — \(provider.displayName)")
+                                Text("\(model.displayName), \(provider.displayName)")
                                     .tag(Optional(model.selection))
                             }
                         }
@@ -200,7 +200,7 @@ struct SettingsAITab: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                Text("Used by Look It Up and Find in Tabs & History with AI. Does not change AI Chat.")
+                Text("Used by Look It Up. Does not change AI Chat.")
                     .font(NookDesign.Font.caption)
                     .foregroundStyle(.secondary)
             }
