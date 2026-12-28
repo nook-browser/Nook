@@ -121,6 +121,13 @@ struct CommandPaletteView: View {
     /// A leading tab, then the row for what was typed, then the rest. Index -1 is the top row,
     /// which Return takes.
     private var visibleSuggestions: [PaletteRow] {
+        if let calculationResult {
+            return [.action(PaletteAction(id: "calculator", title: calculationResult, icon: "equal", label: "Copy result") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(calculationResult, forType: .string)
+                commandPalette.close()
+            })]
+        }
         var found = searchManager.suggestions
         if activeSiteSearch != nil {
             found = found.filter {
@@ -139,6 +146,11 @@ struct CommandPaletteView: View {
         let typed = lookupRowIndex == nil ? [primary] : [primary, primary]
         let first = ((leadTab.map { [$0] } ?? []) + typed).map(PaletteRow.suggestion)
         return Array((first + paletteActions.map(PaletteRow.action) + rest.map(PaletteRow.suggestion)).prefix(5))
+    }
+
+    private var calculationResult: String? {
+        guard activeSiteSearch == nil else { return nil }
+        return PaletteCalculator.result(for: userTypedText)
     }
 
     private var paletteActions: [PaletteAction] {
@@ -189,7 +201,8 @@ struct CommandPaletteView: View {
     /// What Shift-Return looks up: the highlighted search row, else the typed text when Return
     /// would search it. Nil for an address, a site search, or with Look It Up unavailable.
     private var lookupText: String? {
-        guard activeSiteSearch == nil, siteSearchMatch == nil, lookupAvailable else { return nil }
+        guard calculationResult == nil, activeSiteSearch == nil, siteSearchMatch == nil,
+              lookupAvailable else { return nil }
         let row = selectedSuggestionIndex >= 0 && selectedSuggestionIndex < visibleSuggestions.count
             ? visibleSuggestions[selectedSuggestionIndex].suggestion : primarySuggestion
         guard let row, case .search = row.type else { return nil }
@@ -200,7 +213,7 @@ struct CommandPaletteView: View {
     /// The Look It Up row's place, right under the typed row, when Return there would search.
     /// Judged on the typed text, not the field's, so the rows hold still while the arrows move.
     private var lookupRowIndex: Int? {
-        guard activeSiteSearch == nil,
+        guard calculationResult == nil, activeSiteSearch == nil,
               SiteSearchEntry.match(for: userTypedText, in: nookSettings.siteSearchEntries) == nil,
               lookupAvailable,
               let primary = primarySuggestion, case .search = primary.type else { return nil }
@@ -664,6 +677,12 @@ struct CommandPaletteView: View {
     }
 
     private func search(_ query: String) {
+        // The calculator row stands in for suggestions; don't fire a remote request for it,
+        // including when a space switch refreshes the palette.
+        if calculationResult != nil {
+            searchManager.clearSuggestions()
+            return
+        }
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && activeSiteSearch == nil {
             searchManager.showOpenTabs()
             return
@@ -833,5 +852,88 @@ struct CommandPaletteView: View {
                 .lineLimit(1)
                 .allowsHitTesting(false)
         }
+    }
+}
+
+/// A bounded arithmetic grammar, not a general expression evaluator.
+struct PaletteCalculator {
+    private var input: String.SubSequence
+    private var hasOperator = false
+    /// Integers at or beyond this magnitude lose exactness in Double and in the
+    /// 15-significant-digit copy format, so reject rather than copy a rounded number.
+    private static let exactLimit = 1e15
+
+    static func result(for query: String) -> String? {
+        guard query.utf8.count <= 120 else { return nil }
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicit = text.last == "="
+        var parser = Self(input: explicit ? text.dropLast() : text[...])
+        guard let value = parser.expression(), parser.take() == nil,
+              explicit || parser.hasOperator, value.isFinite else { return nil }
+        // Dates and phone numbers like 2026-12-28 or 1-800-555-1234 stay searchable;
+        // an explicit "=" still asks for the arithmetic.
+        if !explicit, Self.looksLikeGroupedNumbers(text) { return nil }
+        return (value == 0 ? 0 : value).formatted(.number.grouping(.never).precision(.significantDigits(1...15)))
+    }
+
+    private static func looksLikeGroupedNumbers(_ text: String) -> Bool {
+        let groups = text.split(separator: "-", omittingEmptySubsequences: true)
+        guard groups.count >= 3 else { return false }
+        return groups.allSatisfy { group in
+            group.allSatisfy { "0123456789".contains($0) }
+        }
+    }
+
+    private mutating func take() -> Character? {
+        while input.first?.isWhitespace == true { input.removeFirst() }
+        return input.first
+    }
+
+    private mutating func expression(_ minPrecedence: Int = 0) -> Double? {
+        guard var value = operand() else { return nil }
+        while let op = take(), let priority = precedence(of: op), priority >= minPrecedence {
+            input.removeFirst()
+            hasOperator = true
+            guard let rhs = expression(priority + 1) else { return nil }
+            switch op {
+            case "+": value += rhs
+            case "-", "−": value -= rhs
+            case "*", "×": value *= rhs
+            default: value /= rhs
+            }
+            guard value.isFinite, abs(value) < Self.exactLimit else { return nil }
+        }
+        return value
+    }
+
+    private func precedence(of op: Character) -> Int? {
+        switch op {
+        case "+", "-", "−": 1
+        case "*", "×", "/", "÷": 2
+        default: nil
+        }
+    }
+
+    private mutating func operand() -> Double? {
+        if let sign = take(), "+-−".contains(sign) {
+            input.removeFirst()
+            return operand().map { sign == "+" ? $0 : -$0 }
+        }
+        if take() == "(" {
+            input.removeFirst()
+            guard let value = expression(), take() == ")" else { return nil }
+            input.removeFirst()
+            return value
+        }
+        let digits = input.prefix { "0123456789.".contains($0) }
+        input = input.dropFirst(digits.count)
+        guard let value = Double(digits), abs(value) < Self.exactLimit else { return nil }
+        // The copy format holds 15 significant digits; a literal carrying more decimal
+        // precision would be silently rounded when it is displayed or copied.
+        var significant = String(digits.split(separator: ".").joined())
+        while significant.hasPrefix("0") { significant.removeFirst() }
+        while significant.hasSuffix("0") { significant.removeLast() }
+        guard significant.count <= 15 else { return nil }
+        return value
     }
 }
