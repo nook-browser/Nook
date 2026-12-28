@@ -95,6 +95,7 @@ struct SpacesSideBarView: View {
             if nookSettings.sidebarPosition != .left {
                 titleRow
                     .padding(.horizontal, NookDesign.Spacing.sidebarInset)
+                    .background { Color.clear.conditionalWindowDrag() }
             }
 
             // Header (URL bar and its anchored suggestions)
@@ -170,6 +171,7 @@ struct SpacesSideBarView: View {
                     .frame(height: NookDesign.Spacing.sidebarTop)
                     .padding(.leading, NookDesign.SidebarChrome.trafficLightsInset)
                     .padding(.trailing, NookDesign.Spacing.sidebarInset)
+                    .background { Color.clear.conditionalWindowDrag() }
             }
         }
         .padding(.bottom, NookDesign.Spacing.sidebarInset)

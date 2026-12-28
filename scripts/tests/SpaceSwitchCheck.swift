@@ -30,14 +30,18 @@ struct SpaceSwitchCheck {
         precondition(near(Pager.inverseRubberBand(Pager.rubberBand(-140, max: 600), max: 600), -140))
 
         // Page choice at lift. Width 300, four pages.
-        func target(_ position: CGFloat, _ velocity: CGFloat, adopted: Bool = false) -> Int {
-            Pager.target(position: position, velocity: velocity, width: 300, count: 4, adopted: adopted)
+        func target(_ position: CGFloat, _ velocity: CGFloat, inFlight: Int? = nil) -> Int {
+            Pager.target(position: position, velocity: velocity, width: 300, count: 4, inFlight: inFlight)
         }
         precondition(target(140, 0) == 0 && target(160, 0) == 1, "Slow release goes to the nearest page")
         precondition(target(30, 5) == 1, "Any flick of 5 pt/s moves one page its way")
         precondition(target(270, -5) == 0, "A backward flick returns to the floor page")
         precondition(target(30, 4.9) == 0)
-        precondition(target(420, -50, adopted: true) == 0, "A flick during a settle moves on past the page in flight")
+        precondition(target(420, -50, inFlight: 1) == 0, "A flick during a settle moves on past the page in flight")
+        precondition(target(470, -50, inFlight: 2) == 1, "A flick back during a settle lands one page before the page in flight")
+        precondition(target(255, 50, inFlight: 1) == 2, "A flick on during a settle lands one page past the page in flight")
+        precondition(target(690, 50, inFlight: 1) == 3, "A flick past the page in flight counts from the fingers")
+        precondition(target(130, -50, inFlight: 2) == 0, "A flick back past the page in flight counts from the fingers")
         precondition(target(-80, -50) == 0 && target(980, 50) == 3, "Never past either end")
 
         // Velocity only from the last 100 ms.

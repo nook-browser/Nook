@@ -112,7 +112,8 @@ extension PlatformPageView: NSViewRepresentable {
         private struct Drag {
             var samples: [(time: TimeInterval, position: CGFloat)] = []
             var detent: Int
-            let adopted: Bool
+            /// The page a settle was heading for when this drag took it over.
+            let inFlight: Int?
         }
 
         private struct Settle {
@@ -290,9 +291,9 @@ extension PlatformPageView: NSViewRepresentable {
             // One page still drags when something listens for the pull past it.
             guard pages.count > 1 || (pages.count == 1 && coordinator.onLeadingOverscroll != nil) else { return false }
 
-            let adopted = adoptSettle()
+            let inFlight = adoptSettle()
             let nearest = Self.nearest(raw, width: width, count: pages.count)
-            motion = .dragging(Drag(detent: nearest, adopted: adopted))
+            motion = .dragging(Drag(detent: nearest, inFlight: inFlight))
             let shown = Self.rubberBand(raw, max: maxPosition)
             attach(range: (shown - width)...(shown + 2 * width))
             relayout()
@@ -370,7 +371,7 @@ extension PlatformPageView: NSViewRepresentable {
             case .ended:
                 var velocity = Self.velocity(drag.samples)
                 let target = Self.target(position: raw, velocity: velocity, width: width,
-                                         count: pages.count, adopted: drag.adopted)
+                                         count: pages.count, inFlight: drag.inFlight)
                 // Carry the flick into the spring only when it heads for the target.
                 if (velocity >= 0) == (CGFloat(target) * width < raw) { velocity = 0 }
 
@@ -464,10 +465,12 @@ extension PlatformPageView: NSViewRepresentable {
             CATransaction.commit()
         }
 
-        /// Takes over a settle in flight at its on-screen position. Returns whether one was running.
+        /// Takes over a settle in flight at its on-screen position. Returns the page it was heading for.
         @discardableResult
-        private func adoptSettle() -> Bool {
-            guard case .settling(let settle) = motion else { return false }
+        private func adoptSettle() -> Int? {
+            guard case .settling(let settle) = motion else { return nil }
+
+            let inFlight = Int((settle.target / width).rounded())
 
             motionID &+= 1
             if let layer = strip.layer, let presented = layer.presentation() {
@@ -478,7 +481,7 @@ extension PlatformPageView: NSViewRepresentable {
             motion = .idle
             relayout()
 
-            return true
+            return inFlight
         }
 
         private func stopSettling() {
@@ -540,19 +543,28 @@ extension PlatformPageView: NSViewRepresentable {
         }
 
         /// Arc's page choice at lift: any flick moves one page its way, otherwise the nearest page.
-        static func target(position: CGFloat, velocity: CGFloat, width: CGFloat, count: Int, adopted: Bool) -> Int {
+        /// A drag that took over a settle counts its flick from the page the settle was heading for,
+        /// or from where the fingers carried the strip when that is further along.
+        static func target(position: CGFloat, velocity: CGFloat, width: CGFloat, count: Int, inFlight: Int?) -> Int {
             guard count > 0, width > 0 else { return 0 }
             guard position >= 0 else { return 0 }
 
             let floor = min(Int((position / width).rounded(.down)), count - 1)
             let pick: Int
             if abs(velocity) >= flingVelocity {
-                pick = adopted ? floor + (velocity > 0 ? 1 : -1) : (velocity > 0 ? floor + 1 : floor)
+                let forward = velocity > 0
+
+                if let inFlight {
+                    let ceil = Int((position / width).rounded(.up))
+                    pick = forward ? max(inFlight, floor) + 1 : min(inFlight, ceil) - 1
+                } else {
+                    pick = forward ? floor + 1 : floor
+                }
             } else {
                 pick = Int((position / width).rounded())
             }
 
-            return min(max(pick, floor - 1, 0), floor + 1, count - 1)
+            return min(max(pick, 0), count - 1)
         }
 
         /// A critically damped spring from `offset` toward 0, sampled at 240 Hz until it rests.
