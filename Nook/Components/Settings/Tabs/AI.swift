@@ -152,9 +152,15 @@ struct SettingsAITab: View {
                         }
                     }
                 } else {
-                    Button(action: { showAddCustomProvider = true }) {
-                        Label("Add Custom Provider", systemImage: "plus.circle")
+                    Menu {
+                        ForEach(configService.addableProviders) { provider in
+                            Button(provider.displayName) { configService.updateProvider(provider) }
+                        }
+                        Button("Custom Provider…") { showAddCustomProvider = true }
+                    } label: {
+                        Label("Add Provider", systemImage: "plus.circle")
                     }
+                    .fixedSize()
                 }
             }
 
@@ -566,6 +572,11 @@ struct SettingsAITab: View {
                 ))
                 .textFieldStyle(.roundedBorder)
                 .font(NookDesign.Font.secondary)
+            }
+
+            if provider.id == AIConfigService.rapidMLX.id, let site = URL(string: "https://github.com/raullenchai/Rapid-MLX") {
+                Link("Get Rapid-MLX", destination: site)
+                    .font(NookDesign.Font.caption)
             }
 
             if let result = connectionTestResult {

@@ -103,10 +103,9 @@ class AIConfigService {
 
     func setActiveProvider(_ providerId: String) {
         config.activeProviderId = providerId
-        // Auto-select first model for this provider
-        if let firstModel = config.models.first(where: { $0.providerId == providerId }) {
-            config.activeModelId = firstModel.id
-        }
+        // Auto-select first model for this provider. With none, clear the selection so a
+        // request never sends another provider's model id to this one.
+        config.activeModelId = config.models.first(where: { $0.providerId == providerId })?.id
         save()
     }
 
@@ -144,6 +143,14 @@ class AIConfigService {
     /// Update only the API key for a provider (stored in Keychain)
     func updateProviderAPIKey(_ providerId: String, apiKey: String) {
         AIKeychainStorage.shared.saveAPIKey(apiKey, for: providerId)
+    }
+
+    static let rapidMLX = AIProviderConfig(
+        id: "rapid-mlx", displayName: "Rapid-MLX (Local)", providerType: .openAICompatible, baseURL: "http://localhost:8000/v1")
+
+    /// Known servers the Add Provider menu offers, less the ones already added.
+    var addableProviders: [AIProviderConfig] {
+        [Self.rapidMLX].filter { known in !config.providers.contains { $0.id == known.id } }
     }
 
     func addCustomProvider(name: String, baseURL: String, apiKey: String = "") {
