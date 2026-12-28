@@ -163,7 +163,7 @@ struct TopBarView: View {
 
     private var urlBar: some View {
         HStack(spacing: 8) {
-            if browserManager.tabs.selectedSession(in: windowState) != nil {
+            if browserManager.tabs.shownSession(in: windowState) != nil {
                 // URL text area — tappable to open command palette
                 // Two texts so a narrow bar cuts the path or title first and then the host's
                 // head: `accounts.google.com.x.evil.tld` must keep `evil.tld`.
@@ -181,7 +181,7 @@ struct TopBarView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        if let currentTab = browserManager.tabs.selectedSession(in: windowState) {
+                        if let currentTab = browserManager.tabs.shownSession(in: windowState) {
                             commandPalette.openWithCurrentURL(currentTab.url)
                         } else {
                             commandPalette.open()
@@ -207,6 +207,13 @@ struct TopBarView: View {
                             browserManager.nookSettings?.migrateExtensionPinStateIfNeeded(installedExtensionIDs: installedIDs)
                         }
                 }
+            } else if windowState.isHistoryPageVisible {
+                Label("History", systemImage: "clock.arrow.circlepath")
+                    .font(NookDesign.Font.body)
+                    .foregroundStyle(urlBarTextColor)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture { commandPalette.open() }
             } else {
                 EmptyView()
             }
@@ -226,9 +233,9 @@ struct TopBarView: View {
         }
     }
 
-    /// Nil while another window holds the page: its controls stay inert until Move Here.
+    /// Nil while another window holds the page or History covers it: its controls stay inert.
     private var session: PageSession? {
-        browserManager.tabs.controllableSession(in: windowState)
+        browserManager.tabs.commandSession(in: windowState)
     }
 
     /// This window's own view of the page, so a clone navigates in its window.
@@ -250,19 +257,19 @@ struct TopBarView: View {
 
     // Determine if we should animate color changes (within same tab) or snap (tab switch)
     private var shouldAnimateColorChange: Bool {
-        let selectedItemID = browserManager.tabs.selectedSession(in: windowState)?.id
+        let selectedItemID = browserManager.tabs.shownSession(in: windowState)?.id
         return selectedItemID == previousTabId
     }
 
     // Top bar background color - matches top-right pixel of webview
     private var topBarBackgroundColor: Color {
-        if let currentTab = browserManager.tabs.selectedSession(in: windowState),
+        if let currentTab = browserManager.tabs.shownSession(in: windowState),
             let topBarColor = currentTab.topBarBackgroundColor
         {
             return Color(nsColor: topBarColor)
         }
         // Fallback to page background color if top bar color not available yet
-        if let currentTab = browserManager.tabs.selectedSession(in: windowState),
+        if let currentTab = browserManager.tabs.shownSession(in: windowState),
             let pageColor = currentTab.pageBackgroundColor
         {
             return Color(nsColor: pageColor)
@@ -274,14 +281,14 @@ struct TopBarView: View {
 
     // Nav button color - light on dark backgrounds, dark on light backgrounds
     private var navButtonColor: Color {
-        if let currentTab = browserManager.tabs.selectedSession(in: windowState),
+        if let currentTab = browserManager.tabs.shownSession(in: windowState),
             let topBarColor = currentTab.topBarBackgroundColor
         {
             return topBarColor.isPerceivedDark
                 ? Color.white.opacity(0.9) : Color.black.opacity(0.8)
         }
         // Fallback to page background color
-        if let currentTab = browserManager.tabs.selectedSession(in: windowState),
+        if let currentTab = browserManager.tabs.shownSession(in: windowState),
             let pageColor = currentTab.pageBackgroundColor
         {
             return pageColor.isPerceivedDark
@@ -294,7 +301,7 @@ struct TopBarView: View {
 
     // URL bar background color - slightly adjusted for visual distinction
     private var urlBarBackgroundColor: Color {
-        if let currentTab = browserManager.tabs.selectedSession(in: windowState),
+        if let currentTab = browserManager.tabs.shownSession(in: windowState),
             let topBarColor = currentTab.topBarBackgroundColor
         {
             let baseColor = Color(nsColor: topBarColor)
@@ -311,7 +318,7 @@ struct TopBarView: View {
             }
         }
         // Fallback to page background color
-        if let currentTab = browserManager.tabs.selectedSession(in: windowState),
+        if let currentTab = browserManager.tabs.shownSession(in: windowState),
             let pageColor = currentTab.pageBackgroundColor
         {
             let baseColor = Color(nsColor: pageColor)
@@ -335,14 +342,14 @@ struct TopBarView: View {
 
     // Text color for URL bar - ensures proper contrast
     private var urlBarTextColor: Color {
-        if let currentTab = browserManager.tabs.selectedSession(in: windowState),
+        if let currentTab = browserManager.tabs.shownSession(in: windowState),
             let topBarColor = currentTab.topBarBackgroundColor
         {
             return topBarColor.isPerceivedDark
                 ? Color.white.opacity(0.55) : Color.black.opacity(0.8)
         }
         // Fallback to page background color
-        if let currentTab = browserManager.tabs.selectedSession(in: windowState),
+        if let currentTab = browserManager.tabs.shownSession(in: windowState),
             let pageColor = currentTab.pageBackgroundColor
         {
             return pageColor.isPerceivedDark
@@ -354,7 +361,7 @@ struct TopBarView: View {
 
     // Bottom border color - lighter when dark, darker when light
     private var bottomBorderColor: Color {
-        if let currentTab = browserManager.tabs.selectedSession(in: windowState),
+        if let currentTab = browserManager.tabs.shownSession(in: windowState),
             let topBarColor = currentTab.topBarBackgroundColor
         {
             let baseColor = Color(nsColor: topBarColor)
@@ -365,7 +372,7 @@ struct TopBarView: View {
             )
         }
         // Fallback to page background color
-        if let currentTab = browserManager.tabs.selectedSession(in: windowState),
+        if let currentTab = browserManager.tabs.shownSession(in: windowState),
             let pageColor = currentTab.pageBackgroundColor
         {
             let baseColor = Color(nsColor: pageColor)
@@ -405,7 +412,7 @@ struct TopBarView: View {
     }
 
     private var displayURL: (host: AttributedString, rest: AttributedString) {
-        guard let currentTab = browserManager.tabs.selectedSession(in: windowState)
+        guard let currentTab = browserManager.tabs.shownSession(in: windowState)
         else {
             return ("", "")
         }
@@ -502,7 +509,7 @@ struct ChatButton: View {
     }
     
     private var backgroundColor: Color {
-        let isDark = browserManager.tabs.selectedSession(in: windowState)?.topBarBackgroundColor?.isPerceivedDark == true
+        let isDark = browserManager.tabs.shownSession(in: windowState)?.topBarBackgroundColor?.isPerceivedDark == true
         if isHovered {
             return isDark ? .white.opacity(0.15) : .black.opacity(0.1)
         } else {

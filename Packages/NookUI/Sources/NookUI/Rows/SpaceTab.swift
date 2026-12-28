@@ -67,7 +67,7 @@ public struct SpaceTab: View {
     public var body: some View {
         let title = tabs.title(for: item)
         Button(action: {
-            let current = tabs.selectedItemID(in: windowState)
+            let current = windowState.shownItemID
             if clickHolds(.command) {
                 windowState.multiSelection.toggle(item.id, current: current)
                 return
@@ -263,7 +263,7 @@ public struct SpaceTab: View {
     }
 
     private var isCurrentTab: Bool {
-        tabs.selectedItemID(in: windowState) == item.id
+        windowState.shownItemID == item.id
     }
 
     private var showsReset: Bool { tabs.hasLeftHome(item.id) }

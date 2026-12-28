@@ -163,7 +163,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
                         return
                     }
                     guard let windowState = registry.activeWindow,
-                          let session = manager.tabs.controllableSession(in: windowState)
+                          let session = manager.tabs.commandSession(in: windowState)
                     else {
                         return
                     }
@@ -175,7 +175,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
                     }
                     guard
                         let windowState = registry.activeWindow,
-                        let itemID = windowState.selectedItemID,
+                        let itemID = windowState.shownItemID,
                         let webView = manager.getWebView(for: itemID, in: windowState.id)
                     else {
                         return

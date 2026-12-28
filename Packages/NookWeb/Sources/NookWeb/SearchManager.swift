@@ -236,7 +236,7 @@ public class SearchManager {
         let spaces = [spaceID] + tabs.spaces(visibleIn: window).map(\.id).filter { $0 != spaceID }
         // The agent's tabs are not the person's to switch to.
         let items = spaces.filter { $0 != tabs.agentSpaceID }.flatMap { tabs.items(inSpace: $0) }
-            .filter { $0.id != window.selectedItemID }
+            .filter { $0.id != window.shownItemID }
         let here = Set(tabs.items(inSpace: spaceID).map(\.id))
         let matches: [TabMatch] = items.compactMap { item in
             let session = tabs.session(for: item.id)

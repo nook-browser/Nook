@@ -224,6 +224,8 @@ extension TabsController {
             guard window.spaceID == agentSpaceID else { return selectForAgent(itemID) }
             agentItemID = itemID
         }
+        // Choosing the tab under History shows it, though the selection does not change.
+        window.closeHistoryPage()
         let movedSpace = source.spaceID(of: itemID).map { $0 != window.spaceID } ?? false
         if let spaceID = source.spaceID(of: itemID) {
             window.spaceID = spaceID

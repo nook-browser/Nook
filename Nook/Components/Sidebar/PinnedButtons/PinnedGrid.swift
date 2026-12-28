@@ -218,7 +218,7 @@ private struct PinnedTile: View {
                 tabName: tabs.title(for: item),
                 tabURL: url,
                 tabIcon: ItemFavicon(item: item, session: session),
-                isActive: tabs.selectedItemID(in: windowState) == item.id,
+                isActive: windowState.shownItemID == item.id,
                 isUnloaded: session?.isUnloaded ?? true,
                 hasLeftPinnedURL: tabs.hasLeftHome(item.id),
                 onResetToPinnedURL: { tabs.resetToHome(item.id) },

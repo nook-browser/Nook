@@ -78,7 +78,7 @@ struct URLBarView: View {
     @ViewBuilder
     private var addressPresentation: some View {
         let session = splitItemID == nil
-            ? browserManager.tabs.selectedSession(in: windowState)
+            ? browserManager.tabs.shownSession(in: windowState)
             : splitItemID.flatMap { browserManager.tabs.session(for: $0) }
         collapsedAddress(session: session)
         .frame(maxWidth: .infinity, minHeight: controlHeight, maxHeight: controlHeight)
@@ -196,10 +196,10 @@ struct URLBarView: View {
                         }
                     } else {
                         HStack(spacing: NookDesign.Spacing.xs) {
-                            Image(systemName: "magnifyingglass")
+                            Image(systemName: windowState.isHistoryPageVisible ? "clock.arrow.circlepath" : "magnifyingglass")
                                 .font(.system(size: NookDesign.Size.rowGlyph, weight: .medium))
                                 .foregroundStyle(textColor)
-                            Text("Search or Enter URL...")
+                            Text(windowState.isHistoryPageVisible ? "History" : "Search or Enter URL...")
                                 .font(NookDesign.Font.secondary)
                                 .foregroundStyle(textColor)
                         }
@@ -335,7 +335,7 @@ struct URLBarView: View {
     private var initialLocalSuggestions: [SearchManager.SearchSuggestion] {
         guard let spaceID = windowState.spaceID else { return [] }
         return browserManager.tabs.items(inSpace: spaceID)
-            .filter { !$0.isFolder && $0.id != (splitItemID ?? windowState.selectedItemID) }
+            .filter { !$0.isFolder && $0.id != (splitItemID ?? windowState.shownItemID) }
             .prefix(6).compactMap { item in
                 let session = browserManager.tabs.session(for: item.id)
                 guard let url = session?.url ?? item.url, url.absoluteString != prefilledAddress else { return nil }

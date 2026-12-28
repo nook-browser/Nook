@@ -613,6 +613,7 @@ struct CommandPaletteView: View {
             // A page another window holds is not navigated from here; the text opens a new tab.
             if commandPalette.shouldNavigateCurrentTab, let session = browserManager.tabs.controllableSession(in: windowState) {
                 session.navigate(to: suggestion.text)
+                windowState.closeHistoryPage()
             } else {
                 // Normalize the URL/search query first, then create the tab with
                 // the correct URL so the webview loads it directly without a race.

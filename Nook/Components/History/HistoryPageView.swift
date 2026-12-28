@@ -4,7 +4,8 @@
 //  Nook
 //
 //  History as a page over the web content, as Arc's is: search, every visit grouped by day,
-//  checkboxes to delete several at once. Opened with Cmd-Y; selecting a tab closes it.
+//  checkboxes and Shift-click to delete several at once, and clearing by time. Opened with
+//  Cmd-Y; selecting a tab closes it.
 //
 
 import AppKit
@@ -21,14 +22,15 @@ struct HistoryPageView: View {
     @State private var entries: [HistoryEntry] = []
     @State private var hasMore = false
     @State private var isLoading = false
-    @State private var selection: Set<UUID> = []
+    @State private var selection = TabSelection()
+    @State private var rangeToClear: HistoryRange?
     @State private var loadTask: Task<Void, Never>?
     @FocusState private var searchFocused: Bool
 
     private let navWidth: CGFloat = 260
     private let pageSize = 100
     private let contentMaxWidth: CGFloat = 960
-    private let timeWidth: CGFloat = 52
+    private let timeWidth: CGFloat = 60
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
@@ -73,26 +75,36 @@ struct HistoryPageView: View {
             }
             .padding(.bottom, NookDesign.Spacing.lg)
 
-            navRow("Nook History", symbol: "clock", isSelected: true) {}
-            navRow("Clear Browsing Data…", symbol: "trash", isSelected: false) {
-                browserManager.openSettings(tab: .privacy)
+            navLabel("Nook History", symbol: "clock")
+                .nookRowSelection(true)
+            Menu {
+                ForEach(HistoryRange.allCases, id: \.self) { range in
+                    if range == .all { Divider() }
+                    Button(range.title) { rangeToClear = range }
+                }
+            } label: {
+                navLabel("Clear History", symbol: "trash")
             }
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+            .buttonStyle(.plain)
             Spacer()
         }
         .padding(NookDesign.Spacing.xl)
+        .alert(rangeToClear?.question ?? "", isPresented: Binding(get: { rangeToClear != nil }, set: { if !$0 { rangeToClear = nil } }),
+               presenting: rangeToClear) { range in
+            Button("Clear", role: .destructive) { clear(range) }
+            Button("Cancel", role: .cancel) {}
+        }
     }
 
-    private func navRow(_ title: String, symbol: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: symbol)
-                .font(NookDesign.Font.body)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, NookDesign.Spacing.rowPadding)
-                .frame(height: NookDesign.Size.row + NookDesign.Spacing.xs)
-                .contentShape(NookDesign.Radius.shape(NookDesign.Radius.md))
-        }
-        .buttonStyle(.plain)
-        .nookRowSelection(isSelected)
+    private func navLabel(_ title: String, symbol: String) -> some View {
+        Label(title, systemImage: symbol)
+            .font(NookDesign.Font.body)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, NookDesign.Spacing.rowPadding)
+            .frame(height: NookDesign.Size.row + NookDesign.Spacing.xs)
+            .contentShape(NookDesign.Radius.shape(NookDesign.Radius.md))
     }
 
     // MARK: - Toolbar
@@ -113,11 +125,11 @@ struct HistoryPageView: View {
             .nookControlSurface(in: NookDesign.Radius.shape(NookDesign.Radius.lg))
         } else {
             HStack(spacing: NookDesign.Spacing.md) {
-                Text("\(selection.count) selected")
+                Text("\(selection.ids.count) selected")
                     .font(NookDesign.Font.label)
                     .contentTransition(.numericText())
                 Spacer()
-                Button("Cancel") { withAnimation(NookDesign.Motion.standard) { selection.removeAll() } }
+                Button("Cancel") { withAnimation(NookDesign.Motion.standard) { selection.clear() } }
                     .buttonStyle(RectNavButtonStyle())
                 Button("Delete", systemImage: "trash", action: deleteSelected)
                     .buttonStyle(RectNavButtonStyle())
@@ -152,7 +164,7 @@ struct HistoryPageView: View {
                             timeWidth: timeWidth,
                             isSelected: selection.contains(entry.id),
                             onToggle: { toggle(entry.id) },
-                            onOpen: { open(entry.url, newTab: false) },
+                            onOpen: { isShiftDown ? toggle(entry.id) : open(entry.url, newTab: false) },
                             onOpenInNewTab: { open(entry.url, newTab: true) },
                             onDelete: { delete([entry.id]) })
                     }
@@ -201,24 +213,38 @@ struct HistoryPageView: View {
             entries = reset ? result.entries : entries + result.entries
             hasMore = result.hasMore
             isLoading = false
-            if reset { selection.removeAll() }
+            if reset { selection.clear() }
         }
     }
 
+    private var isShiftDown: Bool { NSEvent.modifierFlags.contains(.shift) }
+
+    /// With Shift down, selects every row from the last one picked to this one.
     private func toggle(_ id: UUID) {
-        if selection.contains(id) { selection.remove(id) } else { selection.insert(id) }
+        if isShiftDown {
+            let shown = Self.days(entries).flatMap { $0.entries.map(\.id) }
+            selection.extend(to: id, rows: shown, current: nil)
+        } else {
+            selection.toggle(id, current: nil)
+        }
     }
 
     private func deleteSelected() {
-        delete(Array(selection))
+        delete(Array(selection.ids))
+    }
+
+    private func clear(_ range: HistoryRange) {
+        browserManager.historyManager.clearHistory(range)
+        reload()
     }
 
     /// Rows leave in place, so paging by offset stays lined up with the store.
     private func delete(_ ids: [UUID]) {
-        for id in ids { browserManager.historyManager.deleteHistoryEntry(id) }
+        browserManager.historyManager.deleteHistoryEntries(ids)
+        let gone = Set(ids)
         withAnimation(NookDesign.Motion.standard) {
-            entries.removeAll { ids.contains($0.id) }
-            selection.subtract(ids)
+            entries.removeAll { gone.contains($0.id) }
+            for id in ids where selection.contains(id) { selection.toggle(id, current: nil) }
         }
     }
 
@@ -229,7 +255,7 @@ struct HistoryPageView: View {
     }
 
     private func close() {
-        withAnimation(NookDesign.Motion.standard) { windowState.isHistoryPageVisible = false }
+        windowState.closeHistoryPage()
     }
 
     // MARK: - Days
@@ -253,6 +279,24 @@ struct HistoryPageView: View {
         if calendar.isDateInToday(day) { return "Today - " + full }
         if calendar.isDateInYesterday(day) { return "Yesterday - " + full }
         return full
+    }
+}
+
+private extension HistoryRange {
+    var title: String {
+        switch self {
+        case .hour: "Last Hour"
+        case .twelveHours: "Last 12 Hours"
+        case .day: "Last Day"
+        case .week: "Last Week"
+        case .month: "Last Month"
+        case .year: "Last Year"
+        case .all: "All History"
+        }
+    }
+
+    var question: String {
+        self == .all ? "Clear all history?" : "Clear history from the \(title.lowercased())?"
     }
 }
 

@@ -523,13 +523,13 @@ class KeyboardShortcutManager {
             // Navigation
             case .goBack:
                 // Use window-specific webview like the UI buttons do
-                if let window = self.windowRegistry?.activeWindow, let session = tabs.controllableSession(in: window) {
+                if let window = self.windowRegistry?.activeWindow, let session = tabs.commandSession(in: window) {
                     session.goBack(in: browserManager.getWebView(for: session.itemID, in: window.id))
                 }
             case .goForward:
                 // Use window-specific webview like the UI buttons do
                 if let window = self.windowRegistry?.activeWindow,
-                   let itemID = window.selectedItemID,
+                   let itemID = window.shownItemID,
                    let webView = browserManager.getWebView(for: itemID, in: window.id) {
                     if webView.canGoForward {
                         webView.goForward()
@@ -547,7 +547,9 @@ class KeyboardShortcutManager {
             case .closeTab:
                 if let window, !window.isCommandPaletteVisible {
                     // With no tab open (the empty space), Cmd+W closes the window.
-                    if window.selectedItemID == nil {
+                    if window.isHistoryPageVisible {
+                        window.closeHistoryPage()
+                    } else if window.selectedItemID == nil {
                         window.window?.performClose(nil)
                     } else {
                         tabs.closeSelected(in: window)
@@ -573,7 +575,7 @@ class KeyboardShortcutManager {
             case .goToLastTab:
                 if let window { tabs.selectLast(in: window) }
             case .duplicateTab:
-                if let window, let selected = window.selectedItemID { tabs.duplicate(selected, in: window) }
+                if let window, let selected = window.shownItemID { tabs.duplicate(selected, in: window) }
             case .toggleTopBarAddressView:
                 browserManager.toggleTopBarAddressView()
 

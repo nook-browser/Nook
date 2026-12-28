@@ -163,7 +163,7 @@ struct SidebarBottomBar: View {
     }
 
     private var selectedPageIsWeb: Bool {
-        guard let url = tabs.selectedSession(in: windowState)?.url else { return false }
+        guard let url = tabs.shownSession(in: windowState)?.url else { return false }
         return url.scheme == "http" || url.scheme == "https"
     }
 }

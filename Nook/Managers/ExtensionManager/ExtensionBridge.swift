@@ -227,7 +227,7 @@ final class ExtensionTabAdapter: NSObject, WKWebExtensionTab {
 
     func isSelected(for extensionContext: WKWebExtensionContext) -> Bool {
         if detached != nil { return isInFront }
-        return tabs.activeWindowSession?.itemID == itemID
+        return tabs.windowRegistry.activeWindow.flatMap { tabs.controllableSession(in: $0) }?.itemID == itemID
     }
 
     func indexInWindow(for extensionContext: WKWebExtensionContext) -> Int {

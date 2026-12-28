@@ -18,7 +18,7 @@ struct SplitTabRow: View {
 
     /// The whole row is the selection while the window shows the pair.
     private var isActive: Bool {
-        windowState.selectedItemID == left.id || windowState.selectedItemID == right.id
+        windowState.shownItemID == left.id || windowState.shownItemID == right.id
     }
 
     var body: some View {
