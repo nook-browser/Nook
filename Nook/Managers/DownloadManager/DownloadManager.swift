@@ -77,6 +77,8 @@ public class Download: Identifiable {
     let icon: NSImage
     var startDate: Date
     var estimatedTimeRemaining: TimeInterval?
+    /// Whether the file at the destination is this download's own, so an unfinished one can go.
+    @ObservationIgnored var ownsFile = false
     var downloadThumbnail: NSImage?
     /// Where it started, for the flight to the downloads button: the window, and the pointer in
     /// window coordinates when it began, which is where the click was. Nothing renders from these.
@@ -246,17 +248,20 @@ public class Download: Identifiable {
         }
     }
 
-    var formattedFileSize: String {
-        guard let fileSize = fileSize else { return "Unknown size" }
-        return ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+    var isRunning: Bool { state == .pending || state == .downloading }
+
+    /// The line under the name until the file is there. A server that gives no size gets no total.
+    var statusText: String {
+        guard state == .downloading else { return state.description }
+        let done = ByteCountFormatter.string(fromByteCount: downloadedBytes, countStyle: .file)
+        guard let fileSize, fileSize > 0 else { return done }
+        let total = ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+        return [timeLeftText, "\(done) of \(total)"].compactMap { $0 }.joined(separator: ", ")
     }
 
-    var formattedDownloadedSize: String {
-        return ByteCountFormatter.string(fromByteCount: downloadedBytes, countStyle: .file)
-    }
-
-    var formattedProgress: String {
-        return String(format: "%.1f%%", progress * 100)
+    var timeLeftText: String? {
+        guard state == .downloading, let estimatedTimeRemaining else { return nil }
+        return Self.remainingFormatter.string(from: estimatedTimeRemaining).map { "\($0) left" }
     }
 
     /// The finished file, while it is still where the download put it.
@@ -279,13 +284,9 @@ public class Download: Identifiable {
         let formatter = DateComponentsFormatter()
         formatter.allowedUnits = [.hour, .minute, .second]
         formatter.unitsStyle = .abbreviated
+        formatter.maximumUnitCount = 2
         return formatter
     }()
-
-    var formattedTimeRemaining: String {
-        guard let estimatedTimeRemaining = estimatedTimeRemaining else { return "Unknown" }
-        return Self.remainingFormatter.string(from: estimatedTimeRemaining) ?? "Unknown"
-    }
 }
 
 extension Notification.Name {
@@ -454,7 +455,10 @@ public class DownloadManager: NSObject {
     func cancelDownload(_ id: UUID) {
         guard let download = downloads[id] else { return }
         updateDownloadState(id, state: .cancelled)
-        download.download?.cancel()
+        // WebKit leaves what it wrote under the file's real name, where it passes for the whole file.
+        download.download?.cancel { _ in
+            if download.ownsFile, let file = download.destinationURL { try? FileManager.default.removeItem(at: file) }
+        }
         #if DEBUG
         print("Cancelled download: \(download.suggestedFilename)")
         #endif
@@ -497,6 +501,8 @@ public class DownloadManager: NSObject {
         let started = download.state == .pending && state == .downloading
         download.state = state
         download.error = error
+        // The time left counts from here, not from however long the save panel was open.
+        if started { download.startDate = Date() }
         // After the destination is settled, so a download cancelled in the save panel never flies.
         if started {
             NotificationCenter.default.post(name: .downloadDidStart, object: download)
@@ -753,6 +759,8 @@ private class DownloadDelegate: NSObject, WKDownloadDelegate {
                     return
                 }
                 if result == .OK, let url = savePanel.url {
+                    // The panel asked about replacing; WebKit fails a download onto an existing file.
+                    if FileManager.default.fileExists(atPath: url.path) { try? FileManager.default.trashItem(at: url, resultingItemURL: nil) }
                     self.configureDownload(for: url, response: response)
                     completion(.proceed(url))
                 } else {
@@ -768,6 +776,7 @@ private class DownloadDelegate: NSObject, WKDownloadDelegate {
 
     private func configureDownload(for destination: URL, response: URLResponse) {
         let fileSize = response.expectedContentLength
+        download.ownsFile = !FileManager.default.fileExists(atPath: destination.path)
         #if DEBUG
         print("Download destination set: \(destination.path) with fileSize: \(fileSize) bytes")
         #endif
@@ -854,6 +863,8 @@ private class DownloadDelegate: NSObject, WKDownloadDelegate {
         print("Download failed: \(download.suggestedFilename) - \(error.localizedDescription)")
         #endif
         downloadManager?.updateDownloadState(download.id, state: .failed, error: error)
+        // Cut short, under its real name. The Trash, since part of a long video may still be wanted.
+        if download.ownsFile, let file = download.destinationURL { try? FileManager.default.trashItem(at: file, resultingItemURL: nil) }
     }
 
     /// Save Image adds the site's cookies to its request by hand. This API can only allow or cancel

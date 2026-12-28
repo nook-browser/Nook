@@ -369,6 +369,8 @@ struct SpacesSideBarView: View {
     // MARK: - Helper Functions
 
     private func handleMenuTap() {
+        // The button is a download arrow then, so it leads to the download.
+        if browserManager.downloadManager.currentTransfer != nil { windowState.sidebarMenuSelectedTab = .downloads }
         LibraryMotion.present(windowState)
     }
 
