@@ -31,6 +31,10 @@ public class SearchManager {
     private var historyRows: [SearchSuggestion] = []
     private var webRows: [SearchSuggestion] = []
     private var textRows: [SearchSuggestion] = []
+    private var tabRows: [SearchSuggestion] = []
+    /// What the rows answer: the local rows a space, the web rows (or the request still running) a query.
+    private var localSpace: UUID?
+    private var webQuery: String?
     private var searchGeneration = UUID()
     private weak var tabs: TabsController?
     private weak var window: BrowserWindowState?
@@ -99,14 +103,30 @@ public class SearchManager {
     }
     
     @MainActor public func searchSuggestions(for query: String, includeWebSuggestions: Bool = true) {
-        searchTask?.cancel()
         historyTask?.cancel()
         let generation = UUID()
         searchGeneration = generation
-        isLoading = false
-        if !includeWebSuggestions { webRows = [] }
         updateSpaceContext()
         let space = currentSpaceId
+
+        if space != localSpace {
+            autofillHost = nil
+            historyRows = []
+            textRows = []
+            localSpace = space
+        }
+
+        let keepsWeb = includeWebSuggestions && query == webQuery && (!webRows.isEmpty || searchTask != nil)
+
+        if !keepsWeb {
+            searchTask?.cancel()
+            searchTask = nil
+            webQuery = nil
+            isLoading = false
+        }
+
+        if !includeWebSuggestions { webRows = [] }
+
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             autofillTask?.cancel()
             autofillHost = nil
@@ -127,10 +147,10 @@ public class SearchManager {
             self.autofillHost = host
         }
 
-        let tabs = Array(searchTabs(for: query).prefix(3))
+        tabRows = Array(searchTabs(for: query).prefix(3))
         // Paint what is already known for this keystroke, carrying each leg's last rows. The
         // palette puts its own row for the typed text above these.
-        compose(tabs: tabs)
+        compose()
 
         // History is a local lookup, so it runs on this keystroke rather than waiting for a pause
         // in typing. Only the network request is debounced.
@@ -142,35 +162,37 @@ public class SearchManager {
             guard !Task.isCancelled, self.searchGeneration == generation,
                   self.window?.spaceID == space else { return }
             self.historyRows = history
-            self.compose(tabs: tabs)
+            self.compose()
             // Page text second, so title and URL matches paint without waiting on it.
             let text = await self.searchPageText(for: query)
             guard !Task.isCancelled, self.searchGeneration == generation,
                   self.window?.spaceID == space else { return }
             self.textRows = text
-            self.compose(tabs: tabs)
+            self.compose()
         }
 
         // Inline address editing may request local history only. In particular, a
         // complete URL must not be sent to the remote suggestion provider.
-        guard includeWebSuggestions else { return }
+        guard includeWebSuggestions, !keepsWeb else { return }
+
+        webQuery = query
         isLoading = true
         searchTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(125)) } catch { return }
             guard let self, !Task.isCancelled else { return }
             let webSuggestions = await self.fetchWebSuggestions(for: query)
-            guard !Task.isCancelled, self.searchGeneration == generation,
-                  self.window?.spaceID == space else { return }
+            guard !Task.isCancelled, self.webQuery == query else { return }
             self.webRows = webSuggestions
-            self.compose(tabs: tabs)
+            self.searchTask = nil
+            self.compose()
             self.isLoading = false
         }
     }
 
     /// Rebuilds the visible list from the query's local rows plus whatever each leg last returned.
-    @MainActor private func compose(tabs: [SearchSuggestion]) {
+    @MainActor private func compose() {
         // A page that is already an open tab shows once, as the tab.
-        let open = Set(tabs.compactMap { row -> String? in
+        let open = Set(tabRows.compactMap { row -> String? in
             if case .tab(let match) = row.type { return Self.pageKey(match.url) }
             return nil
         })
@@ -187,7 +209,7 @@ public class SearchManager {
             if case .history(let entry) = row.type { return !shown.contains(Self.pageKey(entry.url)) }
             return false
         }
-        updateSuggestionsIfNeeded(Array((tabs + history + Array(text.prefix(3)) + webRows).prefix(5)))
+        updateSuggestionsIfNeeded(Array((tabRows + history + Array(text.prefix(3)) + webRows).prefix(5)))
     }
 
     /// History rows found by words in the page's text, when that setting is on.
@@ -216,6 +238,8 @@ public class SearchManager {
     /// The open tabs for an empty field, most recently used first.
     @MainActor public func showOpenTabs(limit: Int = 5) {
         searchTask?.cancel()
+        searchTask = nil
+        webQuery = nil
         historyTask?.cancel()
         autofillTask?.cancel()
         searchGeneration = UUID()
@@ -377,6 +401,8 @@ public class SearchManager {
     
     public func clearSuggestions() {
         searchTask?.cancel()
+        searchTask = nil
+        webQuery = nil
         historyTask?.cancel()
         autofillTask?.cancel()
         autofillHost = nil

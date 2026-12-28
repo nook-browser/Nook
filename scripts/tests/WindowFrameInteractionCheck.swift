@@ -1,5 +1,5 @@
 // Licensed under GPL-3.0. See LICENSE.
-// swiftc App/Window/WindowFrameInteraction.swift scripts/tests/WindowFrameInteractionCheck.swift -o /tmp/nook-frame-check && /tmp/nook-frame-check
+// swiftc App/Window/WindowFrameInteraction.swift App/Window/ScrollPassthrough.swift scripts/tests/WindowFrameInteractionCheck.swift -o /tmp/nook-frame-check && /tmp/nook-frame-check
 import AppKit
 
 @MainActor
