@@ -428,8 +428,9 @@ public final class PageSession: NSObject, Identifiable {
         // page during early document phases.
         if !didNotifyOpenToExtensions {
             controller?.tabEvents?.tabOpened(self)
-            if controller?.activeWindowSession === self {
-                controller?.tabEvents?.tabActivated(new: self, previous: nil)
+            if let controller, let window = controller.windowRegistry.activeWindow,
+               controller.controllableSession(in: window) === self {
+                controller.tabEvents?.tabActivated(new: self, previous: nil)
             }
             didNotifyOpenToExtensions = true
         }

@@ -38,9 +38,9 @@ struct SidebarHistoryButtons: View {
         .nookSidebarIconButtons()
     }
 
-    /// Nil while another window holds the page: its controls stay inert until Move Here.
+    /// Nil while another window holds the page or History covers it: its controls stay inert.
     private var session: PageSession? {
-        browserManager.tabs.controllableSession(in: windowState)
+        browserManager.tabs.commandSession(in: windowState)
     }
 
     private var canGoBack: Bool { session?.canGoBackOrReturn ?? false }

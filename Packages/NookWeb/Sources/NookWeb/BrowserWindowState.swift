@@ -65,6 +65,10 @@ public class BrowserWindowState {
     /// Whether the full History page covers the web content (Cmd-Y), as Arc's history tab does.
     public var isHistoryPageVisible: Bool = false
 
+    public func closeHistoryPage() {
+        if isHistoryPageVisible { isHistoryPageVisible = false }
+    }
+
     /// The selected tab in the sidebar menu (history or downloads)
     public var sidebarMenuSelectedTab: SidebarMenuTab = .history
 
@@ -181,6 +185,9 @@ public class BrowserWindowState {
     public var selectedItemID: UUID? {
         spaceID.flatMap { selectedItemBySpace[$0] }
     }
+
+    /// The tab the person sees chosen: none while the History page covers it.
+    public var shownItemID: UUID? { isHistoryPageVisible ? nil : selectedItemID }
 
     /// Tab rows picked with Cmd-click or Shift-click. Never saved.
     public var multiSelection = TabSelection()

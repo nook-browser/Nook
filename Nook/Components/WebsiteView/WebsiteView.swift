@@ -311,13 +311,16 @@ struct WebsiteView: View {
             }
 
             // History, as a page over the web content (Cmd-Y).
-            if windowState.isHistoryPageVisible {
-                HistoryPageView()
-                    .environmentObject(browserManager)
-                    .environment(windowState)
-                    .clipShape(webViewClipShape)
-                    .transition(.opacity.combined(with: .scale(scale: 0.99)))
+            ZStack {
+                if windowState.isHistoryPageVisible {
+                    HistoryPageView()
+                        .environmentObject(browserManager)
+                        .environment(windowState)
+                        .clipShape(webViewClipShape)
+                        .transition(.opacity.combined(with: .scale(scale: 0.99)))
+                }
             }
+            .animation(NookDesign.Motion.standard, value: windowState.isHistoryPageVisible)
 
             // Split preview overlay - shows cards during drag operations
             if splitManager.getSplitState(for: windowState.id).isPreviewActive {

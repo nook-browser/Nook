@@ -53,6 +53,28 @@ struct HistoryRegression {
         manager.addVisit(url: URL(string: "https://private.example")!, title: "Private", tabId: nil, isEphemeral: true)
         let privateRows = await manager.searchHistory(query: "private.example")
         precondition(privateRows.isEmpty)
-        print("PASS: index migration, profile isolation/adoption, batched writes, recency, localized paginated search, write ordering, incognito and retention across spaces")
+        // Clearing a range takes what was visited inside it, in one profile only.
+        let ages: [Double] = [0.5, 5, 20, 24 * 3, 24 * 20, 24 * 60]
+        let ranged = UUID(), bystander = UUID()
+        for owner in [ranged, bystander] {
+            await store.addVisits(ages.map { HistoryVisit(url: URL(string: "https://age.example/\($0)")!, title: "Age", timestamp: Date().addingTimeInterval(-$0 * 3600), tabId: nil, profileId: owner) })
+        }
+        let rangedManager = await MainActor.run { HistoryManager(context: ModelContext(container), profileId: ranged) }
+        for (range, left) in zip(HistoryRange.allCases, [5, 4, 3, 2, 1, 0, 0]) {
+            rangedManager.clearHistory(range)
+            let rest = await rangedManager.getHistory(days: HistoryManager.retentionDays, limit: 100)
+            precondition(rest.entries.count == left, "\(range) left \(rest.entries.count) pages, expected \(left)")
+        }
+        let kept = await store.history(days: HistoryManager.retentionDays, profile: bystander, offset: 0, limit: 5000)
+        precondition(kept.entries.count == ages.count, "Clearing a range must preserve another profile")
+
+        // A deletion past one batch removes exactly the rows named.
+        let bulk = UUID()
+        await store.addVisits((0..<1100).map { HistoryVisit(url: URL(string: "https://bulk.example/\($0)")!, title: "Bulk", timestamp: now, tabId: nil, profileId: bulk) })
+        let bulkRows = await store.history(days: 7, profile: bulk, offset: 0, limit: 5000).entries
+        let removed = await store.delete(bulkRows.dropLast().map(\.id))
+        let survivors = await store.history(days: 7, profile: bulk, offset: 0, limit: 5000).entries
+        precondition(removed.count == 1099 && survivors.map(\.id) == [bulkRows.last!.id], "Bulk deletion must match its ids")
+        print("PASS: range clearing, bulk deletion, index migration, profile isolation/adoption, batched writes, recency, localized paginated search, write ordering, incognito and retention across spaces")
     }
 }

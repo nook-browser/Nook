@@ -412,10 +412,20 @@ public final class TabsController {
         window.selectedItemID.flatMap { session(for: $0) }
     }
 
+    /// The selected page while the person can see it: nil under the History page.
+    public func shownSession(in window: BrowserWindowState) -> PageSession? {
+        window.shownItemID.flatMap { session(for: $0) }
+    }
+
     /// The active window's selected page, when that window holds the live page. Commands never
-    /// reach a page another window holds; the user moves it first.
+    /// reach a page another window holds (the user moves it first) or one under History.
     public var activeWindowSession: PageSession? {
-        windowRegistry.activeWindow.flatMap { controllableSession(in: $0) }
+        windowRegistry.activeWindow.flatMap { commandSession(in: $0) }
+    }
+
+    /// `controllableSession(in:)` for the person's commands: nil while History covers the page.
+    public func commandSession(in window: BrowserWindowState) -> PageSession? {
+        window.isHistoryPageVisible ? nil : controllableSession(in: window)
     }
 
     /// The window's selected page for actions (navigation, reload, find, zoom): nil while another

@@ -30,7 +30,7 @@ struct WebsiteLoadingIndicator: View {
     }
     
     private var indicatorWidth: CGFloat {
-        switch browserManager.tabs.selectedSession(in: windowState)?.loadingState {
+        switch browserManager.tabs.shownSession(in: windowState)?.loadingState {
         case .idle:
             return 50
         case .didStartProvisionalNavigation:

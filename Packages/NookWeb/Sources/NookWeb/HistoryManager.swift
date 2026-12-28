@@ -21,6 +21,25 @@ public struct HistoryVisit: Sendable {
     }
 }
 
+/// How far back clearing history reaches, counted from now.
+public enum HistoryRange: CaseIterable, Sendable {
+    case hour, twelveHours, day, week, month, year, all
+
+    public func start(from now: Date = Date()) -> Date {
+        let (unit, count): (Calendar.Component, Int)
+        switch self {
+        case .hour: (unit, count) = (.hour, 1)
+        case .twelveHours: (unit, count) = (.hour, 12)
+        case .day: (unit, count) = (.day, 1)
+        case .week: (unit, count) = (.day, 7)
+        case .month: (unit, count) = (.month, 1)
+        case .year: (unit, count) = (.year, 1)
+        case .all: return .distantPast
+        }
+        return Calendar.current.date(byAdding: unit, value: -count, to: now) ?? now
+    }
+}
+
 @MainActor
 @Observable
 public final class HistoryManager {
@@ -93,19 +112,33 @@ public final class HistoryManager {
         clear(days: days, profile: profileId ?? currentProfileId)
     }
 
+    /// Removes every page of this profile last visited within `range`.
+    public func clearHistory(_ range: HistoryRange) {
+        let start = range.start()
+        clear(profile: currentProfileId) { await $0.clear(since: start, profile: $1) }
+    }
+
     private func clear(days: Int, profile: UUID?) {
+        clear(profile: profile) { await $0.clear(days: days, profile: $1) }
+    }
+
+    private func clear(profile: UUID?, _ remove: @escaping @Sendable (HistoryStore, UUID?) async -> Void) {
         let pageText = pageText
         enqueue { store in
-            await store.clear(days: days, profile: profile)
+            await remove(store, profile)
             // Page text goes with its history row, whichever space cleared it.
             if let pageText { await pageText.retain(only: await store.allURLs()) }
         }
     }
 
     public func deleteHistoryEntry(_ entryId: UUID) {
+        deleteHistoryEntries([entryId])
+    }
+
+    public func deleteHistoryEntries(_ ids: [UUID]) {
         let pageText = pageText
         enqueue { store in
-            if let url = await store.delete(entryId) { await pageText?.delete(url: url) }
+            for url in await store.delete(ids) { await pageText?.delete(url: url) }
         }
     }
 
@@ -294,34 +327,46 @@ actor HistoryStore {
 
     func clear(days: Int, profile: UUID?) {
         let cutoff = Calendar.current.date(byAdding: .day, value: -days, to: Date()) ?? Date()
+        // Same rows `visible(to:)` shows: untagged legacy rows appear in every space,
+        // so clearing one space has to take them too.
+        clear(profile.map { profile in
+            #Predicate { $0.lastVisited < cutoff && ($0.profileId == profile || $0.profileId == nil) }
+        } ?? #Predicate { $0.lastVisited < cutoff })
+    }
+
+    func clear(since start: Date, profile: UUID?) {
+        clear(profile.map { profile in
+            #Predicate { $0.lastVisited >= start && ($0.profileId == profile || $0.profileId == nil) }
+        } ?? #Predicate { $0.lastVisited >= start })
+    }
+
+    private func clear(_ rows: Predicate<HistoryEntity>) {
         do {
-            if let profile {
-                // Same rows `visible(to:)` shows: untagged legacy rows appear in every space,
-                // so clearing one space has to take them too.
-                try modelContext.delete(model: HistoryEntity.self, where: #Predicate { $0.lastVisited < cutoff && ($0.profileId == profile || $0.profileId == nil) })
-            } else {
-                try modelContext.delete(model: HistoryEntity.self, where: #Predicate { $0.lastVisited < cutoff })
-            }
+            try modelContext.delete(model: HistoryEntity.self, where: rows)
             try modelContext.save()
             autofillCache = nil
         } catch { Self.logger.error("History clear failed: \(error.localizedDescription, privacy: .public)") }
     }
 
-    /// Deletes one row and returns its URL.
+    /// Deletes rows and returns their URLs.
     @discardableResult
-    func delete(_ id: UUID) -> String? {
+    func delete(_ ids: [UUID]) -> [String] {
+        var urls: [String] = []
         do {
-            var descriptor = FetchDescriptor<HistoryEntity>(predicate: #Predicate { $0.id == id })
-            descriptor.fetchLimit = 1
-            let url = try modelContext.fetch(descriptor).first?.url
-            try modelContext.delete(model: HistoryEntity.self, where: #Predicate { $0.id == id })
-            try modelContext.save()
-            autofillCache = nil
-            return url
+            // In batches: each id is a bound variable in the store's query.
+            for start in stride(from: 0, to: ids.count, by: 500) {
+                let batch = Array(ids[start..<min(start + 500, ids.count)])
+                let rows = #Predicate<HistoryEntity> { batch.contains($0.id) }
+                let found = try modelContext.fetch(FetchDescriptor(predicate: rows)).map(\.url)
+                try modelContext.delete(model: HistoryEntity.self, where: rows)
+                try modelContext.save()
+                urls += found
+            }
         } catch {
             Self.logger.error("History deletion failed: \(error.localizedDescription, privacy: .public)")
-            return nil
         }
+        autofillCache = nil
+        return urls
     }
 
     /// Every URL still in history, across spaces.

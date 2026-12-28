@@ -18,7 +18,7 @@ extension BrowserManager {
     /// Whether the window's page is on a site with Developer Mode on.
     func showsDeveloperBar(in windowState: BrowserWindowState) -> Bool {
         guard !windowState.isIncognito, let settings = nookSettings,
-              let host = tabs.selectedSession(in: windowState)?.url.host else { return false }
+              let host = tabs.shownSession(in: windowState)?.url.host else { return false }
         return settings.isDeveloperSite(host)
     }
 

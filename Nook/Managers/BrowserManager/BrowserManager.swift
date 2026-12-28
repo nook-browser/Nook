@@ -815,7 +815,7 @@ class BrowserManager: ObservableObject {
 
     /// Opens the Boost panel over the selected page. Nothing is saved until the person saves.
     func openBoostPanel(in windowState: BrowserWindowState) {
-        guard let url = tabs.selectedSession(in: windowState)?.url,
+        guard let url = tabs.shownSession(in: windowState)?.url,
               url.scheme == "http" || url.scheme == "https",
               !Boost.normalizeHost(url.host ?? "").isEmpty
         else { return }
@@ -1236,9 +1236,7 @@ class BrowserManager: ObservableObject {
     /// Shows History as a page over the web content, as Arc does; again hides it.
     func showHistory() {
         guard let windowState = windowRegistry?.activeWindow else { return }
-        withAnimation(NookDesign.Motion.standard) {
-            windowState.isHistoryPageVisible.toggle()
-        }
+        windowState.isHistoryPageVisible.toggle()
     }
 
     // MARK: - Tab Closure Undo Notification

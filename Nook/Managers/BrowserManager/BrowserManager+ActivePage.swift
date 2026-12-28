@@ -202,7 +202,7 @@ extension BrowserManager {
     /// The print panel for the active window's page, a PDF included.
     func printCurrentPage() {
         guard let windowState = windowRegistry?.activeWindow,
-              let session = tabs.controllableSession(in: windowState),
+              let session = tabs.commandSession(in: windowState),
               let webView = getWebView(for: session.itemID, in: windowState.id)
         else { return }
         webView.nookPrint()
@@ -211,7 +211,7 @@ extension BrowserManager {
     /// Pins the window's selected tab to its space, or unpins it. Favorites are left alone.
     func togglePinCurrentTab() {
         guard let window = windowRegistry?.activeWindow, window.window?.attachedSheet == nil,
-              NSApp.keyWindow === window.window, let id = window.selectedItemID else { return }
+              NSApp.keyWindow === window.window, let id = window.shownItemID else { return }
         switch tabs.section(of: id) {
         case .tabs:
             if let spaceID = tabs.spaceID(of: id) ?? window.spaceID { tabs.pin(id, to: .pinned(spaceID: spaceID)) }
@@ -224,7 +224,7 @@ extension BrowserManager {
 
     /// true to pin, false to unpin, nil for a favorite or no tab.
     var pinToggleIsPin: Bool? {
-        guard let id = windowRegistry?.activeWindow?.selectedItemID else { return nil }
+        guard let id = windowRegistry?.activeWindow?.shownItemID else { return nil }
         switch tabs.section(of: id) {
         case .tabs: return true
         case .pinned: return false
@@ -239,7 +239,7 @@ extension BrowserManager {
             NSApp.sendAction(#selector(NSResponder.cancelOperation(_:)), to: nil, from: nil)
             return
         }
-        tabs.controllableSession(in: window)?.stop()
+        tabs.commandSession(in: window)?.stop()
     }
 
     // MARK: - Zoom Management
