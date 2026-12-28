@@ -291,7 +291,7 @@ extension ExtensionManager {
         guard let bm = browserManagerRef, let window = bm.tabs.regularWindows.first,
               let space = bm.tabs.orderedSpaces.first(where: { !$0.isAgent && ExtensionSetRegistry.shared.setID(forSpace: $0.id) == setID })
         else { return nil }
-        return bm.tabs.open(url: url, in: window, placement: .background, parent: .tabs(spaceID: space.id))
+        return bm.tabs.addTab(url: url, to: .tabs(spaceID: space.id), in: window)
     }
 
     private static func noWindowError() -> NSError {
