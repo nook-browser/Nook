@@ -25,6 +25,17 @@ jobs:
       - name: Download the live lists
         run: ./scripts/refresh-filter-lists.sh
 
+      # The app refuses a list past its knownSizeRange and keeps the old copy without a word.
+      - name: Check each list against the app's size limit
+        run: |
+          cd Packages/NookBlocker/Sources/NookBlocker
+          sed -nE 's/.*filename: "([^"]+)", knownSizeRange: [0-9_]+\.\.\.([0-9_]+).*/\1 \2/p' FilterListManager.swift | tr -d _ |
+          { bad=0; while read -r name max; do
+              f="Resources/$name"; [ -f "$f" ] || continue
+              size=$(wc -c < "$f")
+              if [ "$size" -gt $((max * 8 / 10)) ]; then echo "::error::$name is $size bytes, limit $max"; bad=1; fi
+            done; exit $bad; }
+
       - name: Run the converter guards
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"

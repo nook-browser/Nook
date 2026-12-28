@@ -14,7 +14,7 @@ LISTS=(
   "ublock-privacy.min.txt|https://ublockorigin.github.io/uAssetsCDN/filters/privacy.min.txt"
   "ublock-quick-fixes.txt|https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt"
   "adguard-url-tracking.txt|https://filters.adtidy.org/extension/ublock/filters/17.txt"
-  "urlhaus-filter.txt|https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-online.txt"
+  "urlhaus-filter.txt|https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-agh-online.txt"
 )
 for entry in "${LISTS[@]}"; do
   name="${entry%%|*}"; url="${entry#*|}"
