@@ -551,12 +551,13 @@ class BrowserManager: ObservableObject {
         // compile after a list change is several seconds, so the wait is capped at 2s.
         if !startupWaitedForContentBlocker, !contentBlockerManager.isEnabled,
            let activation = contentBlockerManager.activationTask {
-            startupWaitedForContentBlocker = true
             Task { @MainActor [weak self, weak windowState] in
                 let interval = BrowserPerformance.signposter.beginInterval("StartupBlockerWait")
                 _ = await TaskDeadline.wait(for: activation, timeout: .seconds(2))
                 BrowserPerformance.signposter.endInterval("StartupBlockerWait", interval)
                 guard let self, let windowState else { return }
+                // Set after the wait, so every window opened at launch waits too.
+                self.startupWaitedForContentBlocker = true
                 self.applyStartupLoadMode(for: windowState)
             }
             return

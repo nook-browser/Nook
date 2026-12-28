@@ -434,6 +434,8 @@ public final class ContentBlockerManager: NSObject {
             guard shouldApplyBlocking(to: session) else { removeBlocking(from: wv); continue }
             applyBlocking(to: wv)
             guard reloading, let url = wv.url, url.scheme != "about" else { continue }
+            // Reloading does nothing to a page still on its way, so it gets its scripts before it commits.
+            setupContentBlockerScripts(for: url, in: wv, tab: session)
             wv.reload()
         }
     }
