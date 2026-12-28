@@ -363,6 +363,7 @@ private struct ExtensionGridItem: View {
 
     @State private var isHovering = false
     @State private var badgeText: String?
+    @State private var rejection: String?
 
     private var currentTab: PageSession? {
         browserManager.tabs.selectedSession(in: windowState)
@@ -409,6 +410,14 @@ private struct ExtensionGridItem: View {
         }
         .buttonStyle(ActionTileStyle())
         .help(ext.name)
+        .alert("Extension unavailable", isPresented: Binding(
+            get: { rejection != nil },
+            set: { if !$0 { rejection = nil } }
+        )) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(rejection ?? "")
+        }
         .onHoverTracking { isHovering = $0 }
         .onAppear { refreshBadge() }
         .contextMenu {
@@ -428,16 +437,18 @@ private struct ExtensionGridItem: View {
     }
 
     private func triggerExtensionAction() {
-        guard let ctx = ExtensionSetRegistry.shared.manager(for: windowState).getExtensionContext(for: ext.id) else { return }
-
-        if ctx.webExtension.hasBackgroundContent {
-            ctx.loadBackgroundContent { error in
-                if let error { Logger(subsystem: "com.nook.browser", category: "ExtensionLibrary").error("Background wake failed: \(error.localizedDescription, privacy: .public)") }
-            }
+        let manager = ExtensionSetRegistry.shared.manager(for: windowState)
+        // Mirror actionContext's checks so a rejected activation explains itself instead of
+        // silently returning while the tile still advertises activation.
+        guard let context = manager.getExtensionContext(for: ext.id), context.isLoaded else {
+            rejection = "\(ext.name) hasn't finished loading. Try again in a moment."
+            return
         }
-
-        let adapter = ExtensionSetRegistry.shared.manager(for: windowState).actionAdapter(in: windowState)
-        ExtensionSetRegistry.shared.manager(for: windowState).performAction(ctx, for: adapter)
+        if (windowState.isIncognito || windowState.privateTree != nil), !context.hasAccessToPrivateData {
+            rejection = "\(ext.name) needs access to private data, which this private window doesn't grant."
+            return
+        }
+        manager.triggerAction(for: ext.id, in: windowState)
     }
 
     private func refreshBadge() {

@@ -7,6 +7,7 @@
 //
 
 import AppKit
+import Combine
 import SwiftUI
 import Garnish
 import NookDesign
@@ -47,6 +48,35 @@ private struct PaletteKeyHint: View {
     }
 }
 
+/// Palette actions share a row and keyboard handling without changing URL-bar suggestions.
+private struct PaletteAction {
+    let id: String
+    let title: String
+    let icon: String
+    let label: String
+    let run: @MainActor () -> Void
+}
+
+private enum PaletteRow: Equatable {
+    case suggestion(SearchManager.SearchSuggestion)
+    case action(PaletteAction)
+
+    // Rows compare by content, never by the UUID a render creates: actions by id,
+    // suggestions by SearchSuggestion equality (kind and text, plus tab/history identity).
+    static func == (lhs: PaletteRow, rhs: PaletteRow) -> Bool {
+        switch (lhs, rhs) {
+        case let (.suggestion(lhs), .suggestion(rhs)): return lhs == rhs
+        case let (.action(lhs), .action(rhs)): return lhs.id == rhs.id
+        default: return false
+        }
+    }
+
+    var suggestion: SearchManager.SearchSuggestion? {
+        if case .suggestion(let suggestion) = self { return suggestion }
+        return nil
+    }
+}
+
 struct CommandPaletteView: View {
     @EnvironmentObject var browserManager: BrowserManager
     @Environment(BrowserWindowState.self) private var windowState
@@ -69,6 +99,9 @@ struct CommandPaletteView: View {
     @State private var shiftHold: Task<Void, Never>?
     /// Read when the palette opens: the answer can reach the Keychain, and rows ask it on every render.
     @State private var lookupAvailable = false
+    /// Bumped when the window's extension set publishes, so a late registration re-renders the
+    /// rows and the selection check runs without waiting for the next user input.
+    @State private var extensionSetRevision = 0
 
     private var siteSearchMatch: SiteSearchEntry? {
         guard activeSiteSearch == nil else { return nil }
@@ -87,7 +120,7 @@ struct CommandPaletteView: View {
 
     /// A leading tab, then the row for what was typed, then the rest. Index -1 is the top row,
     /// which Return takes.
-    private var visibleSuggestions: [SearchManager.SearchSuggestion] {
+    private var visibleSuggestions: [PaletteRow] {
         var found = searchManager.suggestions
         if activeSiteSearch != nil {
             found = found.filter {
@@ -95,17 +128,49 @@ struct CommandPaletteView: View {
                 return false
             }
         }
-        guard let primary = primarySuggestion else { return found }
+        guard let primary = primarySuggestion else { return found.map(PaletteRow.suggestion) }
         let rest = found.filter { row in
+            guard row.id != leadTab?.id else { return false }
             switch row.type {
             case .tab, .history: return true
             case .url, .search: return row.text.caseInsensitiveCompare(primary.text) != .orderedSame
             }
         }
-        // The Look It Up row stands under the typed row as the typed search again; `lookupRowIndex` marks it.
-        let others = rest.filter { $0.id != leadTab?.id }
         let typed = lookupRowIndex == nil ? [primary] : [primary, primary]
-        return Array(((leadTab.map { [$0] } ?? []) + typed + others).prefix(5))
+        let first = ((leadTab.map { [$0] } ?? []) + typed).map(PaletteRow.suggestion)
+        return Array((first + paletteActions.map(PaletteRow.action) + rest.map(PaletteRow.suggestion)).prefix(5))
+    }
+
+    private var paletteActions: [PaletteAction] {
+        guard commandPalette.isVisible, activeSiteSearch == nil else { return [] }
+        return Array(extensionActions(for: userTypedText).prefix(2))
+    }
+
+    private func extensionActions(for query: String) -> [PaletteAction] {
+        let words = query.split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty, !isLikelyURL(query),
+              let manager = browserManager.extensionManager(for: windowState) else { return [] }
+        let tab = manager.actionAdapter(in: windowState)
+        return manager.installedExtensions.compactMap { ext in
+            guard ext.isEnabled, let context = manager.actionContext(for: ext.id, in: windowState) else { return nil }
+            // Like the extension library, list the extension even if this tab has no enabled toolbar action.
+            let labels = [ext.name, context.action(for: tab)?.label ?? "", context.action(for: nil)?.label ?? ""]
+            guard words.allSatisfy({ word in labels.contains { $0.localizedStandardContains(String(word)) } }) else { return nil }
+            return PaletteAction(id: "extension:\(ext.id)", title: ext.name, icon: "puzzlepiece.extension", label: "Extension") {
+                guard browserManager.extensionManager(for: windowState) === manager else { return }
+                commandPalette.close()
+                manager.triggerAction(for: ext.id, in: windowState)
+            }
+        }
+    }
+
+    /// Extension registration mutates the window's ExtensionManager, which this view does not
+    /// observe; republishing it keeps the row-shift check honest without waiting for user input.
+    private var extensionSetChanges: AnyPublisher<Void, Never> {
+        guard let manager = browserManager.extensionManager(for: windowState) else {
+            return Empty(completeImmediately: false).eraseToAnyPublisher()
+        }
+        return manager.objectWillChange.map { _ in () }.eraseToAnyPublisher()
     }
 
     /// The open tab that heads the list, so Return switches to it: the first whose host or title
@@ -126,7 +191,7 @@ struct CommandPaletteView: View {
     private var lookupText: String? {
         guard activeSiteSearch == nil, siteSearchMatch == nil, lookupAvailable else { return nil }
         let row = selectedSuggestionIndex >= 0 && selectedSuggestionIndex < visibleSuggestions.count
-            ? visibleSuggestions[selectedSuggestionIndex] : primarySuggestion
+            ? visibleSuggestions[selectedSuggestionIndex].suggestion : primarySuggestion
         guard let row, case .search = row.type else { return nil }
         let request = row.text.trimmingCharacters(in: .whitespacesAndNewlines)
         return request.isEmpty ? nil : request
@@ -224,7 +289,7 @@ struct CommandPaletteView: View {
                                     TextField(
                                         activeSiteSearch != nil
                                             ? "Search \(activeSiteSearch!.name)..."
-                                            : "Search or enter URL...",
+                                            : "Search tabs, history, extensions, or web…",
                                         text: $text
                                     )
                                     .textFieldStyle(.plain)
@@ -232,12 +297,7 @@ struct CommandPaletteView: View {
                                     .foregroundColor(textFieldColor)
                                     .tint(gradientColorManager.accentColor)
                                     .overlay(alignment: .leading) {
-                                        if let suffix = inlineCompletionSuffix {
-                                            (Text(text).foregroundColor(.clear) + Text(suffix).foregroundColor(.secondary))
-                                                .font(NookDesign.Font.heading)
-                                                .lineLimit(1)
-                                                .allowsHitTesting(false)
-                                        }
+                                        inlineCompletionOverlay
                                     }
                                     .focused($isSearchFocused)
                                     .onKeyPress(.tab) {
@@ -436,15 +496,18 @@ struct CommandPaletteView: View {
 
             search(userTypedText)
         }
-        .onChange(of: searchManager.suggestions.count) { _, _ in
-            let count = visibleSuggestions.count
-            if count == 0 {
-                selectedSuggestionIndex = -1
-            } else if selectedSuggestionIndex >= count {
-                // Never onto the Look It Up row, where Return would start a lookup nobody chose.
-                selectedSuggestionIndex = count - 1 == lookupRowIndex ? -1 : count - 1
+        .onChange(of: visibleSuggestions) { oldRows, newRows in
+            guard selectedSuggestionIndex >= 0 else { return }
+            let index = selectedSuggestionIndex
+            // Any insert, removal, or replacement at or before the selection makes the sticky
+            // index point at a different row than the text field describes; reset instead of
+            // opening the row that moved underneath it.
+            if !newRows.indices.contains(index)
+                || Array(oldRows.prefix(index + 1)) != Array(newRows.prefix(index + 1)) {
+                navigateSuggestions(direction: 0)
             }
         }
+        .onReceive(extensionSetChanges) { _ in extensionSetRevision += 1 }
         .onChange(of: commandPalette.prefilledText) { _, newValue in
             if isVisible {
                 text = newValue
@@ -458,7 +521,7 @@ struct CommandPaletteView: View {
 
     // MARK: - Suggestions List Subview
     private struct CommandPaletteSuggestionsListView: View {
-        let suggestions: [SearchManager.SearchSuggestion]
+        let suggestions: [PaletteRow]
         let selectedIndex: Int
         /// The row that is Look It Up for the typed text, when there is one.
         let lookupIndex: Int?
@@ -503,10 +566,24 @@ struct CommandPaletteView: View {
 
         @ViewBuilder
         private func row(
-            for suggestion: SearchManager.SearchSuggestion,
+            for row: PaletteRow,
             isSelected: Bool,
             isLookup: Bool
         ) -> some View {
+            switch row {
+            case .suggestion(let suggestion):
+                suggestionRow(suggestion, isSelected: isSelected, isLookup: isLookup)
+            case .action(let action):
+                HStack {
+                    GenericSuggestionItem(icon: Image(systemName: action.icon), text: action.title)
+                    Text(action.label).font(NookDesign.Font.caption).foregroundStyle(.secondary)
+                }
+                .accessibilityAddTraits(.isButton)
+            }
+        }
+
+        @ViewBuilder
+        private func suggestionRow(_ suggestion: SearchManager.SearchSuggestion, isSelected: Bool, isLookup: Bool) -> some View {
             switch suggestion.type {
             case .search where isLookup:
                 HStack(spacing: NookDesign.Spacing.md) {
@@ -540,8 +617,9 @@ struct CommandPaletteView: View {
     private func handleReturn() {
         if let site = activeSiteSearch {
             let query: String
-            if selectedSuggestionIndex >= 0 && selectedSuggestionIndex < visibleSuggestions.count {
-                query = visibleSuggestions[selectedSuggestionIndex].text
+            if visibleSuggestions.indices.contains(selectedSuggestionIndex),
+               let suggestion = visibleSuggestions[selectedSuggestionIndex].suggestion {
+                query = suggestion.text
             } else {
                 query = text
             }
@@ -576,11 +654,12 @@ struct CommandPaletteView: View {
     /// Return, Tab or a click on a row: the Look It Up row starts a lookup, any other opens.
     private func selectRow(_ index: Int) {
         guard visibleSuggestions.indices.contains(index) else { return }
-        let suggestion = visibleSuggestions[index]
-        if index == lookupRowIndex {
-            startLookup(suggestion.text)
-        } else {
-            selectSuggestion(suggestion)
+        switch visibleSuggestions[index] {
+        case .suggestion(let suggestion):
+            if index == lookupRowIndex { startLookup(suggestion.text) }
+            else { selectSuggestion(suggestion) }
+        case .action(let action):
+            action.run()
         }
     }
 
@@ -665,14 +744,17 @@ struct CommandPaletteView: View {
         if direction > 0 {
             guard maxIndex >= 1 else { return }
             selectedSuggestionIndex = min(max(selectedSuggestionIndex, 0) + 1, maxIndex)
-        } else {
+        } else if direction < 0 {
             selectedSuggestionIndex = selectedSuggestionIndex <= 1 ? -1 : selectedSuggestionIndex - 1
+        } else {
+            selectedSuggestionIndex = -1
         }
 
-        // The field shows the selected row, and keeps the typed text on the Return and Look It Up rows.
-        let shown = selectedSuggestionIndex >= 0 && selectedSuggestionIndex < visibleSuggestions.count
+        // Action labels never replace the query or get sent to the suggestion provider.
+        let shown = visibleSuggestions.indices.contains(selectedSuggestionIndex)
             && selectedSuggestionIndex != lookupRowIndex
-            ? displayTextForSuggestion(visibleSuggestions[selectedSuggestionIndex]) : userTypedText
+            ? visibleSuggestions[selectedSuggestionIndex].suggestion.map(displayTextForSuggestion) ?? userTypedText
+            : userTypedText
         // onChange clears the flag, and it runs only when the text changes.
         guard shown != text else { return }
         isNavigatingSuggestion = true
@@ -728,7 +810,8 @@ struct CommandPaletteView: View {
     /// Shift-Delete on a history row forgets that page and puts the typed text back.
     private func removeSelectedHistoryRow() -> Bool {
         guard selectedSuggestionIndex >= 0, selectedSuggestionIndex < visibleSuggestions.count,
-              case .history(let entry) = visibleSuggestions[selectedSuggestionIndex].type else { return false }
+              let suggestion = visibleSuggestions[selectedSuggestionIndex].suggestion,
+              case .history(let entry) = suggestion.type else { return false }
         browserManager.historyManager.deleteHistoryEntry(entry.id)
         selectedSuggestionIndex = -1
         text = userTypedText
@@ -738,5 +821,17 @@ struct CommandPaletteView: View {
 
     private var inlineCompletionSuffix: String? {
         autofillTarget.map { String($0.dropFirst(text.count)) }
+    }
+
+    /// The ghost completion behind the field, broken out of the huge TextField chain so the
+    /// compiler stays inside its type-check budget.
+    @ViewBuilder
+    private var inlineCompletionOverlay: some View {
+        if let suffix = inlineCompletionSuffix {
+            (Text(text).foregroundColor(.clear) + Text(suffix).foregroundColor(.secondary))
+                .font(NookDesign.Font.heading)
+                .lineLimit(1)
+                .allowsHitTesting(false)
+        }
     }
 }
