@@ -249,6 +249,8 @@ public final class PageSession: NSObject, Identifiable {
     @ObservationIgnored var moreDownloadsAllowed: Bool?
     @ObservationIgnored var downloadDecisionsWaiting: [(Bool) -> Void] = []
     @ObservationIgnored var clickedRequestURLs: [URL] = []
+    /// What the page asked while no window showed it (`whenShown`).
+    @ObservationIgnored var waitingQuestions: [(webView: WKWebView, ask: () -> Void, drop: () -> Void)] = []
     /// The page's main response said `Cache-Control: no-store`, so its text stays out of history.
     @ObservationIgnored var pageAskedNotToStore = false
     @ObservationIgnored var hasFavicon: Bool = false
@@ -523,6 +525,7 @@ public final class PageSession: NSObject, Identifiable {
     /// Releases every web view for this page (primary and window clones) and resets
     /// live state. The item and its URL stay; selecting it again loads a fresh view.
     public func unload() {
+        dropWaitingQuestions()
         let interval = BrowserPerformance.signposter.beginInterval("TabEviction")
         defer { BrowserPerformance.signposter.endInterval("TabEviction", interval) }
         let primary = primaryWebView
@@ -560,6 +563,29 @@ public final class PageSession: NSObject, Identifiable {
     }
 
     /// Final cleanup when the page ends (item closed, pinned page closed, window closed).
+    /// Runs `ask` once `webView` is in a window: at once for a tab on screen, else when its tab is
+    /// shown. `drop` answers for a page that goes away unseen; WebKit throws on an unanswered handler.
+    public func whenShown(_ webView: WKWebView, _ ask: @escaping () -> Void, orDrop drop: @escaping () -> Void) {
+        if isAgentPage || webView.window != nil { return ask() }
+        waitingQuestions.append((webView, ask, drop))
+    }
+
+    /// A page's view entered a window: its questions show after the tab switch, once the view has settled.
+    public func askWaitingQuestions() {
+        guard !waitingQuestions.isEmpty else { return }
+        DispatchQueue.main.async { [self] in
+            let waiting = waitingQuestions
+            waitingQuestions = []
+            waiting.forEach { whenShown($0.webView, $0.ask, orDrop: $0.drop) }
+        }
+    }
+
+    func dropWaitingQuestions() {
+        let waiting = waitingQuestions
+        waitingQuestions = []
+        waiting.forEach { $0.drop() }
+    }
+
     func tearDown() {
         hasPiPActive = false
         unload()

@@ -15,7 +15,7 @@ import WebKit
 extension WKWebView {
     /// The print panel as a sheet on this web view's window. `frame` is the frame handle WebKit
     /// passes when a subframe calls print(), so only that frame prints. Nothing happens while the
-    /// window already has a sheet, or when the page is not in a window (a background tab).
+    /// window already has a sheet, or when the page is not in a window.
     public func nookPrint(frame: AnyObject? = nil, completion: @escaping () -> Void = {}) {
         guard let window, window.attachedSheet == nil else {
             completion()
@@ -62,7 +62,7 @@ extension PageSession {
     func webView(_ webView: WKWebView, printFrame frame: AnyObject, pdfFirstPageSize: CGSize, completionHandler: @escaping () -> Void) {
         // The print panel is modal; an agent page's print does nothing.
         if isAgentPage { return completionHandler() }
-        webView.nookPrint(frame: frame, completion: completionHandler)
+        whenShown(webView, { webView.nookPrint(frame: frame, completion: completionHandler) }, orDrop: completionHandler)
     }
 }
 #endif

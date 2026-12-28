@@ -129,6 +129,7 @@ final class FocusableWKWebView: WKWebView, SessionWebView {
     /// their page, once the compositor has finished moving views.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window != nil { owningSession?.askWaitingQuestions() }
         guard window == nil, let session = owningSession, session.isAgentPage, !session.isQuiet else { return }
         DispatchQueue.main.async { [weak session] in
             guard let session else { return }

@@ -42,13 +42,24 @@ extension BrowserManager: SiteRoutingHost {
 
         // A page already in the target space loads in place. A link from another app has no
         // page, and still opens as a tab there.
-        guard session == nil || window.spaceID != spaceID else { return false }
+        let pageSpace = session.flatMap { tabs.spaceID(of: $0.itemID) } ?? window.spaceID
+        guard session == nil || pageSpace != spaceID else { return false }
+
+        // A tab nobody is looking at must not switch the space the person is in.
+        let unseen = session.map { !$0.isDetached && !tabs.isVisibleInAnyWindow($0.itemID) } ?? false
 
         // Deferred: callers are WebKit policy callbacks. Selecting the new tab shows its space.
         Task { @MainActor [tabs] in
-            guard let id = tabs.open(url: url, in: window, placement: .newTab, parent: .tabs(spaceID: spaceID)) else { return }
+            guard let id = tabs.open(
+                url: url, in: window, placement: unseen ? .background : .newTab, parent: .tabs(spaceID: spaceID)) else { return }
             tabs.inheritGuard(id, from: session?.itemID)
-            if let source = session?.itemID { tabs.routedFrom[id] = source }
+            guard let session else { return }
+            // A link that only passed through the background tab leaves nothing there to go back to.
+            if unseen, session.webView?.backForwardList.currentItem == nil {
+                tabs.close(session.itemID, archive: false)
+            } else {
+                tabs.routedFrom[id] = session.itemID
+            }
         }
         return true
     }

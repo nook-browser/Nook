@@ -329,7 +329,7 @@ extension PageSession: WKUIDelegate {
         } else if policies.allSatisfy({ $0 == .allow }) {
             decisionHandler(.grant)
         } else {
-            decisionHandler(.prompt)
+            whenShown(webView, { decisionHandler(.prompt) }, orDrop: { decisionHandler(.deny) })
         }
     }
 }
