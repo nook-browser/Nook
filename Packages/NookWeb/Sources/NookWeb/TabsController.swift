@@ -429,7 +429,7 @@ public final class TabsController {
     }
 
     /// The window's selected page for actions (navigation, reload, find, zoom): nil while another
-    /// window holds it. Display code uses `selectedSession(in:)`.
+    /// window holds it. Display code uses `shownSession(in:)`.
     public func controllableSession(in window: BrowserWindowState) -> PageSession? {
         guard let session = selectedSession(in: window), !isPageShownElsewhere(session.itemID, from: window) else { return nil }
         return session

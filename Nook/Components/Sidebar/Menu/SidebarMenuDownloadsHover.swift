@@ -104,7 +104,8 @@ struct SidebarMenuHoverDownloadItem: View {
         HStack(alignment: .center, spacing: NookDesign.Spacing.md) {
             Group {
                 if download.state == .downloading {
-                    CircularProgressView(progress: download.progress)
+                    ProgressRing(progress: download.progress)
+                        .overlay { Image(systemName: "arrow.down").font(NookDesign.Font.caption) }
                 } else {
                     // A page-like tile: the file's own preview filling a small rounded card.
                     Image(nsImage: download.downloadThumbnail ?? download.icon)

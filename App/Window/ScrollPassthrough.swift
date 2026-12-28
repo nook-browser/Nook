@@ -1,9 +1,8 @@
 // Licensed under GPL-3.0. See LICENSE.
 import AppKit
 
-/// Hands an overlay's scroll events to the view under it. A gesture stays with the view it began
-/// over. While `isPassing`, the overlay's `hitTest` returns nil, so this lookup and those of any
-/// overlay further down the hand-off see past it.
+/// Hands an overlay's scroll events to the view under it; a gesture stays with the view it began
+/// over. The overlay's `hitTest` must return nil while `isPassing`, so the lookup sees past it.
 @MainActor
 final class ScrollPassthrough {
     private(set) var isPassing = false

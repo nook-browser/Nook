@@ -16,15 +16,7 @@ struct DownloadIndicator: View {
         let download = browserManager.downloadManager.currentTransfer
 
         ZStack {
-            if let download {
-                Circle()
-                    .stroke(Color.secondary.opacity(0.4), lineWidth: 4)
-                Circle()
-                    .trim(from: 0, to: download.progress)
-                    .stroke(Color.primary, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                    .animation(NookDesign.Motion.standard, value: download.progress)
-            }
+            if let download { ProgressRing(progress: download.progress) }
         }
         .frame(width: 20, height: 20)
         .animation(NookDesign.Motion.spring, value: download?.id)
@@ -32,37 +24,19 @@ struct DownloadIndicator: View {
     }
 }
 
-struct CircularProgressView: View {
+struct ProgressRing: View {
     let progress: Double
 
     var body: some View {
         ZStack {
             Circle()
-                .fill(.clear)
-                .frame(width: 20, height: 20)
-            Image(systemName: "arrow.down")
-                .font(NookDesign.Font.caption)
-                .foregroundStyle(Color.primary)
-                .frame(width: 20, height: 20)
-
-            Circle()
-                .stroke(
-                    Color.secondary.opacity(0.4),
-                    lineWidth: 4
-                )
-                .frame(width: 20, height: 20)
+                .stroke(Color.secondary.opacity(0.4), lineWidth: 4)
             Circle()
                 .trim(from: 0, to: progress)
-                .stroke(
-                    Color.primary,
-                    style: StrokeStyle(
-                        lineWidth: 3,
-                        lineCap: .round
-                    )
-                )
+                .stroke(Color.primary, style: StrokeStyle(lineWidth: 3, lineCap: .round))
                 .rotationEffect(.degrees(-90))
                 .animation(NookDesign.Motion.standard, value: progress)
-                .frame(width: 20, height: 20)
         }
+        .frame(width: 20, height: 20)
     }
 }

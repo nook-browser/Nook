@@ -56,12 +56,8 @@ extension ExtensionManager {
         return created
     }
 
-    /// Every tab of the window's space, kept per space until the tab model changes. A tab in a
-    /// closed folder is listed too: WebKit gives extensions no tabs at all for a window whose
-    /// list lacks its active tab. Everything that order reads is observed except
-    /// `WindowRegistry.windows`, which only matters for a private space, and a private space
-    /// lives only in its own window: `attach(window:)` makes its tree before anything can ask
-    /// for it, and `detach(window:)` clears that tree.
+    /// Every tab of the window's space, kept until the tab model changes. Closed folders count too:
+    /// WebKit gives extensions no tabs at all for a window whose list lacks its active tab.
     func tabOrder(in window: BrowserWindowState) -> ExtensionTabOrder {
         guard let tabs = browserManagerRef?.tabs, let spaceID = window.spaceID else { return .empty }
         return tabOrders.order(for: spaceID) { tabs.allTabs(inSpace: spaceID) }

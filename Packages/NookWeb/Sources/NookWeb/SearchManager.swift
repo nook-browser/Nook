@@ -32,7 +32,7 @@ public class SearchManager {
     private var webRows: [SearchSuggestion] = []
     private var textRows: [SearchSuggestion] = []
     private var tabRows: [SearchSuggestion] = []
-    /// What the rows answer: the local rows a space, the web rows (or the request still running) a query.
+    /// The space the local rows are for, and the query the web rows or their pending request are for.
     private var localSpace: UUID?
     private var webQuery: String?
     private var searchGeneration = UUID()

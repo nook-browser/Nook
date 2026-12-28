@@ -69,6 +69,7 @@ extension TabsController {
     private func loadInBackground(_ id: UUID) {
         guard let session = ensureSession(for: id) else { return }
 
+        session.openedInBackground = true
         session.loadWebViewIfNeeded()
         tabEvents?.tabLoaded(session)
     }

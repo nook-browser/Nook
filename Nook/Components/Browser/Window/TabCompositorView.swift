@@ -92,10 +92,8 @@ class TabCompositorManager: ObservableObject {
         restartTimer(for: itemID)
     }
 
-    /// A page TabsController loaded itself, on selection or in the background.
-    ///
-    /// Only the budget work happens here: the caller is already loading the view, and routing
-    /// through `load` would re-enter `setupWebView` before its notify-once guard is set.
+    /// A page TabsController is already loading. Budget work only: `load` would re-enter
+    /// `setupWebView` before its notify-once guard is set.
     func pageLoaded(_ itemID: UUID) {
         markTabAccessed(itemID)
         if mode.maxLoadedTabs != nil {

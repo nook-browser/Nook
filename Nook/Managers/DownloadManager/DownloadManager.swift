@@ -632,7 +632,9 @@ public class DownloadManager: NSObject {
         let ext = destination.pathExtension
         let base = destination.deletingPathExtension().lastPathComponent
         var counter = 1
-        while FileManager.default.fileExists(atPath: destination.path) {
+        // A running download's file may not be on disk yet, so its name counts as taken too.
+        let taken = Set(shared.activeDownloads.compactMap { $0.destinationURL?.path.lowercased() })
+        while taken.contains(destination.path.lowercased()) || FileManager.default.fileExists(atPath: destination.path) {
             destination = directory.appendingPathComponent("\(base) (\(counter))" + (ext.isEmpty ? "" : ".\(ext)"))
             counter += 1
         }

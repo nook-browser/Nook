@@ -72,9 +72,8 @@ final class AuthenticationManager: NSObject {
             return true
         case NSURLAuthenticationMethodServerTrust:
             let space = challenge.protectionSpace
-            // Only a local host's certificate is Nook's call. Default handling judges the rest and
-            // rejects a bad one as a certificate error, which lets WebKit fall back to HTTP on an
-            // upgraded load. Cancelling (-999) leaves the tab stuck.
+            // Default handling reports a bad certificate as an error WebKit can fall back to HTTP
+            // from. Cancelling (-999) leaves the tab stuck.
             guard let trust = space.serverTrust, LocalNetworkHost.contains(space.host) else {
                 completionHandler(.performDefaultHandling, nil)
                 return true

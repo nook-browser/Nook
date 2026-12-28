@@ -55,7 +55,7 @@ extension BrowserManager: SiteRoutingHost {
             tabs.inheritGuard(id, from: session?.itemID)
             guard let session else { return }
             // A link that only passed through the background tab leaves nothing there to go back to.
-            if unseen, session.webView?.backForwardList.currentItem == nil {
+            if unseen, session.openedInBackground, session.webView?.backForwardList.currentItem == nil {
                 tabs.close(session.itemID, archive: false)
             } else {
                 tabs.routedFrom[id] = session.itemID

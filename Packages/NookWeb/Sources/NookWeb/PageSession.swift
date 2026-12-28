@@ -249,6 +249,8 @@ public final class PageSession: NSObject, Identifiable {
     @ObservationIgnored var moreDownloadsAllowed: Bool?
     @ObservationIgnored var downloadDecisionsWaiting: [(Bool) -> Void] = []
     @ObservationIgnored var clickedRequestURLs: [URL] = []
+    /// Opened in the background this session, as against a saved tab warmed at launch.
+    @ObservationIgnored public internal(set) var openedInBackground = false
     /// What the page asked while no window showed it (`whenShown`).
     @ObservationIgnored var waitingQuestions: [(webView: WKWebView, ask: () -> Void, drop: () -> Void)] = []
     /// The page's main response said `Cache-Control: no-store`, so its text stays out of history.
@@ -562,7 +564,6 @@ public final class PageSession: NSObject, Identifiable {
         switcherSnapshot = nil
     }
 
-    /// Final cleanup when the page ends (item closed, pinned page closed, window closed).
     /// Runs `ask` once `webView` is in a window: at once for a tab on screen, else when its tab is
     /// shown. `drop` answers for a page that goes away unseen; WebKit throws on an unanswered handler.
     public func whenShown(_ webView: WKWebView, _ ask: @escaping () -> Void, orDrop drop: @escaping () -> Void) {
@@ -586,6 +587,7 @@ public final class PageSession: NSObject, Identifiable {
         waiting.forEach { $0.drop() }
     }
 
+    /// Final cleanup when the page ends (item closed, pinned page closed, window closed).
     func tearDown() {
         hasPiPActive = false
         unload()
