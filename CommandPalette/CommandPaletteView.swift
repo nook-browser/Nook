@@ -102,6 +102,11 @@ struct CommandPaletteView: View {
     /// Bumped when the window's extension set publishes, so a late registration re-renders the
     /// rows and the selection check runs without waiting for the next user input.
     @State private var extensionSetRevision = 0
+    @AppStorage("palette.shortcutHintOpens") private var shortcutHintOpens = 0
+    @State private var showShortcutHints = false
+    @State private var refinementTask: Task<Void, Never>?
+    @State private var refinementStatus: String?
+    @State private var refinedTerms: String?
 
     private var siteSearchMatch: SiteSearchEntry? {
         guard activeSiteSearch == nil else { return nil }
@@ -155,7 +160,16 @@ struct CommandPaletteView: View {
 
     private var paletteActions: [PaletteAction] {
         guard commandPalette.isVisible, activeSiteSearch == nil else { return [] }
-        return Array(extensionActions(for: userTypedText).prefix(2))
+        var actions = Array(extensionActions(for: userTypedText).prefix(2))
+        if !windowState.isIncognito, windowState.privateTree == nil,
+           browserManager.aiService?.hasSearchProvider == true,
+           refinementTask == nil, refinedTerms == nil,
+           !isLikelyURL(userTypedText), userTypedText.split(whereSeparator: \.isWhitespace).count >= 2 {
+            // Keep refinement reachable when the leading rows and extension matches fill the palette.
+            actions.insert(PaletteAction(id: "refine", title: "Find in Tabs & History with AI", icon: "sparkle.magnifyingglass",
+                                         label: "Sends query to AI provider", run: refineSearch), at: 0)
+        }
+        return actions
     }
 
     private func extensionActions(for query: String) -> [PaletteAction] {
@@ -198,11 +212,9 @@ struct CommandPaletteView: View {
     /// Where the row for what was typed sits: under a leading tab, else first.
     private var typedRowIndex: Int { leadTab == nil ? 0 : 1 }
 
-    /// What Shift-Return looks up: the highlighted search row, else the typed text when Return
-    /// would search it. Nil for an address, a site search, or with Look It Up unavailable.
+    /// The query targeted by Look It Up, even if a model isn't available yet.
     private var lookupText: String? {
-        guard calculationResult == nil, activeSiteSearch == nil, siteSearchMatch == nil,
-              lookupAvailable else { return nil }
+        guard calculationResult == nil, activeSiteSearch == nil, siteSearchMatch == nil else { return nil }
         let row = selectedSuggestionIndex >= 0 && selectedSuggestionIndex < visibleSuggestions.count
             ? visibleSuggestions[selectedSuggestionIndex].suggestion : primarySuggestion
         guard let row, case .search = row.type else { return nil }
@@ -340,8 +352,17 @@ struct CommandPaletteView: View {
                                     }
                                     .onKeyPress(keys: [.return]) { press in
                                         if isComposing { return .ignored }
-                                        // Shift-Return looks a search up. On an address it is Return.
                                         if press.modifiers.contains(.shift), let request = lookupText {
+                                            guard lookupAvailable else {
+                                                if windowState.isIncognito || windowState.privateTree != nil {
+                                                    refinementStatus = "Look It Up is unavailable in private windows."
+                                                } else if !nookSettings.lookupEnabled {
+                                                    refinementStatus = "Enable Look It Up in Settings → AI."
+                                                } else {
+                                                    refinementStatus = "Choose an available search model in Settings → AI."
+                                                }
+                                                return .handled
+                                            }
                                             startLookup(request)
                                             return .handled
                                         }
@@ -400,6 +421,7 @@ struct CommandPaletteView: View {
                                             isNavigatingSuggestion = false
                                             return
                                         }
+                                        resetRefinement()
                                         // Shift for a capital letter is not Shift for the second row until it stays down.
                                         holdShift(NSEvent.modifierFlags.contains(.shift))
                                         completionSuppressed = newValue.count < userTypedText.count
@@ -420,6 +442,15 @@ struct CommandPaletteView: View {
                             .padding(.vertical, 8)
                             .padding(.horizontal, 8)
 
+                            if let refinementStatus {
+                                Text(refinementStatus)
+                                    .font(NookDesign.Font.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 10)
+                            }
+
                             if !visibleSuggestions.isEmpty {
                                 Capsule()
                                     .fill(NookDesign.Surface.hairline)
@@ -437,6 +468,18 @@ struct CommandPaletteView: View {
                                         selectRow(index)
                                     }
                                 )
+                            }
+                            if showShortcutHints {
+                                ViewThatFits(in: .horizontal) {
+                                    HStack(spacing: 12) {
+                                        PaletteKeyHint(label: "Select", key: "↑↓")
+                                        PaletteKeyHint(label: "Open or search", key: "↩")
+                                        PaletteKeyHint(label: "Look It Up", key: "⇧↩")
+                                    }
+                                    PaletteKeyHint(label: "Look It Up", key: "⇧↩")
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
                             }
                         }
                         .padding(10)
@@ -465,6 +508,8 @@ struct CommandPaletteView: View {
         .onChange(of: commandPalette.isVisible) { _, newVisible in
             if newVisible {
                 lookupAvailable = browserManager.lookupManager.isAvailable(in: windowState)
+                showShortcutHints = shortcutHintOpens < 12
+                if showShortcutHints { shortcutHintOpens += 1 }
                 searchManager.setTabs(browserManager.tabs, window: windowState)
                 searchManager.setHistoryManager(browserManager.historyManager)
                 searchManager.updateSpaceContext()
@@ -488,6 +533,7 @@ struct CommandPaletteView: View {
                     }
                 }
             } else {
+                resetRefinement()
                 isSearchFocused = false
                 searchManager.clearSuggestions()
                 text = ""
@@ -499,6 +545,7 @@ struct CommandPaletteView: View {
         .onChange(of: windowState.spaceID) { _, _ in
             guard commandPalette.isVisible else { return }
 
+            resetRefinement()
             commandPalette.shouldNavigateCurrentTab = false
             selectedSuggestionIndex = -1
 
@@ -523,6 +570,7 @@ struct CommandPaletteView: View {
         .onReceive(extensionSetChanges) { _ in extensionSetRevision += 1 }
         .onChange(of: commandPalette.prefilledText) { _, newValue in
             if isVisible {
+                resetRefinement()
                 text = newValue
                 userTypedText = newValue
                 DispatchQueue.main.async {
@@ -702,8 +750,44 @@ struct CommandPaletteView: View {
         }
     }
 
+    private func resetRefinement() {
+        refinementTask?.cancel()
+        refinementTask = nil
+        refinementStatus = nil
+        refinedTerms = nil
+    }
+
+    private func refineSearch() {
+        guard refinementTask == nil, !windowState.isIncognito, windowState.privateTree == nil,
+              let provider = browserManager.aiService?.searchProvider() else { return }
+        let query = userTypedText
+        let space = windowState.spaceID
+        let model = ProviderLookupModel(provider: provider.provider, model: provider.model, config: provider.config)
+        navigateSuggestions(direction: 0)
+        refinementStatus = "Finding in tabs and history…"
+        refinementTask = Task { @MainActor in
+            let terms = try? await model.browsingSearchTerms(for: query)
+            guard !Task.isCancelled else { return }
+            refinementTask = nil
+            guard commandPalette.isVisible, userTypedText == query, windowState.spaceID == space,
+                  !windowState.isIncognito, windowState.privateTree == nil else { return }
+            guard let terms, !terms.isEmpty else {
+                refinementStatus = "AI couldn’t refine this search."
+                return
+            }
+            navigateSuggestions(direction: 0)
+            refinedTerms = terms
+            refinementStatus = "Searching tabs and history for: \(terms)"
+            searchManager.clearSuggestions()
+            searchManager.searchSuggestions(for: terms, includeWebSuggestions: false)
+        }
+    }
+
     private func startLookup(_ request: String) {
-        browserManager.lookupManager.start(request, in: windowState)
+        guard browserManager.lookupManager.start(request, in: windowState) != nil else {
+            refinementStatus = "Couldn’t start Look It Up. Check Settings → AI."
+            return
+        }
         text = ""
         selectedSuggestionIndex = -1
         commandPalette.close()
@@ -832,9 +916,13 @@ struct CommandPaletteView: View {
               let suggestion = visibleSuggestions[selectedSuggestionIndex].suggestion,
               case .history(let entry) = suggestion.type else { return false }
         browserManager.historyManager.deleteHistoryEntry(entry.id)
-        selectedSuggestionIndex = -1
-        text = userTypedText
-        searchManager.searchSuggestions(for: userTypedText)
+        if refinedTerms != nil {
+            navigateSuggestions(direction: 0)
+        } else {
+            selectedSuggestionIndex = -1
+            text = userTypedText
+        }
+        searchManager.searchSuggestions(for: refinedTerms ?? userTypedText, includeWebSuggestions: refinedTerms == nil)
         return true
     }
 

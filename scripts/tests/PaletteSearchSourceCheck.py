@@ -23,9 +23,25 @@ assert 'onReceive(extensionSetChanges)' in palette, 'Extension registration must
 library = (root / "Nook/Components/Extensions/ExtensionLibraryView.swift").read_text()
 assert "hasn't finished loading" in library, 'Rejected activation needs user-visible feedback'
 assert 'hasAccessToPrivateData' in library, 'Private-window rejection needs user-visible feedback'
+assert 'includeWebSuggestions: false' in palette, 'AI-refined queries must search locally'
 assert 'if let calculationResult' in palette, '2+2= has no local palette result'
 assert 'if calculationResult != nil {' in palette, 'The calculator row must suppress remote suggestions'
 assert 'significant.count <= 15' in palette, 'Fractional precision beyond the copy format must be rejected'
+return_handler = palette.split('.onKeyPress(keys: [.return])', 1)[1].split('.onKeyPress(.rightArrow)', 1)[0]
+assert 'guard lookupAvailable else' in return_handler, 'Shift-Return with no model must not fall through to web search'
+assert '@AppStorage("palette.shortcutHintOpens")' in palette, 'Shortcut onboarding must persist across launches'
+space_change = palette.split('.onChange(of: windowState.spaceID)', 1)[1].split('.onChange', 1)[0]
+assert 'resetRefinement()' in space_change and 'text = userTypedText' in space_change, (
+    'Space changes must clear refinement and restore the typed query'
+)
+history_delete = palette.split('private func removeSelectedHistoryRow()', 1)[1].split('private var', 1)[0]
+assert 'if refinedTerms != nil' in history_delete and 'navigateSuggestions(direction: 0)' in history_delete, (
+    'Deleting a refined history row must restore the query without triggering an ordinary search'
+)
+actions = palette.split('private var paletteActions:', 1)[1].split('private func extensionActions(', 1)[0]
+assert 'actions.insert(PaletteAction(id: "refine"' in actions and 'run: refineSearch), at: 0)' in actions, (
+    'AI refinement must precede extension rows so it remains reachable when the palette is full'
+)
 print('Palette wiring checks passed')
 
 if len(sys.argv) > 1:

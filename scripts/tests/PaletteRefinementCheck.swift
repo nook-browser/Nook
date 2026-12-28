@@ -5,6 +5,18 @@ import Foundation
 import NookSettings
 @testable import Nook
 
+private struct Provider: AIProviderProtocol {
+    let reply: String
+
+    func sendMessage(messages: [AIMessage], model: String, config: AIGenerationConfig,
+                     tools: [AIToolDefinition], onStream: @escaping @Sendable (String) -> Void) async throws -> AIResponse {
+        precondition(model == "fixture" && tools.isEmpty && !config.webSearchEnabled)
+        precondition(messages.map(\.role) == [.system, .user])
+        precondition(messages.last?.content == "that PR about staging approvals")
+        return AIResponse(content: reply)
+    }
+}
+
 @main
 struct PaletteRefinementCheck {
     private static func checkSearchModel() throws {
@@ -84,5 +96,22 @@ struct PaletteRefinementCheck {
         // keeps this regression honest on any locale.
         precondition((PaletteCalculator.result(for: "0.1+0.2=") ?? "").replacingOccurrences(of: ",", with: ".") == "0.3")
         print("Palette calculator checks passed")
+
+        let query = "that PR about staging approvals"
+        func model(_ reply: String) -> ProviderLookupModel {
+            ProviderLookupModel(provider: Provider(reply: reply), model: "fixture",
+                                config: AIGenerationConfig(webSearchEnabled: true))
+        }
+        let terms = try await model(#"{"terms":"  staging   approvals  "}"#).browsingSearchTerms(for: query)
+        precondition(terms == "staging approvals")
+        let empty = try await model(#"{"terms":" "}"#).browsingSearchTerms(for: query)
+        precondition(empty.isEmpty)
+        let long = try await model(#"{"terms":"one two three four five six seven eight nine"}"#).browsingSearchTerms(for: query)
+        precondition(long == "one two three four five six seven eight")
+        do {
+            _ = try await model("not JSON").browsingSearchTerms(for: query)
+            preconditionFailure("Malformed provider output must not become a search query")
+        } catch { }
+        print("Palette refinement checks passed")
     }
 }
