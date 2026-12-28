@@ -237,7 +237,7 @@ struct SettingsAITab: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(isActive)
+                        .disabled(isActive || configService.providers.first { $0.id == model.providerId }?.isEnabled != true)
 
                         Button(action: {
                             configService.removeModel(model.id, providerId: model.providerId)

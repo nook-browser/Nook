@@ -102,8 +102,8 @@ struct CommandPaletteView: View {
     /// Bumped when the window's extension set publishes, so a late registration re-renders the
     /// rows and the selection check runs without waiting for the next user input.
     @State private var extensionSetRevision = 0
-    @AppStorage("palette.shortcutHintOpens") private var shortcutHintOpens = 0
-    @State private var showShortcutHints = false
+    /// The provider Find with AI asks, read when the palette opens like `lookupAvailable`. Nil in a private window.
+    @State private var findProvider: AIProviderConfig?
     @State private var refinementTask: Task<Void, Never>?
     @State private var refinementStatus: String?
     @State private var refinedTerms: String?
@@ -152,7 +152,11 @@ struct CommandPaletteView: View {
         let first = ((leadTab.map { [$0] } ?? []) + typed).map(PaletteRow.suggestion)
         let slots = PaletteQuery.extensionSlots(limit: Self.rowLimit, leading: first.count, others: rest.count)
         let actions = paletteActions.prefix(slots).map(PaletteRow.action)
-        return Array((first + actions + rest.map(PaletteRow.suggestion)).prefix(Self.rowLimit))
+        // Find with AI goes after what was found here, and before the web's suggestions.
+        let local = rest.filter(\.isLocal).map(PaletteRow.suggestion)
+        let web = rest.filter { !$0.isLocal }.map(PaletteRow.suggestion)
+        let find = findAction.map { [PaletteRow.action($0)] } ?? []
+        return Array((first + actions + local + find + web).prefix(Self.rowLimit))
     }
 
     private static let rowLimit = 5
@@ -163,8 +167,17 @@ struct CommandPaletteView: View {
     }
 
     private var paletteActions: [PaletteAction] {
-        guard commandPalette.isVisible, activeSiteSearch == nil else { return [] }
+        guard commandPalette.isVisible, activeSiteSearch == nil, refinedTerms == nil else { return [] }
         return extensionActions(for: userTypedText)
+    }
+
+    private var findAction: PaletteAction? {
+        guard commandPalette.isVisible, activeSiteSearch == nil, let findProvider,
+              refinementTask == nil, refinedTerms == nil,
+              !isLikelyURL(userTypedText), userTypedText.split(whereSeparator: \.isWhitespace).count >= 2 else { return nil }
+        let onDevice = findProvider.providerType == .appleIntelligence
+        return PaletteAction(id: "refine", title: "Find in Tabs & History with AI", icon: "sparkle.magnifyingglass",
+                             label: onDevice ? "On this Mac" : "Sends query to \(findProvider.displayName)", run: refineSearch)
     }
 
     private func extensionActions(for query: String) -> [PaletteAction] {
@@ -206,9 +219,11 @@ struct CommandPaletteView: View {
     /// Where the row for what was typed sits: under a leading tab, else first.
     private var typedRowIndex: Int { leadTab == nil ? 0 : 1 }
 
-    /// The query targeted by Look It Up, even if a model isn't available yet.
+    /// What Shift-Return looks up: the highlighted search row, else the typed text when Return
+    /// would search it. Set without a model too, so the palette can say why nothing starts.
     private var lookupText: String? {
-        guard calculationResult == nil, activeSiteSearch == nil, siteSearchMatch == nil else { return nil }
+        guard nookSettings.lookupEnabled, calculationResult == nil,
+              activeSiteSearch == nil, siteSearchMatch == nil else { return nil }
         let row = selectedSuggestionIndex >= 0 && selectedSuggestionIndex < visibleSuggestions.count
             ? visibleSuggestions[selectedSuggestionIndex].suggestion : primarySuggestion
         guard let row, case .search = row.type else { return nil }
@@ -350,10 +365,8 @@ struct CommandPaletteView: View {
                                             guard lookupAvailable else {
                                                 if windowState.isIncognito || windowState.privateTree != nil {
                                                     refinementStatus = "Look It Up is unavailable in private windows."
-                                                } else if !nookSettings.lookupEnabled {
-                                                    refinementStatus = "Enable Look It Up in Settings → AI."
                                                 } else {
-                                                    refinementStatus = "Choose an available search model in Settings → AI."
+                                                    refinementStatus = "Choose an available search model in Settings > AI."
                                                 }
                                                 return .handled
                                             }
@@ -463,18 +476,6 @@ struct CommandPaletteView: View {
                                     }
                                 )
                             }
-                            if showShortcutHints {
-                                ViewThatFits(in: .horizontal) {
-                                    HStack(spacing: 12) {
-                                        PaletteKeyHint(label: "Select", key: "↑↓")
-                                        PaletteKeyHint(label: "Open or search", key: "↩")
-                                        PaletteKeyHint(label: "Look It Up", key: "⇧↩")
-                                    }
-                                    PaletteKeyHint(label: "Look It Up", key: "⇧↩")
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 10)
-                            }
                         }
                         .padding(10)
                         .frame(maxWidth: .infinity)
@@ -502,8 +503,8 @@ struct CommandPaletteView: View {
         .onChange(of: commandPalette.isVisible) { _, newVisible in
             if newVisible {
                 lookupAvailable = browserManager.lookupManager.isAvailable(in: windowState)
-                showShortcutHints = shortcutHintOpens < 12
-                if showShortcutHints { shortcutHintOpens += 1 }
+                findProvider = windowState.isIncognito || windowState.privateTree != nil
+                    ? nil : browserManager.aiService?.configService.searchSelection?.provider
                 searchManager.setTabs(browserManager.tabs, window: windowState)
                 searchManager.setHistoryManager(browserManager.historyManager)
                 searchManager.updateSpaceContext()
@@ -754,25 +755,35 @@ struct CommandPaletteView: View {
 
     private func refineSearch() {
         guard refinementTask == nil, !windowState.isIncognito, windowState.privateTree == nil,
-              let provider = browserManager.aiService?.searchProvider() else { return }
+              let ai = browserManager.aiService, let provider = ai.searchProvider() else { return }
+        // Settings can change the model while the palette is open; the row names the new one first.
+        let current = ai.configService.searchSelection?.provider
+        guard current?.id == findProvider?.id else { findProvider = current; return }
         let query = userTypedText
+        let history = browserManager.historyManager
+        let profile = history.currentProfileId
         let space = windowState.spaceID
         let model = ProviderLookupModel(provider: provider.provider, model: provider.model, config: provider.config)
         navigateSuggestions(direction: 0)
         refinementStatus = "Finding in tabs and history…"
         refinementTask = Task { @MainActor in
-            let terms = try? await model.browsingSearchTerms(for: query)
+            let words = (try? await model.browsingSearchTerms(for: query)).map(PaletteQuery.searchWords) ?? []
+            let kept = await PaletteQuery.wordsFinding(words) { await searchManager.hasLocalMatch(for: $0) }
             guard !Task.isCancelled else { return }
             refinementTask = nil
-            guard commandPalette.isVisible, userTypedText == query, windowState.spaceID == space,
+            refinementStatus = nil
+            // History follows the front window, so another profile's may be loaded by now.
+            guard history.currentProfileId == profile,
+                  commandPalette.isVisible, userTypedText == query, windowState.spaceID == space,
                   !windowState.isIncognito, windowState.privateTree == nil else { return }
-            guard let terms, !terms.isEmpty else {
-                refinementStatus = "AI couldn’t refine this search."
+            guard !kept.isEmpty else {
+                refinementStatus = words.isEmpty ? "AI couldn’t refine this search." : "Nothing found in tabs or history."
                 return
             }
+            let terms = kept.joined(separator: " ")
             navigateSuggestions(direction: 0)
             refinedTerms = terms
-            refinementStatus = "Searching tabs and history for: \(terms)"
+            refinementStatus = "Tabs and history with: \(terms)"
             searchManager.clearSuggestions()
             searchManager.searchSuggestions(for: terms, includeWebSuggestions: false)
         }
@@ -780,7 +791,7 @@ struct CommandPaletteView: View {
 
     private func startLookup(_ request: String) {
         guard browserManager.lookupManager.start(request, in: windowState) != nil else {
-            refinementStatus = "Couldn’t start Look It Up. Check Settings → AI."
+            refinementStatus = "Couldn’t start Look It Up. Check Settings > AI."
             return
         }
         text = ""

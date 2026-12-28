@@ -65,6 +65,14 @@ public class SearchManager {
             self.text = text
             self.type = type
         }
+
+        /// An open tab or a history page, not a web search or address.
+        public var isLocal: Bool {
+            switch type {
+            case .tab, .history: return true
+            case .search, .url: return false
+            }
+        }
         
         public enum SuggestionType {
             case search
@@ -210,6 +218,13 @@ public class SearchManager {
             return false
         }
         updateSuggestionsIfNeeded(Array((tabRows + history + Array(text.prefix(3)) + webRows).prefix(5)))
+    }
+
+    /// Whether an open tab or a history page has every word of `query`. Leaves the rows alone.
+    @MainActor public func hasLocalMatch(for query: String) async -> Bool {
+        if !searchTabs(for: query, limit: 1).isEmpty { return true }
+        if let found = await historyManager?.searchHistory(query: query, offset: 0, limit: 1), !found.entries.isEmpty { return true }
+        return await !searchPageText(for: query).isEmpty
     }
 
     /// History rows found by words in the page's text, when that setting is on.
