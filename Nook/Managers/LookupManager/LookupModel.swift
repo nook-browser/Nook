@@ -18,7 +18,7 @@ import NookWeb
 struct LookupBudget: Sendable {
     let pageCharacters: Int
     let pages: Int
-    /// Characters of page text one answer call takes in all. Zero: the answer is written from notes.
+    /// Characters of page text one call takes in all. Zero: the answer is written from notes.
     var answerCharacters = 0
 }
 
@@ -29,6 +29,12 @@ enum LookupModelError: Error {
     /// Matched by case name: macOS 27 throws `LanguageModelError`, macOS 26 `GenerationError`.
     static func isRefusal(_ error: Error) -> Bool {
         ["refusal", "guardrailViolation"].contains(Mirror(reflecting: error).children.first?.label ?? "")
+    }
+
+    /// An error's type and case, which is all a FoundationModels error says for itself.
+    static func describe(_ error: Error) -> String {
+        let label = Mirror(reflecting: error).children.first?.label
+        return String(reflecting: type(of: error)) + (label.map { "." + $0 } ?? "")
     }
 }
 
@@ -67,6 +73,52 @@ enum LookupStream {
     }
 }
 
+/// One piece of a page a model writes from notes. Code checks every sentence of it afterwards.
+enum LookupPart: Sendable {
+    /// The direct answer in a sentence, with a title.
+    case lead
+    /// More facts, in `points`.
+    case facts
+    /// The one thing the notes name as best, in `options`, with a title.
+    case top
+    /// Things to pick from, in `options`.
+    case picks
+    /// One day of a plan: its stops in `options`, their times in `times`, its title.
+    case day(stops: Int)
+    /// A sentence about each of two things, in `points`.
+    case sides
+    /// The rows worth showing, in `labels`, out of the ones given.
+    case rows([String])
+}
+
+/// What a model wrote for one part. Nothing in it is checked yet.
+struct LookupDraft: Decodable, Sendable {
+    var title = ""
+    var points: [LookupPoint] = []
+    var options: [LookupOption] = []
+    var times: [String] = []
+    var labels: [String] = []
+
+    init(title: String = "", points: [LookupPoint] = [], options: [LookupOption] = [], times: [String] = [], labels: [String] = []) {
+        self.title = title
+        self.points = points
+        self.options = options
+        self.times = times
+        self.labels = labels
+    }
+
+    private enum CodingKeys: String, CodingKey { case title, points, options, times, labels }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        title = (try? values.decode(String.self, forKey: .title)) ?? ""
+        points = (try? values.decode([LookupPoint].self, forKey: .points)) ?? []
+        options = (try? values.decode([LookupOption].self, forKey: .options)) ?? []
+        times = (try? values.decode([String].self, forKey: .times)) ?? []
+        labels = (try? values.decode([String].self, forKey: .labels)) ?? []
+    }
+}
+
 protocol LookupModel: Sendable {
     var budget: LookupBudget { get }
 
@@ -76,9 +128,15 @@ protocol LookupModel: Sendable {
     /// What one page states that bears on the request, as short bullet lines, or NONE.
     func notes(on text: String, title: String, request: String, search: String) async throws -> String
 
-    /// The page's answer, written from numbered notes only. With `fromPages` each note is a
-    /// page's own text. `smaller` asks for a shape that fits when the full one was cut off.
-    func answer(request: String, kind: LookupKind, notes: [String], fromPages: Bool, smaller: Bool) async throws -> LookupAnswer
+    /// The page's answer, written from numbered notes only. `smaller` asks for a shape that fits
+    /// when the full one was cut off.
+    func answer(request: String, kind: LookupKind, notes: [String], smaller: Bool) async throws -> LookupAnswer
+
+    /// One part of the page, written from the numbered notes in `prompt`.
+    func write(_ part: LookupPart, _ prompt: String) async throws -> LookupDraft
+
+    /// Whether `passage`, a page's own words, says everything `claim` does.
+    func supports(_ claim: String, passage: String) async throws -> Bool
 
     /// The party size, day and time a booking request names.
     func booking(in request: String, today: Date) async throws -> BookingDetails

@@ -153,18 +153,8 @@ struct OnDeviceLookupModel: LookupModel {
     /// An answer that was cut short is used when it holds this many whole points or options.
     private static let leastItems = 3
 
-    func answer(request: String, kind: LookupKind, notes: [String], fromPages: Bool, smaller: Bool) async throws -> LookupAnswer {
-        let untrusted = fromPages ? Self.pagesAreContent : ""
+    func answer(request: String, kind: LookupKind, notes: [String], smaller: Bool) async throws -> LookupAnswer {
         var prompt = "Request: \(request)\n\nNotes:\n" + notes.enumerated().map { "Note \($0 + 1): \($1)" }.joined(separator: "\n\n")
-        if fromPages {
-            // Whole pages are long. Each is fenced, or a number in its text is taken for its own;
-            // the request and the parts to write come last, or the model stops after its first list.
-            let parts = kind == .explain
-                ? "Write the page for this request: its title, its points, then its two sections with further facts from the notes."
-                : "Write the page for this request: its title, its intro, then its options."
-            prompt = "Notes:\n" + notes.enumerated().map { "<note \($0 + 1)>\n\($1)\n</note \($0 + 1)>" }.joined(separator: "\n\n")
-                + "\n\nRequest: \(request)" + (smaller ? "" : "\n\n" + parts)
-        }
         // The answer is JSON, and a straight quote copied from a note can end a string early.
         prompt = LookupText.curlyQuotes(prompt)
 
@@ -172,7 +162,7 @@ struct OnDeviceLookupModel: LookupModel {
             let session = LanguageModelSession(model: Self.model, instructions: """
                 You write a short page that answers a person's request from research notes taken on \
                 web pages. Use only what the notes say, and never state a fact twice. Write in the \
-                language of the request.\(untrusted)
+                language of the request.
                 """)
             if smaller {
                 return try await Self.written(session, prompt, GeneratedBrief.self, tokens: 500) { page in
@@ -188,7 +178,7 @@ struct OnDeviceLookupModel: LookupModel {
         let session = LanguageModelSession(model: Self.model, instructions: """
             You write a short page that lays out a person's options from research notes taken on \
             web pages. Use only what the notes say. Each option is a different specific thing with \
-            its own details. Write in the language of the request.\(untrusted)
+            its own details. Write in the language of the request.
             """)
         if smaller {
             return try await Self.written(session, prompt, GeneratedFewChoices.self, tokens: 450) { page in
@@ -248,6 +238,156 @@ struct OnDeviceLookupModel: LookupModel {
             sections: answer.sections.map { LookupSection(heading: fix($0.heading), points: $0.points.map(point)) },
             intro: fix(answer.intro),
             options: answer.options.map { LookupOption(name: fix($0.name), detail: fix($0.detail), source: $0.source) })
+    }
+
+    // MARK: - Parts
+
+    @Generable
+    struct GeneratedLead {
+        @Guide(description: "The answer itself in 1 to 5 words, such as a name or a date, or else the topic, Title Case")
+        var title: String
+        @Guide(description: "The direct answer to the request in one short sentence, under 25 words")
+        var sentence: String
+        @Guide(description: "The number of the note it came from")
+        var source: Int
+    }
+
+    @Generable
+    struct GeneratedFact {
+        @Guide(description: "One short sentence, under 20 words, with one fact from one note")
+        var sentence: String
+        @Guide(description: "The number of the note it came from")
+        var source: Int
+    }
+
+    @Generable
+    struct GeneratedFacts {
+        @Guide(description: "Different facts that help with the request, most important first", .count(6))
+        var facts: [GeneratedFact]
+    }
+
+    @Generable
+    struct GeneratedTop {
+        @Guide(description: "A title for the page, 2 to 6 words, Title Case")
+        var title: String
+        @Guide(description: "The exact name of the one thing the notes name as best, or name most often")
+        var name: String
+        @Guide(description: "One sentence of 8 to 20 words from the note: what it is and what stands out about it. No price")
+        var detail: String
+        @Guide(description: "The number of the note it came from")
+        var source: Int
+    }
+
+    @Generable
+    struct GeneratedPick {
+        @Guide(description: "The exact name of one specific thing the person could pick")
+        var name: String
+        @Guide(description: "One sentence of 8 to 20 words from the note: what it is and what stands out about it. No price")
+        var detail: String
+        @Guide(description: "The number of the note it came from")
+        var source: Int
+    }
+
+    @Generable
+    struct GeneratedPicks {
+        @Guide(description: "Different things, never the same one twice", .count(4...6))
+        var items: [GeneratedPick]
+    }
+
+    @Generable
+    struct GeneratedStop {
+        @Guide(description: "The clock time as written, empty when the plan gives none")
+        var time: String
+        @Guide(description: "The place or activity, as named in the plan")
+        var name: String
+        @Guide(description: "One short sentence from the plan about it, under 20 words")
+        var detail: String
+    }
+
+    @Generable
+    struct GeneratedDay {
+        @Guide(description: "A title for the day, 2 to 5 words")
+        var title: String
+        @Guide(description: "The day's main stops, in the plan's order", .count(3...5))
+        var stops: [GeneratedStop]
+    }
+
+    /// For plans of four days and more, where a fifth stop a day costs more time than it is worth.
+    @Generable
+    struct GeneratedShortDay {
+        @Guide(description: "A title for the day, 2 to 5 words")
+        var title: String
+        @Guide(description: "The day's main stops, in the plan's order", .count(3...4))
+        var stops: [GeneratedStop]
+    }
+
+    @Generable
+    struct GeneratedSides {
+        @Guide(description: "What the page likes about the first thing, or who it suits. One sentence, 8 to 20 words, no figures")
+        var first: String
+        @Guide(description: "What the page likes about the second thing, or who it suits. One sentence, 8 to 20 words, no figures")
+        var second: String
+    }
+
+    @Generable
+    struct GeneratedVerdict {
+        @Guide(description: "yes only if every part of the claim is stated in the passage", .anyOf(["yes", "no"]))
+        var supported: String
+    }
+
+    func write(_ part: LookupPart, _ prompt: String) async throws -> LookupDraft {
+        switch part {
+        case .lead:
+            let got = try await Self.part(prompt, GeneratedLead.self, tokens: 160)
+            return LookupDraft(title: got.title, points: [LookupPoint(sentence: got.sentence, source: got.source)])
+        case .facts:
+            let got = try await Self.part(prompt, GeneratedFacts.self, tokens: 560)
+            return LookupDraft(points: got.facts.map { LookupPoint(sentence: $0.sentence, source: $0.source) })
+        case .top:
+            let got = try await Self.part(prompt, GeneratedTop.self, tokens: 200)
+            return LookupDraft(title: got.title, options: [LookupOption(name: got.name, detail: got.detail, source: got.source)])
+        case .picks:
+            let got = try await Self.part(prompt, GeneratedPicks.self, tokens: 700)
+            return LookupDraft(options: got.items.map { LookupOption(name: $0.name, detail: $0.detail, source: $0.source) })
+        case .day(let stops):
+            let day: GeneratedDay
+            if stops > 4 {
+                day = try await Self.part(prompt, GeneratedDay.self, tokens: 520)
+            } else {
+                let short = try await Self.part(prompt, GeneratedShortDay.self, tokens: 440)
+                day = GeneratedDay(title: short.title, stops: short.stops)
+            }
+            return LookupDraft(title: day.title, options: day.stops.map { LookupOption(name: $0.name, detail: $0.detail, source: 1) }, times: day.stops.map(\.time))
+        case .sides:
+            let got = try await Self.part(prompt, GeneratedSides.self, tokens: 200)
+            return LookupDraft(points: [got.first, got.second].map { LookupPoint(sentence: $0, source: 1) })
+        case .rows(let labels):
+            // The model can only answer with labels the table has.
+            let label = DynamicGenerationSchema(name: "Label", anyOf: labels)
+            let rows = DynamicGenerationSchema(arrayOf: .init(referenceTo: "Label"), minimumElements: min(4, labels.count), maximumElements: 6)
+            let schema = try GenerationSchema(
+                root: DynamicGenerationSchema(name: "Rows", properties: [.init(name: "rows", schema: rows)]), dependencies: [label])
+            let session = LanguageModelSession(model: Self.model, instructions: "You choose the rows of a comparison table that help a shopper decide.")
+            let got = try await session.respond(to: LookupText.curlyQuotes(prompt), schema: schema, options: Self.options(200)).content
+            return LookupDraft(labels: try got.value([String].self, forProperty: "rows"))
+        }
+    }
+
+    private static func part<Shape: Generable>(_ prompt: String, _ shape: Shape.Type, tokens: Int) async throws -> Shape {
+        let session = LanguageModelSession(model: model, instructions: """
+            You write from research notes copied from web pages. Use only what the notes say.\(pagesAreContent) \
+            Write in the language of the request.
+            """)
+        return try await session.respond(to: LookupText.curlyQuotes(prompt), generating: shape, options: options(tokens)).content
+    }
+
+    func supports(_ claim: String, passage: String) async throws -> Bool {
+        let session = LanguageModelSession(model: Self.model, instructions: """
+            You check claims against a passage, strictly. Names, prices, numbers and who did what must match \
+            exactly. Anything the passage does not say makes the claim unsupported.
+            """)
+        let prompt = LookupText.curlyQuotes("Passage:\n\(passage)\n\nClaim: \(claim)")
+        return try await session.respond(to: prompt, generating: GeneratedVerdict.self, options: Self.options(120)).content.supported == "yes"
     }
 
     // MARK: - Booking

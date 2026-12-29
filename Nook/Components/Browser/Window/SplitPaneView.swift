@@ -75,6 +75,7 @@ final class SplitPaneView: NSView {
             .environmentObject(browserManager)
             .environmentObject(hoverManager), textCursor: true)
         let buttons = host(SplitPaneButtons(itemID: itemID))
+        let stop = host(SplitPaneStop(itemID: itemID).environment(browserManager.lookupManager))
         let inset = NookDesign.Spacing.md
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         NSLayoutConstraint.activate([
@@ -83,6 +84,8 @@ final class SplitPaneView: NSView {
             title.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -inset),
             buttons.topAnchor.constraint(equalTo: topAnchor, constant: inset),
             buttons.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset),
+            stop.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stop.centerXAnchor.constraint(equalTo: centerXAnchor),
         ])
         updateMask()
     }
@@ -134,6 +137,17 @@ private struct SplitPaneCover: View {
                 LookupProgressView(session: session)
             }
         }
+    }
+}
+
+/// Stop, while Look It Up is still adding to the pane's page.
+private struct SplitPaneStop: View {
+    let itemID: UUID
+
+    @Environment(TabsController.self) private var tabs
+
+    var body: some View {
+        if let session = tabs.session(for: itemID) { LookupStopButton(session: session) }
     }
 }
 

@@ -115,6 +115,23 @@ struct LookupTextCheck {
         // an element left open is read as text, as before
         precondition(LookupText.page(fromHTML: "<body><nav>Menu<p>Kept text</p>", baseURL: e).text == "Menu\nKept text")
         precondition(LookupText.page(fromHTML: "<title>Never closed", baseURL: e).title == nil)
+        // tables, the page's date and its pictures
+        let rich = LookupText.page(fromHTML: """
+            <head><meta property="og:site_name" content="Caf&eacute; Guide"><meta property="article:published_time" content="2026-01-05T10:00:00Z">
+            <script>{"dateModified": "2026-03-04T00:00:00Z", "datePublished": "2999-01-01"}</script></head>
+            <body><table><tr><th></th><th>One</th></tr><tr><td>Price</td><td>$5<br>each</td></tr></table><table><tr><td>alone</td></tr></table>
+            <img src="/logo.png"><h2>Robo <b>One</b></h2><img src="data:image/gif;base64,AA" data-src="/one.jpg" alt="A robot"><img src="/two.jpg"><img src="/dot.jpg" width="1"></body>
+            """, baseURL: e)
+        precondition(rich.site == "Caf\u{E9} Guide" && rich.date == "2026-03-04", "a day still to come is no date")
+        precondition(rich.tables == [[["", "One"], ["Price", "$5 each"]]])
+        precondition(rich.pictures.map(\.url.path) == ["/one.jpg", "/two.jpg"] && rich.pictures.map(\.heading) == ["Robo One", ""] && rich.pictures[0].alt == "A robot")
+        // visitors' comments are not the page's words
+        let talk = LookupText.page(fromHTML: "<p>6 Comments</p>" + String(repeating: "<p>The article says a thing or two.</p>", count: 60) + "<p>There are 170 comments on this post</p><p>The Eye was shut.</p>", baseURL: e).text
+        precondition(talk.hasPrefix("6 Comments") && talk.hasSuffix("a thing or two."))
+        // an accent straight after the quote, and headings that never close
+        precondition(LookupText.page(fromHTML: "<img src=\"\u{301}abc\"><img src=\"/ok.jpg\" alt=\"\u{301}\">", baseURL: e).pictures.contains { $0.url.path == "/ok.jpg" })
+        let tookOpen = seconds { _ = LookupText.page(fromHTML: String(repeating: "<h2>Never closed, on and on. ", count: 60_000), baseURL: e) }
+        precondition(tookOpen < 3, "headings left open took \(tookOpen) s")
         // elements are matched whatever their case or attributes
         precondition(LookupText.page(fromHTML: "<BODY><SCRIPT type=\"x\">no</SCRIPT><Nav class=\"a\">no</NAV>Yes<navigation>kept</navigation></BODY>", baseURL: e).text == "Yes kept")
     }

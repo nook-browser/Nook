@@ -110,6 +110,19 @@ extension PageSession {
         return LookupText.tidy(innerText: await answer(to: script, within: seconds) as? String ?? "")
     }
 
+    /// The page as drawn, for its tables, pictures and date.
+    public func readHTML(characters: Int, within seconds: Double = 3) async -> String {
+        await answer(to: "document.documentElement.outerHTML.slice(0, \(characters))", within: seconds) as? String ?? ""
+    }
+
+    /// Puts `record` as it stands in this open lookup page, keeping the scroll place and whatever
+    /// the person opened. False when the page is not there to take it.
+    public func showLookup(_ record: LookupRecord) async -> Bool {
+        guard let webView else { return false }
+        let arguments = ["id": record.id.uuidString, "html": LookupPageRenderer.body(record, live: true), "title": LookupPageRenderer.title(record)]
+        return (try? await webView.callAsyncJavaScript(LookupPageSync.script, arguments: arguments, in: nil, contentWorld: .defaultClient)) as? Bool == true
+    }
+
     // One line a result: address, title, snippet, tab-separated. The selectors are DuckDuckGo's.
     private static let searchRowsScript = """
         (() => {

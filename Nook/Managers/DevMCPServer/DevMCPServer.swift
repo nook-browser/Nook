@@ -798,7 +798,7 @@ final class DevMCPServer {
                             bm.tabs.item(item)?.url.flatMap { LookupStore.lookupID(ofPage: $0, in: bm.lookupManager.support) }
                         }
                     } else {
-                        id = bm.lookupManager.begin(request, accentHex: LookupRecord.defaultAccent)
+                        id = bm.lookupManager.begin(request)
                     }
                     // The call answers within the server's 30 s; a longer lookup is read back by id.
                     let deadline = ContinuousClock.now + .seconds(25)

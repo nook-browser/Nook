@@ -34,7 +34,7 @@ struct LookupPageCheck {
         let search = URL(string: "https://search.example/?q=x")!
 
         // MARK: done, explain
-        var record = LookupRecord(request: "why " + evil, searchURL: search, accentHex: "#aa3366")
+        var record = LookupRecord(request: "why " + evil, searchURL: search)
         record.outcome = .done
         record.sources = [
             source("https://example.com/a", title: evil, image: "photo1.jpg"),
@@ -50,9 +50,8 @@ struct LookupPageCheck {
         var html = LookupPageRenderer.html(record)
         precondition(!html.contains("<script") && !html.contains("onerror=1>") && html.contains("&lt;script&gt;"))
         precondition(html.contains("Content-Security-Policy") && html.contains("default-src 'none'") && !html.contains("script-src"))
-        precondition(html.contains("Pages Read") && html.contains("In a section.") && html.contains("From two."))
-        precondition(html.contains("--accent:#aa3366"))
-        precondition(attributes("href", in: html).allSatisfy { $0.hasPrefix("https://") || $0.hasPrefix("do/") }, "links are https or the page's own action")
+        precondition(html.contains(">Sources</h2>") && html.contains("In a section.") && html.contains("From two."))
+        precondition(attributes("href", in: html).allSatisfy { $0.hasPrefix("https://") || $0.hasPrefix("#source-") }, "links are https or a page in the list below")
         record.searchURL = URL(string: "http://searx.local:8080/search?q=x")
         precondition(!LookupPageRenderer.html(record).contains("searx.local"), "a finished answer offers no search link")
         record.searchURL = search
@@ -62,24 +61,7 @@ struct LookupPageCheck {
         precondition(!html.contains(String(repeating: "x", count: 201)), "a title is cut to 200 characters")
         precondition(!html.contains("Nothing came back") && !html.contains("What Each Page Says"))
         precondition(inert(html), "an image named as a data: address is refused like any other")
-        precondition(attributes("style", in: html).allSatisfy { $0.hasPrefix("--i:") && Int($0.dropFirst(4)) != nil }, "a style attribute holds a number Nook wrote")
-
-        // MARK: glyphs: one a label, the same every launch, and nothing of the label itself
-        precondition(LookupPageRenderer.glyph(for: "History") == "📜" && LookupPageRenderer.glyph(for: "Ticket Prices") == "🎟️")
-        precondition(LookupPageRenderer.glyph(for: "Zxqv") == "✨", "a label the table does not know still gets the same glyph each time")
-        // a glyph that passes judgment is for a label that does
-        for neutral in ["Café con leche", "iPhone 17 Pro", "Limited Edition", "Recording Studio"] {
-            precondition(!["👍", "👎", "⚠️", "🏆"].contains(LookupPageRenderer.glyph(for: neutral)), neutral)
-        }
-        precondition(LookupPageRenderer.glyph(for: "Pros") == "👍" && LookupPageRenderer.glyph(for: "Cons") == "👎")
-        precondition(LookupPageRenderer.glyph(for: evil).unicodeScalars.allSatisfy { !$0.isASCII }, "a label never reaches its tile")
-        let several = LookupPageRenderer.glyphs(for: ["History", "History", "Early History", evil, ""])
-        precondition(Set(several).count == several.count && several.joined().unicodeScalars.allSatisfy { !$0.isASCII }, "no glyph twice in a list")
-
-        // an accent that is not a color falls back
-        record.accentHex = "red;}</style><script>"
-        precondition(!LookupPageRenderer.html(record).contains("red;}"))
-        record.accentHex = "#aa3366"
+        precondition(attributes("style", in: html).allSatisfy { $0.hasPrefix("--n:") && Int($0.dropFirst(4)) != nil }, "a style attribute holds a number Nook wrote")
 
         // MARK: done, choose
         record.answer = LookupAnswer(title: "Soups", intro: "Three soups " + evil, options: [
@@ -87,10 +69,79 @@ struct LookupPageCheck {
             LookupOption(name: "Nowhere", detail: "Bad source.", source: 9),
         ])
         html = LookupPageRenderer.html(record)
-        precondition(html.contains("White Bean") && html.contains("Takes an hour.") && html.contains("Open on example.com"))
-        precondition(html.contains("Nowhere") && html.contains("Pages Read"))
-        precondition(!html.contains("<script") && attributes("href", in: html).allSatisfy { $0.hasPrefix("https://") || $0.hasPrefix("do/") })
+        precondition(html.contains("White Bean") && html.contains("Takes an hour.") && html.contains("href=\"#source-1\""))
+        precondition(html.contains("Nowhere") && !html.contains("#source-9") && html.contains(">Sources</h2>"))
+        precondition(!html.contains("<script") && attributes("href", in: html).allSatisfy { $0.hasPrefix("https://") || $0.hasPrefix("#source-") })
         precondition(attributes("src", in: html).allSatisfy { !$0.contains("/") && !$0.contains(":") } && inert(html))
+
+        // MARK: the layouts of 1.9
+        func ids(_ html: String) -> [String] { attributes("id", in: html) }
+        record.sources = [source("https://example.com/a", title: "First", image: "photo1.jpg"), source("https://www.example.org/b", title: "Second"), source("https://example.net/c", title: "Third")]
+        record.sources[0].site = "Example & Co: Tested for You"
+        record.sources[0].date = "2026-08-14"
+        record.startedAt = Date(timeIntervalSince1970: 1_798_459_200)
+        record.request = "how long is it"
+        record.answer = LookupAnswer(title: "How Long It Is", points: [
+            LookupPoint(sentence: "It costs $45.", source: 1, figure: "$45", quote: "The price is $45 " + evil), LookupPoint(sentence: "No figure.", source: 2),
+        ], layout: .quick, lead: LookupPoint(sentence: "It is 5 miles long.", source: 1, figure: "5 miles"))
+        html = LookupPageRenderer.html(record)
+        precondition(html.contains(">5 miles</h1>") && html.contains("class=\"big\"") && html.contains("It is 5 miles long.") && html.contains("<title>How Long It Is</title>"))
+        precondition(html.contains("<strong>$45</strong>") && html.contains("<summary>Example &amp; Co</summary>") && html.contains("<em>Aug 2026</em>") && inert(html))
+        precondition(html.contains("class=\"hero\" src=\"photo1.jpg\"") && Set(ids(html)).count == ids(html).count, "ids are the page's own and each is used once")
+
+        record.answer = LookupAnswer(title: "A or B", layout: .comparison, comparison: LookupComparison(
+            source: 1, first: .init(name: "A", heading: "A (2026)"), second: .init(name: "B " + evil, heading: "B"),
+            rows: [.init(label: "Battery", first: "18 hours", second: "24 hours"), .init(label: "Weight", first: "2.7 pounds", second: "3 pounds"),
+                   .init(label: "Storage", first: "512 GB", second: "1 TB"), .init(label: "Price", first: "$1,399", second: evil)]))
+        html = LookupPageRenderer.html(record)
+        precondition(attributes("style", in: html) == ["--n:75", "--n:100"], "bars only for the same unit of something more of which is more: \(attributes("style", in: html))")
+        precondition(html.contains("A (2026)") && html.contains("Example &amp; Co, August 2026") && html.contains("Prices as read on") && inert(html))
+        precondition(Set(ids(html)).count == ids(html).count)
+
+        record.answer = LookupAnswer(title: "2 Days", layout: .days, days: [
+            LookupDay(number: 1, title: "Old Town", stops: [.init(time: "9 AM", name: "Castle", detail: "Opens early " + evil), .init(name: "Bridge")]), LookupDay(number: 2, title: "Coast"),
+        ], planSource: 1)
+        html = LookupPageRenderer.html(record)
+        precondition(html.contains("Times and prices are from Example &amp; Co, updated August 2026.") && html.contains("Castle") && html.contains("Bridge") && inert(html))
+        precondition(html.contains("Coast") && !html.contains("aria-busy"), "a day without stops keeps its title, and a page on disk holds no empty shapes")
+        record.outcome = .running
+        var live = LookupPageRenderer.body(record, live: true)
+        precondition(live.contains("Coast") && live.contains("id=\"day-2-wait\"") && live.contains("aria-busy") && !LookupPageRenderer.html(record).contains("aria-busy"))
+        // the plan's days show by title before any is written, in an open tab only
+        let planned = record.answer
+        record.answer!.days = [LookupDay(number: 1, title: "Old Town")]
+        live = LookupPageRenderer.body(record, live: true)
+        precondition(live.contains("Old Town") && live.contains("day-1-wait") && !live.contains("Search the Web Instead") && LookupPageRenderer.title(record) == "2 Days")
+        precondition(LookupPageRenderer.html(record).contains("Search the Web Instead"))
+        record.answer = planned
+        // stopped partway: what was written stays, and nothing waits
+        record.outcome = .stopped
+        precondition(LookupPageRenderer.html(record).contains("Castle") && !LookupPageRenderer.body(record, live: true).contains("aria-busy"))
+        record.outcome = .done
+
+        record.answer = LookupAnswer(title: "Best Things", options: [
+            LookupOption(name: "Alpha " + evil, detail: "Good.", source: 1, price: "$20", tops: [1, 2]), LookupOption(name: "Beta", detail: "", source: 2, award: "Best budget", awardSource: 1),
+            LookupOption(name: "Gamma", detail: "Fine.", source: 3, tops: [3], imageFile: "item1.jpg"),
+        ], layout: .picks)
+        html = LookupPageRenderer.html(record)
+        precondition(html.contains("Two of the three pages name the <b>Alpha") && html.contains("Best overall on 2 of 3 pages") && html.contains("Best budget, Example &amp; Co"))
+        precondition(html.contains("Best overall, example.net") && html.contains("src=\"item1.jpg\"") && !html.contains("photo1.jpg") && html.contains("Prices as read on December") && inert(html))
+        precondition(Set(ids(html)).count == ids(html).count && ids(html).allSatisfy { $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" } }, "\(ids(html))")
+        // one page's top pick is that page's, with no count over the list
+        record.answer!.options[0].tops = [2]
+        precondition(LookupPageRenderer.html(record).contains("Best overall, example.org") && !LookupPageRenderer.html(record).contains("pages name"))
+        record.outcome = .running
+        live = LookupPageRenderer.body(record, live: true)
+        precondition(live.contains("id=\"wait-1\"") && !LookupPageRenderer.html(record).contains("wait-1"))
+
+        // a record saved before 1.9 still opens, extra keys and all
+        let old = """
+            {"id":"\(UUID().uuidString)","request":"old one","startedAt":780000000,"outcome":"done","seconds":9,"accentHex":"#aa3366","sources":[{"hit":{"url":"https://example.com/a","title":"First","snippet":"s"},"search":0,"title":"First","text":"t","wasRead":true,"usedReaderPage":false,"notes":"","name":"","about":"","times":[],"imageFile":"photo1.jpg"}],"answer":{"title":"Old Title","points":[{"label":"History","sentence":"Opened in 1956.","source":1}],"sections":[],"intro":"","options":[]}}
+            """
+        let opened = try! JSONDecoder().decode(LookupRecord.self, from: Data(old.utf8))
+        html = LookupPageRenderer.html(opened)
+        precondition(html.contains("Old Title") && html.contains("<b>History</b>") && html.contains("Opened in 1956.") && html.contains("photo1.jpg"))
+        record.request = "why " + evil
 
         // MARK: nothing found, and failed with nothing to show
         record.answer = nil
@@ -105,7 +156,7 @@ struct LookupPageCheck {
         record.outcome = .failed
         record.sources = [source("https://example.com/a", title: "Found", notes: ""), source("https://example.com/b", title: "Also Found", notes: "NONE")]
         html = LookupPageRenderer.html(record)
-        precondition(html.contains("Nothing came back for this.") && html.contains("Pages Read") && html.contains("Also Found"))
+        precondition(html.contains("Nothing came back for this.") && html.contains(">Sources</h2>") && html.contains("Also Found"))
         precondition(attributes("href", in: html).contains("https://example.com/a") && html.contains("Search the Web Instead"))
         record.sources = []
         // the person's own search engine may be plain http (a local one); nothing else may
@@ -129,7 +180,7 @@ struct LookupPageCheck {
             record.outcome = outcome
             html = LookupPageRenderer.html(record)
             precondition(html.contains("why &lt;script&gt;") && html.contains("Search the Web Instead"))
-            precondition(!html.contains("Pages Read") && !html.contains("Nothing came back") && !html.contains("Built in 1956") && inert(html))
+            precondition(!html.contains(">Sources</h2>") && !html.contains("Nothing came back") && !html.contains("Built in 1956") && inert(html))
         }
 
         // MARK: a booking: each place's page, the times read off it, and its own address opened on the party and day
@@ -156,7 +207,7 @@ struct LookupPageCheck {
         precondition(html.contains("Lilia has no 7:00 PM. Open times: 5:00 PM, 9:15 PM.") && html.contains("has 7:00 PM.") && html.contains("Kings Co Imperial &lt;script&gt;"))
         precondition(html.contains("href=\"https://resy.com/cities/new-york-ny/venues/lilia?seats=2&amp;date=2026-11-16\"") && html.contains("Open on resy.com"))
         precondition(html.contains("llama inn") && html.contains("This site would not load in the background."))
-        precondition(html.contains("Llama Inn Blog") && html.contains("Peruvian cooking.") && html.contains("Open on llama.example") && html.contains("Pages Read"))
+        precondition(html.contains("Llama Inn Blog") && html.contains("Peruvian cooking.") && html.contains("Open on llama.example") && html.contains(">Sources</h2>"))
         precondition(inert(html) && attributes("src", in: html) == ["shot1.jpg"])
         precondition(attributes("href", in: html).allSatisfy { $0.hasPrefix("https://") || $0.hasPrefix("#do/") })
         precondition(!html.contains("Nothing came back"), "a booking page with no written answer is still a page")

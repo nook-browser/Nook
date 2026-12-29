@@ -8,8 +8,8 @@
 //  person stops it.
 //
 //    L=Packages/NookWeb/Sources/NookWeb/Lookup; M=Nook/Managers/LookupManager
-//    swiftc $L/LookupModels.swift $L/LookupText.swift $L/LookupSearch.swift $L/LookupVerify.swift $L/LookupTimes.swift \
-//           $L/BookingSites.swift $L/LookupPageRenderer.swift $L/LookupStore.swift $M/LookupModel.swift $M/LookupPipeline.swift \
+//    swiftc $L/LookupModels.swift $L/LookupText.swift $L/LookupSearch.swift $L/LookupVerify.swift $L/LookupTimes.swift $L/LookupEvidence.swift \
+//           $L/BookingSites.swift $L/LookupPageRenderer.swift $L/LookupStore.swift $M/LookupModel.swift $M/LookupWriter.swift $M/LookupPipeline.swift \
 //           scripts/tests/LookupPipelineCheck.swift -o /tmp/lookup-pipeline && /tmp/lookup-pipeline
 //
 
@@ -43,7 +43,41 @@ final class StubModel: LookupModel, @unchecked Sendable {
     var noteTitles: [String] = []
     var notesFail = false
     var answerKinds: [LookupKind] = []
-    var answerInputs: [(notes: [String], fromPages: Bool)] = []
+    var answerInputs: [[String]] = []
+    /// What each part of a page is answered with, by the part's name; one left out is refused.
+    var drafts: [String: LookupDraft] = [
+        "lead": LookupDraft(title: "Opened in 1956", points: [LookupPoint(sentence: "Opened in 1956.", source: 1)]),
+        "facts": LookupDraft(points: [LookupPoint(sentence: "It closed in 1987.", source: 1), LookupPoint(sentence: "It is still going today.", source: 1)]),
+        "top": LookupDraft(title: "x"),
+        "picks": LookupDraft(options: [LookupOption(name: "Alpha", detail: "Opened in 1956.", source: 1)]),
+    ]
+    var prompts: [String] = []
+    /// Claims the judge turns down when they hold one of these words.
+    var doubted: [String] = []
+    var judged: [String] = []
+    var onWrite: (String) async -> Void = { _ in }
+
+    func write(_ part: LookupPart, _ prompt: String) async throws -> LookupDraft {
+        let name = switch part {
+        case .lead: "lead"
+        case .facts: "facts"
+        case .top: "top"
+        case .picks: "picks"
+        case .day: "day"
+        case .sides: "sides"
+        case .rows: "rows"
+        }
+        calls.append(name)
+        prompts.append(prompt)
+        await onWrite(name)
+        guard let draft = drafts[name] else { throw Refused() }
+        return draft
+    }
+
+    func supports(_ claim: String, passage: String) async throws -> Bool {
+        judged.append(claim)
+        return !doubted.contains { claim.contains($0) }
+    }
     var timeline = Timeline()
 
     func plan(for request: String) async throws -> LookupPlan {
@@ -63,18 +97,18 @@ final class StubModel: LookupModel, @unchecked Sendable {
         return title == "Silent" ? "NONE" : "- Opened in 1956 says \(title)"
     }
 
-    func answer(request: String, kind: LookupKind, notes: [String], fromPages: Bool, smaller: Bool) async throws -> LookupAnswer {
+    func answer(request: String, kind: LookupKind, notes: [String], smaller: Bool) async throws -> LookupAnswer {
         calls.append(smaller ? "answer-smaller" : "answer")
         answerKinds.append(kind)
-        answerInputs.append((notes, fromPages))
+        answerInputs.append(notes)
         if answerFailures > 0 {
             answerFailures -= 1
             throw answerError
         }
         let points = [LookupPoint(label: "When", sentence: "Opened in 1956.", source: 1), LookupPoint(label: "Made Up", sentence: "Closed in 1987.", source: 1)]
         return kind == .explain
-            ? LookupAnswer(title: "The Answer", points: points)
-            : LookupAnswer(title: "The Options", intro: "Two.", options: [LookupOption(name: "One", detail: "Opened in 1956.", source: 1)])
+            ? LookupAnswer(title: "Opened in 1956", points: points)
+            : LookupAnswer(title: "The Options", intro: "Two.", options: [LookupOption(name: "Alpha", detail: "Opened in 1956.", source: 1)])
     }
 
     var bookingReply: BookingDetails?
@@ -96,7 +130,7 @@ final class StubModel: LookupModel, @unchecked Sendable {
 @MainActor
 final class StubReader: LookupReading {
     var hits: [String: [LookupHit]] = [:]
-    var fetched: [URL: (title: String?, image: URL?, text: String)] = [:]
+    var fetched: [URL: LookupPageContent] = [:]
     var pages: [URL: LookupReadPage] = [:]
     var files: [URL: Data] = [:]
     var log: [String] = []
@@ -114,7 +148,7 @@ final class StubReader: LookupReading {
         return hits[query] ?? []
     }
 
-    func fetch(_ url: URL) async -> (title: String?, image: URL?, text: String)? {
+    func fetch(_ url: URL) async -> LookupPageContent? {
         log.append("fetch \(url.host ?? "")")
         try? await Task.sleep(for: fetchDelay)
         timeline.add("fetched \(url.host ?? "")")
@@ -148,15 +182,20 @@ struct LookupPipelineCheck {
         let support = FileManager.default.temporaryDirectory.appendingPathComponent("lookup-pipeline-\(UUID().uuidString)").standardizedFileURL
         defer { try? FileManager.default.removeItem(at: support) }
         func hit(_ host: String, _ title: String) -> LookupHit { LookupHit(url: URL(string: "https://\(host)/p")!, title: title, snippet: "Snippet of \(title).") }
-        let long = String(repeating: "Opened in 1956 and still going. ", count: 40)
+        let long = String(repeating: "Alpha opened in 1956 and is still going today. ", count: 40)
         func url(_ host: String) -> URL { URL(string: "https://\(host)/p")! }
+        func content(_ title: String?, _ image: URL?, _ text: String) -> LookupPageContent { LookupPageContent(title: title, image: image, text: text) }
+        func reading(_ pages: [String]) -> LookupStage {
+            let titles = ["a.com": "Alpha", "b.com": "Beta", "c.com": "Gamma", "e.com": "Echo"]
+            return .reading(pages.map { LookupReadingPage(url: url($0), title: titles[$0]!, host: $0) })
+        }
 
         func world() -> (StubModel, StubReader) {
             let reader = StubReader()
             // A short request is its own search, whatever the model planned.
             reader.hits["when did it open"] = [hit("a.com", "Alpha"), hit("b.com", "Beta"), hit("c.com", "Gamma"), hit("d.com", "Delta")]
-            reader.fetched[url("a.com")] = ("Alpha Page", URL(string: "https://a.com/photo.jpg"), long)
-            reader.fetched[url("b.com")] = ("Beta", URL(string: "https://b.com/huge.png"), "thin")
+            reader.fetched[url("a.com")] = content("Alpha Page", URL(string: "https://a.com/photo.jpg"), long)
+            reader.fetched[url("b.com")] = content("Beta", URL(string: "https://b.com/huge.png"), "thin")
             reader.pages[url("b.com")] = LookupReadPage(title: "Beta Page", text: long)
             reader.files[URL(string: "https://a.com/photo.jpg")!] = Data(repeating: 1, count: 10)
             reader.files[URL(string: "https://b.com/huge.png")!] = Data(repeating: 1, count: 3_000_001)
@@ -184,9 +223,9 @@ struct LookupPipelineCheck {
         var record = await LookupPipeline(model: model, reader: reader, support: support, notesTogether: false).run(first) { seen.append($0) }
         precondition(placeholder == .running, "the placeholder is on disk before the first search")
         precondition(record.id == first.id && record.outcome == .done && record.seconds >= 0)
-        precondition(seen == [.searching, .reading(hosts: ["a.com", "b.com", "c.com"]), .writing])
+        precondition(seen == [.searching, reading(["a.com", "b.com", "c.com"]), .writing])
         precondition(LookupStore.record(for: record.id, in: support) == record)
-        precondition((try? String(contentsOf: LookupStore.pageURL(for: record.id, in: support), encoding: .utf8))?.contains("The Answer") == true)
+        precondition((try? String(contentsOf: LookupStore.pageURL(for: record.id, in: support), encoding: .utf8))?.contains("Opened in 1956") == true)
         precondition(record.plan == LookupPlan(searches: ["when did it open"], kind: .explain))
         // budget: three pages, never the fourth; forty characters of each
         precondition(record.sources.count == 3 && !reader.log.contains("fetch d.com"))
@@ -197,7 +236,7 @@ struct LookupPipelineCheck {
         precondition(record.sources[1].wasRead && record.sources[1].usedReaderPage && record.sources[1].title == "Beta Page")
         precondition(!record.sources[2].wasRead && record.sources[2].text.contains("Snippet of Gamma") && record.sources[2].title == "Gamma")
         // the unsupported figure went, the supported one stayed
-        precondition(record.answer?.points.map(\.sentence) == ["Opened in 1956."])
+        precondition(record.answer?.lead?.sentence == "Opened in 1956." && record.answer?.points.isEmpty == true && record.answer?.layout == .quick)
         // one photo saved, the oversized one refused
         precondition(record.sources[0].imageFile == "photo1.jpg" && record.sources[1].imageFile == nil)
         precondition(FileManager.default.fileExists(atPath: LookupStore.folder(for: record.id, in: support).appendingPathComponent("photo1.jpg").path))
@@ -211,7 +250,7 @@ struct LookupPipelineCheck {
         var order = model.timeline
         precondition(order.index("fetched a.com") < order.index("planned"), "the plan call does not hold the reading: \(order.all)")
         precondition(reader.log.filter { $0.hasPrefix("search ") } == ["search when did it open"] && record.outcome == .done)
-        precondition(stages == [.searching, .reading(hosts: ["a.com", "b.com", "c.com"]), .writing])
+        precondition(stages == [.searching, reading(["a.com", "b.com", "c.com"]), .writing])
         // a reader page is the costly kind of reading: it waits for the plan
         precondition(order.index("page b.com") > order.index("planned") && record.sources[1].usedReaderPage)
 
@@ -219,10 +258,10 @@ struct LookupPipelineCheck {
         (model, reader) = world()
         model.plan = LookupPlan(searches: ["q"], kind: .act)
         reader.hits["q"] = [hit("e.com", "Echo")]
-        reader.fetched[url("e.com")] = ("Echo Page", nil, long)
+        reader.fetched[url("e.com")] = content("Echo Page", nil, long)
         record = await run(model, reader, stages: &stages)
         precondition(reader.log.filter { $0.hasPrefix("search ") } == ["search when did it open", "search q"])
-        precondition(record.sources.map { $0.hit.url.host } == ["e.com"] && record.outcome == .done && stages[1] == .reading(hosts: ["e.com"]))
+        precondition(record.sources.map { $0.hit.url.host } == ["e.com"] && record.outcome == .done && stages[1] == reading(["e.com"]))
 
         // an act plan whose search is the request takes the early one: one search, each page fetched once
         (model, reader) = world()
@@ -239,58 +278,124 @@ struct LookupPipelineCheck {
         record = await run(model, reader, request: "the first, or the second", stages: &stages)
         precondition(model.timeline.all.first == "planned" && reader.log.filter { $0.hasPrefix("search ") } == ["search first", "search second"])
 
-        // MARK: one answer call from the pages themselves, where the model has room for them
+        // MARK: written from the pages themselves, where the model has room for them
         (model, reader) = world()
         model.budget = LookupBudget(pageCharacters: 40, pages: 3, answerCharacters: 90)
-        record = await run(model, reader, stages: &stages)
-        precondition(model.calls == ["plan", "answer"] && record.outcome == .done && record.sources.allSatisfy { $0.notes.isEmpty }, "\(model.calls)")
-        precondition(stages == [.searching, .reading(hosts: ["a.com", "b.com", "c.com"]), .writing])
-        precondition(model.answerInputs.count == 1 && model.answerInputs[0].fromPages)
-        // every page found is given, the unread one as its snippet, and they share the budget
-        var given = model.answerInputs[0].notes
-        precondition(given.count == 3 && given[0].hasPrefix("Alpha Page (a.com):\n") && given[1].hasPrefix("Beta Page (b.com):\n") && given[2].contains("Snippet of Gamma"))
-        precondition(given.map { $0.split(separator: "\n", maxSplits: 1).last?.count ?? 0 } == [33, 33, 24], "\(given)")
-        precondition(record.answer?.points.map(\.sentence) == ["Opened in 1956."], "the answer is verified against the pages")
+        var parts: [LookupRecord] = [], saved: [LookupRecord?] = []
+        var direct = LookupPipeline(model: model, reader: reader, support: support, notesTogether: false)
+        direct.onPart = { part in
+            parts.append(part)
+            saved.append(LookupStore.record(for: part.id, in: support))
+        }
+        record = await direct.run(LookupRecord(request: "when did it open")) { _ in }
+        precondition(model.calls == ["plan", "lead", "facts"] && record.outcome == .done && record.sources.allSatisfy { $0.notes.isEmpty }, "\(model.calls)")
+        // the pages that were read share the budget; the unread one is not written from
+        precondition(model.prompts[0].contains("Alpha Page (a.com)") && model.prompts[0].contains("<note 2>") && !model.prompts[0].contains("Snippet of Gamma"))
+        precondition(model.prompts[1].contains("- Opened in 1956."), "the second call is told what the page already says")
+        // a figure no page has goes; the page grows a part at a time and is on disk each time
+        precondition(record.answer?.lead?.sentence == "Opened in 1956." && record.answer?.points.map(\.sentence) == ["It is still going today."])
+        precondition(record.answer?.lead?.quote == "Alpha opened in 1956 and is still going today." && record.answer?.title == "Opened in 1956")
+        precondition(parts.map { $0.answer?.points.count } == [0, 1] && parts.allSatisfy { $0.outcome == .running } && saved.map { $0?.answer } == parts.map(\.answer))
 
-        // the one call fails: notes on each page and the answer from them, as where there is no room
+        // the judge turns a claim down: a fact goes, a lead gives way to the page's own sentence
         (model, reader) = world()
         model.budget = LookupBudget(pageCharacters: 40, pages: 3, answerCharacters: 90)
-        model.answerFailures = 1
-        model.answerError = ModelSaid.refusal("no")
+        model.doubted = ["still going today."]
         record = await run(model, reader, stages: &stages)
-        precondition(model.calls == ["plan", "answer", "notes", "notes", "answer"] && record.outcome == .done, "\(model.calls)")
-        precondition(model.answerInputs.map(\.fromPages) == [true, false] && record.sources[0].notes.contains("1956"))
-        precondition(stages == [.searching, .reading(hosts: ["a.com", "b.com", "c.com"]), .writing], "the cover never steps back")
+        precondition(record.answer?.points.isEmpty == true && record.answer?.lead != nil && model.judged.count == 2)
+        model.doubted = ["still going."]
+        model.drafts["lead"] = LookupDraft(points: [LookupPoint(sentence: "Alpha opened in 1956, still going.", source: 1)])
+        record = await run(model, reader, stages: &stages)
+        precondition(record.answer?.lead?.sentence == "Alpha opened in 1956 and is still going today.")
+
+        // no part stands: notes on each page and the answer from them, as where there is no room
+        (model, reader) = world()
+        model.budget = LookupBudget(pageCharacters: 40, pages: 3, answerCharacters: 90)
+        model.drafts = [:]
+        record = await run(model, reader, stages: &stages)
+        precondition(model.calls == ["plan", "lead", "facts", "notes", "notes", "answer"] && record.outcome == .done, "\(model.calls)")
+        precondition(record.sources[0].notes.contains("1956") && record.answer?.lead?.sentence == "Opened in 1956.")
+        precondition(stages == [.searching, reading(["a.com", "b.com", "c.com"]), .writing], "the cover never steps back")
+
+        // stopped partway: what was checked by then is the page
+        (model, reader) = world()
+        model.budget = LookupBudget(pageCharacters: 40, pages: 3, answerCharacters: 90)
+        let halfway = LookupPipeline(model: model, reader: reader, support: support, notesTogether: false)
+        var half: Task<LookupRecord, Never>?
+        model.onWrite = { if $0 == "facts" { half?.cancel() } }
+        half = Task { @MainActor in await halfway.run(LookupRecord(request: "when did it open")) { _ in } }
+        record = await half!.value
+        precondition(record.outcome == .stopped && record.answer?.lead?.sentence == "Opened in 1956." && record.answer?.points.isEmpty == true)
+        precondition(LookupStore.record(for: record.id, in: support) == record)
+
+        // MARK: a comparison is one page's own table; the model picks rows and says who each suits
+        (model, reader) = world()
+        reader.hits["alpha vs beta"] = reader.hits["when did it open"]
+        reader.fetched[url("a.com")] = LookupPageContent(title: "Alpha Page", text: "Alpha is light and quiet for travel.\nBeta is fast and loud for work.\n" + long, tables: [[
+            ["", "Alpha", "Beta"], ["Weight", "2 pounds", "3 pounds"], ["Ports", "1", "4"], ["Fan", "No", "Yes"], ["Screen", "60 Hz", "120 Hz"],
+        ]])
+        model.budget = LookupBudget(pageCharacters: 40, pages: 3, answerCharacters: 90)
+        model.drafts["rows"] = LookupDraft(labels: ["Weight", "Ports", "Screen", "Invented"])
+        model.drafts["sides"] = LookupDraft(points: [LookupPoint(sentence: "Alpha is light and quiet for travel.", source: 1), LookupPoint(sentence: "Beta costs $900.", source: 1)])
+        record = await run(model, reader, request: "alpha vs beta", stages: &stages)
+        precondition(record.answer?.layout == .comparison && record.answer?.comparison?.rows.map(\.label) == ["Weight", "Ports", "Screen"] && record.answer?.title == "Alpha or Beta")
+        precondition(record.answer?.comparison?.first.detail == "Alpha is light and quiet for travel." && record.answer?.comparison?.second.detail.isEmpty == true)
+        // one photo of both is a picture of neither; a photo of each is shown
+        reader.fetched[url("a.com")]!.pictures = [LookupPicture(url: url("both.com"), alt: "Alpha and Beta")]
+        reader.log = []
+        _ = await run(model, reader, request: "alpha vs beta", stages: &stages)
+        precondition(!reader.log.contains("data \(url("both.com").lastPathComponent)"), "\(reader.log)")
+        reader.fetched[url("a.com")]!.pictures = [LookupPicture(url: URL(string: "https://a.com/one.png")!, alt: "Alpha"), LookupPicture(url: URL(string: "https://a.com/two.png")!, alt: "Beta")]
+        _ = await run(model, reader, request: "alpha vs beta", stages: &stages)
+        precondition(reader.log.contains("data one.png") && reader.log.contains("data two.png"))
+        // no table: a quick answer
+        reader.fetched[url("a.com")]!.tables = []
+        record = await run(model, reader, request: "alpha vs beta", stages: &stages)
+        precondition(record.answer?.layout == .quick && record.answer?.comparison == nil)
+
+        // MARK: a plan is one page's own days; a day the model turns down shows the page's headings
+        (model, reader) = world()
+        let walk = String(repeating: "Walk along the river and look around. ", count: 14)
+        reader.hits["2 days in alpha"] = reader.hits["when did it open"]
+        reader.fetched[url("a.com")] = content("2 Days in Alpha", nil, "Day 1: Old Town\nCastle\nThe castle opens at 9 AM.\n\(walk)\nDay 2: The Coast\nLighthouse\n\(walk)")
+        model.budget = LookupBudget(pageCharacters: 40, pages: 3, answerCharacters: 90)
+        record = await run(model, reader, request: "2 days in alpha", stages: &stages)
+        precondition(record.answer?.layout == .days && record.answer?.title == "2 Days in Alpha" && record.answer?.planSource == 1)
+        precondition(record.answer?.days.map(\.title) == ["Old Town", "The Coast"] && record.answer?.days.map { $0.stops.map(\.name) } == [["Castle"], ["Lighthouse"]])
+        model.drafts["day"] = LookupDraft(options: [LookupOption(name: "Castle", detail: "The castle opens at 9 AM.", source: 1), LookupOption(name: "Casino", detail: "Bet.", source: 1)], times: ["9 AM", "8 PM"])
+        record = await run(model, reader, request: "2 days in alpha", stages: &stages)
+        precondition(record.answer?.days[0].stops == [.init(time: "9 AM", name: "Castle", detail: "The castle opens at 9 AM.")], "a stop the page does not name is dropped")
 
         // four pages read by fetch fill the one call: the thin ones get no reader page
         (model, reader) = world()
         model.budget = LookupBudget(pageCharacters: 40, pages: 6, answerCharacters: 160)
         reader.hits["when did it open"]! += [hit("e.com", "Echo"), hit("f.com", "Foxtrot")]
-        for host in ["c.com", "d.com", "e.com"] { reader.fetched[url(host)] = ("\(host) Page", nil, long) }
+        for host in ["c.com", "d.com", "e.com"] { reader.fetched[url(host)] = content("\(host) Page", nil, long) }
         record = await run(model, reader, stages: &stages)
         precondition(!reader.log.contains { $0.hasPrefix("page ") }, "\(reader.log)")
         // and are left off the page: nobody tried them, so they are not listed as pages that would not load
         precondition(record.sources.map { $0.hit.url.host } == ["a.com", "c.com", "d.com", "e.com"] && record.sources.allSatisfy(\.wasRead) && record.outcome == .done,
                      "\(record.sources.map { ($0.hit.url.host ?? "", $0.wasRead) })")
-        given = model.answerInputs[0].notes
-        precondition(given.count == 4 && !given.contains { $0.contains("Snippet of") })
+        precondition(model.prompts[0].contains("<note 4>") && !model.prompts[0].contains("Snippet of"))
         let filledPage = (try? String(contentsOf: LookupStore.pageURL(for: record.id, in: support), encoding: .utf8)) ?? ""
         precondition(!filledPage.isEmpty && !filledPage.contains("would not load"))
         // three are not enough: the thin pages are read in reader pages first
         (model, reader) = world()
         model.budget = LookupBudget(pageCharacters: 40, pages: 6, answerCharacters: 120)
-        for host in ["c.com", "d.com"] { reader.fetched[url(host)] = ("\(host) Page", nil, long) }
+        for host in ["c.com", "d.com"] { reader.fetched[url(host)] = content("\(host) Page", nil, long) }
         record = await run(model, reader, stages: &stages)
-        precondition(reader.log.contains("page b.com") && record.sources[1].usedReaderPage && model.calls == ["plan", "answer"])
+        precondition(reader.log.contains("page b.com") && record.sources[1].usedReaderPage && model.calls == ["plan", "lead", "facts"])
 
-        // no page could be read: the snippets are the notes, as before, and nothing is called pages
+        // no page could be read: the snippets are written from, and what is written is checked against them
         (model, reader) = world()
         model.budget = LookupBudget(pageCharacters: 40, pages: 3, answerCharacters: 90)
         reader.fetched = [:]
         reader.pages = [:]
-        record = await run(model, reader, stages: &stages)
-        precondition(model.calls == ["plan", "answer"] && model.answerInputs.map(\.fromPages) == [false], "\(model.calls)")
-        precondition(record.sources.allSatisfy { !$0.wasRead && $0.notes.hasPrefix("Snippet of") } && stages.last == .writing)
+        model.drafts["lead"] = LookupDraft(points: [LookupPoint(sentence: "Alpha is a snippet.", source: 1)])
+        reader.hits["what is alpha"] = reader.hits["when did it open"]
+        record = await run(model, reader, request: "what is alpha", stages: &stages)
+        precondition(model.prompts[0].contains("Snippet of Gamma") && record.answer?.lead?.sentence == "Alpha is a snippet." && record.answer?.points.isEmpty == true)
+        precondition(record.sources.allSatisfy { !$0.wasRead } && stages.last == .writing)
 
         // MARK: where the answer is written from notes, they start while reader pages still load
         (model, reader) = world()
@@ -322,7 +427,7 @@ struct LookupPipelineCheck {
 
         // MARK: an answer left with nothing after verification
         (model, reader) = world()
-        reader.fetched[url("a.com")] = ("Silent", nil, String(repeating: "Nothing with a year in it. ", count: 40))
+        reader.fetched[url("a.com")] = content("Silent", nil, String(repeating: "Nothing with a year in it. ", count: 40))
         reader.pages[url("b.com")] = nil
         record = await run(model, reader, stages: &stages)
         precondition(record.outcome == .failed, "every point needed 1956 and no page had it")
@@ -359,13 +464,13 @@ struct LookupPipelineCheck {
 
         // MARK: a 50,000 character title, and a request as long
         (model, reader) = world()
-        reader.fetched[url("a.com")] = (String(repeating: "T", count: 50_000), nil, long)
+        reader.fetched[url("a.com")] = content(String(repeating: "T", count: 50_000), nil, long)
         record = await run(model, reader, stages: &stages)
         precondition(record.sources[0].title.count == 200 && model.noteTitles.allSatisfy { $0.count <= 200 })
         record = await run(model, reader, request: "  when did it open " + String(repeating: "x", count: 5_000), stages: &stages)
         precondition(record.request.count == 500 && record.request.hasPrefix("when"), "the request is cut once, where the lookup starts")
         (model, reader) = world()
-        reader.fetched[url("a.com")] = (String(repeating: "T", count: 50_000), nil, long)
+        reader.fetched[url("a.com")] = content(String(repeating: "T", count: 50_000), nil, long)
         record = await run(model, reader, stages: &stages)
 
         // MARK: what a record keeps of each page is what the model was given
@@ -374,19 +479,19 @@ struct LookupPipelineCheck {
         // MARK: every notes call fails: the pages found are still listed
         (model, reader) = world()
         model.notesFail = true
-        reader.fetched[url("b.com")] = ("Beta Page", nil, long)
-        reader.fetched[url("c.com")] = ("Gamma Page", nil, long)
+        reader.fetched[url("b.com")] = content("Beta Page", nil, long)
+        reader.fetched[url("c.com")] = content("Gamma Page", nil, long)
         var logged: [String] = []
         record = await LookupPipeline(model: model, reader: reader, support: support, notesTogether: false, log: { logged.append($0) })
             .run(LookupRecord(request: "when did it open")) { _ in }
         precondition(record.outcome == .failed && !model.calls.contains("answer"))
         let failedPage = (try? String(contentsOf: LookupStore.pageURL(for: record.id, in: support), encoding: .utf8)) ?? ""
-        precondition(failedPage.contains("Nothing came back for this.") && failedPage.contains("Pages Read") && failedPage.contains("Gamma Page"))
+        precondition(failedPage.contains("Nothing came back for this.") && failedPage.contains("Sources") && failedPage.contains("Gamma Page"))
         precondition(logged.contains { $0.contains("notes") }, "a failed model call is logged: \(logged)")
 
         // MARK: a photo that never arrives does not hold the page
         (model, reader) = world()
-        reader.fetched[url("b.com")] = ("Beta Page", URL(string: "https://b.com/slow.png"), long)
+        reader.fetched[url("b.com")] = content("Beta Page", URL(string: "https://b.com/slow.png"), long)
         reader.hanging = [URL(string: "https://b.com/slow.png")!]
         let waited = Date()
         record = await LookupPipeline(model: model, reader: reader, support: support, notesTogether: false, imageWait: .milliseconds(300))
@@ -407,7 +512,7 @@ struct LookupPipelineCheck {
         reader.hits["llama resy"] = [LookupHit(url: resy("lilia"), title: "Book Lilia", snippet: ""), hit("more.example", "More")]
         reader.pages[set("lilia")] = LookupReadPage(title: "Book Your Lilia Reservation", text: "Rated 4.7. " + long, labels: ["button 2 Guests", "button 5:00 PM Bar", "button 9:15 PM Bar"],
                                                     heading: "Lilia", shot: Data(repeating: 7, count: 20))
-        reader.fetched[URL(string: "https://llama.example/p")!] = ("Llama Inn", nil, "Rated 4.7. " + long)
+        reader.fetched[URL(string: "https://llama.example/p")!] = content("Llama Inn", nil, "Rated 4.7. " + long)
         record = await LookupPipeline(model: model, reader: reader, support: support, notesTogether: false, today: sunday)
             .run(LookupRecord(request: "table for 2 tomorrow at 7pm at lilia, kings co imperial or llama inn")) { _ in }
         precondition(record.outcome == .done && record.answer == nil)

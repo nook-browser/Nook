@@ -21,8 +21,14 @@ final class LookupManager {
 
     /// The stage of each lookup in flight, by lookup id. The tab's cover reads it.
     private(set) var stages: [UUID: LookupStage] = [:]
-    /// The sites a lookup in flight is reading, kept once reading has begun.
-    private(set) var hosts: [UUID: [String]] = [:]
+    /// The pages a lookup in flight is reading, kept once reading has begun.
+    private(set) var reading: [UUID: [LookupReadingPage]] = [:]
+    /// Lookups whose tab already shows what was written so far: no cover, the rest fills in.
+    private(set) var filling: Set<UUID> = []
+
+    /// The newest record waiting to be put in its tab, and the task doing so.
+    @ObservationIgnored private var newest: [UUID: LookupRecord] = [:]
+    @ObservationIgnored private var showing: [UUID: Task<Void, Never>] = [:]
 
     @ObservationIgnored private var tasks: [UUID: Task<LookupRecord, Never>] = [:]
     /// The request behind each lookup asked about, nil for one whose record could not be read.
@@ -74,31 +80,62 @@ final class LookupManager {
     /// Starts a lookup and returns its id at once. Its record and page are on disk from the
     /// start and are rewritten when it ends.
     @discardableResult
-    func begin(_ request: String, accentHex: String, id: UUID = UUID()) -> UUID {
-        let record = LookupRecord(id: id, request: request, searchURL: searchURL(for: request), accentHex: accentHex)
+    func begin(_ request: String, id: UUID = UUID()) -> UUID {
+        let record = LookupRecord(id: id, request: request, searchURL: searchURL(for: request))
         requests[id] = request
         tasks[id] = Task { @MainActor [weak self] in
             guard let self else { return record }
             let finished = await self.work(record)
             self.tasks[id] = nil
-            self.stages[id] = nil
-            self.hosts[id] = nil
-            // The tab shows the placeholder under its cover; now it shows what was written.
-            if let item = self.tabs.removeValue(forKey: id), let session = self.browserManager?.tabs.session(for: item),
-               session.webView != nil, LookupStore.lookupID(ofPage: session.url, in: self.support) == id {
+            self.newest[id] = nil
+            await self.showing[id]?.value
+            // Asked again after the wait: the tab may have moved on or closed meanwhile.
+            if let session = self.session(for: id), await !session.showLookup(finished), self.session(for: id) === session {
                 session.load(LookupStore.pageURL(for: id, in: self.support))
             }
+            self.tabs[id] = nil
+            self.uncover(id)
             Self.log.info("Lookup ended: \(finished.outcome.rawValue, privacy: .public), \(finished.sources.count) pages, \(finished.seconds, format: .fixed(precision: 1)) s")
             return finished
         }
         return id
     }
 
-    /// Stops a lookup. Its cover goes at once; the work behind it winds down in its own time.
+    /// Stops a lookup. Its cover and the shapes of what was to come go at once; the work behind
+    /// it winds down in its own time.
     func stop(_ id: UUID) {
         tasks[id]?.cancel()
+        if filling.contains(id), var record = LookupStore.record(for: id, in: support) {
+            record.outcome = .stopped
+            show(record)
+        }
+        uncover(id)
+    }
+
+    private func uncover(_ id: UUID) {
         stages[id] = nil
-        hosts[id] = nil
+        reading[id] = nil
+        filling.remove(id)
+    }
+
+    /// The open page of a lookup in flight, nil while its tab is unloaded or elsewhere.
+    private func session(for id: UUID) -> PageSession? {
+        guard let item = tabs[id], let session = browserManager?.tabs.session(for: item), session.webView != nil,
+              LookupStore.lookupID(ofPage: session.url, in: support) == id else { return nil }
+        return session
+    }
+
+    /// Brings a lookup's open tab up to `record`, one update at a time and always to the newest.
+    private func show(_ record: LookupRecord) {
+        let id = record.id
+        newest[id] = record
+        guard showing[id] == nil else { return }
+        showing[id] = Task { @MainActor [weak self] in
+            while let self, let record = self.newest.removeValue(forKey: id) {
+                if let session = self.session(for: id), await session.showLookup(record), self.stages[id] != nil { self.filling.insert(id) }
+            }
+            self?.showing[id] = nil
+        }
     }
 
     func isRunning(_ id: UUID) -> Bool { tasks[id] != nil }
@@ -116,11 +153,15 @@ final class LookupManager {
         let reader = LookupReader(tabs: browserManager.tabs, host: host, profile: profile)
         var pipeline = LookupPipeline(model: chosen.model, reader: reader, support: support, notesTogether: chosen.together)
         pipeline.log = { Self.log.info("Lookup: \($0, privacy: .public)") }
+        pipeline.onPart = { [weak self] record in
+            guard let self, self.tasks[start.id]?.isCancelled == false else { return }
+            self.show(record)
+        }
         return await pipeline.run(start) { [weak self] stage in
             // A stopped lookup keeps running to its next check; its cover stays down.
             guard let self, self.tasks[start.id]?.isCancelled == false else { return }
             self.stages[start.id] = stage
-            if case .reading(let hosts) = stage { self.hosts[start.id] = hosts }
+            if case .reading(let pages) = stage { self.reading[start.id] = pages }
         }
     }
 
@@ -132,10 +173,9 @@ final class LookupManager {
     func start(_ request: String, in window: BrowserWindowState, space: UUID? = nil) -> UUID? {
         guard let browserManager, isAvailable(in: window) else { return nil }
         let id = UUID()
-        let accent = browserManager.gradientColorManager.accentNSColor.toHexString() ?? LookupRecord.defaultAccent
         // The placeholder page is on disk before the tab asks for it.
-        try? LookupStore.write(LookupRecord(id: id, request: request, searchURL: searchURL(for: request), accentHex: accent), in: support)
-        begin(request, accentHex: accent, id: id)
+        try? LookupStore.write(LookupRecord(id: id, request: request, searchURL: searchURL(for: request)), in: support)
+        begin(request, id: id)
         let item = browserManager.tabs.open(
             url: LookupStore.pageURL(for: id, in: support), in: window, placement: .newTab,
             parent: space.map { .tabs(spaceID: $0) }, title: request)
@@ -143,15 +183,21 @@ final class LookupManager {
         return item
     }
 
-    /// The stage of the lookup behind an answer page, nil once it has ended. Asked for every
-    /// page a window shows, so anything that is not a lookup in flight costs nothing.
+    /// The stage of the lookup behind an answer page, nil once its tab has something to show.
+    /// Asked for every page a window shows, so anything that is not a lookup in flight costs nothing.
     func stage(forPage url: URL) -> LookupStage? {
         guard !stages.isEmpty, url.isFileURL else { return nil }
-        return LookupStore.lookupID(ofPage: url, in: support).flatMap { stages[$0] }
+        return LookupStore.lookupID(ofPage: url, in: support).flatMap { filling.contains($0) ? nil : stages[$0] }
     }
 
-    func hosts(forPage url: URL) -> [String] {
-        LookupStore.lookupID(ofPage: url, in: support).flatMap { hosts[$0] } ?? []
+    /// Whether the page is still being added to in plain sight.
+    func isFilling(page url: URL) -> Bool {
+        guard !filling.isEmpty, url.isFileURL else { return false }
+        return LookupStore.lookupID(ofPage: url, in: support).map(filling.contains) ?? false
+    }
+
+    func pages(forPage url: URL) -> [LookupReadingPage] {
+        LookupStore.lookupID(ofPage: url, in: support).flatMap { reading[$0] } ?? []
     }
 
     func stop(page url: URL) {

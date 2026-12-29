@@ -45,8 +45,8 @@ final class LookupReader {
 
     // MARK: - Fetching
 
-    /// The page's title, lead image and text from its HTML, or nil when it could not be fetched.
-    func fetch(_ url: URL) async -> (title: String?, image: URL?, text: String)? {
+    /// What the page's HTML gives, or nil when it could not be fetched.
+    func fetch(_ url: URL) async -> LookupPageContent? {
         guard let (data, http) = await Self.within(Self.fetchSeconds, {
             await LinkPreviewService.gatedData(
                 url, accept: "text/html,application/xhtml+xml", userAgent: PlatformUserAgent.custom,
@@ -80,6 +80,9 @@ final class LookupReader {
                 page.labels = await session.readControlLabels()
                 page.heading = await session.readHeading()
                 page.shot = await session.snapshotJPEG(width: Self.shotWidth)
+            } else {
+                let html = await session.readHTML(characters: Self.maxHTMLBytes)
+                page.content = await Task.detached { LookupText.page(fromHTML: html, baseURL: url) }.value
             }
             return page
         }
@@ -204,7 +207,9 @@ extension LookupReader: LookupReading {
             return cached.pngData()
         }
         guard let host = url.host, let address = URL(string: "https://\(host)/favicon.ico") else { return nil }
-        return await data(address, limit: Self.maxIconBytes)
+        // Drawn again as PNG: what answers may be an SVG or a web page, which show as a broken picture.
+        guard let found = await data(address, limit: Self.maxIconBytes), let image = NSImage(data: found), image.isValid else { return nil }
+        return image.pngData()
     }
 }
 

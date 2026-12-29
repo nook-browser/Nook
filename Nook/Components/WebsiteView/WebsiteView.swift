@@ -279,6 +279,11 @@ struct WebsiteView: View {
                 LookupProgressView(session: session)
                     .clipShape(webViewClipShape)
                     .environment(browserManager.lookupManager)
+                VStack {
+                    Spacer()
+                    LookupStopButton(session: session)
+                        .environment(browserManager.lookupManager)
+                }
             }
 
             // Link Previews: Shift held over a link in the page.

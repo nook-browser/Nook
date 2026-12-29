@@ -77,6 +77,9 @@ public struct LookupSource: Codable, Equatable, Sendable {
     public var prefilledURL: URL?
     public var times: [String]
     public var shotFile: String?
+    /// The site's own name and the page's newest date, `yyyy-MM-dd`. Nil in records from before 1.9.
+    public var site: String?
+    public var date: String?
 
     public init(hit: LookupHit, search: Int, title: String = "", text: String = "", wasRead: Bool = false, usedReaderPage: Bool = false,
                 imageFile: String? = nil, iconFile: String? = nil, notes: String = "", name: String = "", about: String = "",
@@ -100,16 +103,27 @@ public struct LookupSource: Codable, Equatable, Sendable {
 
 // MARK: - The Answer
 
+/// How a page is laid out. Nil in records from before 1.9.
+public enum LookupLayout: String, Codable, Equatable, Sendable {
+    case quick, comparison, days, picks
+}
+
 /// One labelled fact. `source` is the 1-based number of the page it came from.
 public struct LookupPoint: Codable, Equatable, Sendable {
     public var label: String
     public var sentence: String
     public var source: Int
+    /// The one figure in the sentence worth showing large, copied from it.
+    public var figure: String
+    /// The page's own words behind it.
+    public var quote: String
 
-    public init(label: String, sentence: String, source: Int) {
+    public init(label: String = "", sentence: String, source: Int, figure: String = "", quote: String = "") {
         self.label = label
         self.sentence = sentence
         self.source = source
+        self.figure = figure
+        self.quote = quote
     }
 }
 
@@ -128,32 +142,128 @@ public struct LookupOption: Codable, Equatable, Sendable {
     public var name: String
     public var detail: String
     public var source: Int
+    /// Read by code from under the thing's own heading.
+    public var price: String
+    /// What a page calls it, such as "Best budget", and that page's number.
+    public var award: String
+    public var awardSource: Int
+    /// The pages that call it the best overall.
+    public var tops: [Int]
+    public var quote: String
+    public var imageFile: String
 
-    public init(name: String, detail: String, source: Int) {
+    public init(name: String, detail: String, source: Int, price: String = "", award: String = "", awardSource: Int = 0,
+                tops: [Int] = [], quote: String = "", imageFile: String = "") {
         self.name = name
         self.detail = detail
         self.source = source
+        self.price = price
+        self.award = award
+        self.awardSource = awardSource
+        self.tops = tops
+        self.quote = quote
+        self.imageFile = imageFile
     }
 }
 
-/// What the model wrote. An explain answer fills `points` and `sections`; a choose answer fills
-/// `intro` and `options`.
+/// Two things side by side, every value copied from one page's own table.
+public struct LookupComparison: Codable, Equatable, Sendable {
+    public struct Side: Codable, Equatable, Sendable {
+        /// The part of the table's heading the person asked for, and the heading whole.
+        public var name: String
+        public var heading: String
+        public var detail = ""
+        public var imageFile = ""
+
+        public init(name: String, heading: String) {
+            self.name = name
+            self.heading = heading
+        }
+    }
+
+    public struct Row: Codable, Equatable, Sendable {
+        public var label: String
+        public var first: String
+        public var second: String
+
+        public init(label: String, first: String, second: String) {
+            self.label = label
+            self.first = first
+            self.second = second
+        }
+    }
+
+    public var source: Int
+    public var first: Side
+    public var second: Side
+    public var rows: [Row]
+
+    public init(source: Int, first: Side, second: Side, rows: [Row]) {
+        self.source = source
+        self.first = first
+        self.second = second
+        self.rows = rows
+    }
+}
+
+/// One day of a plan, from one page.
+public struct LookupDay: Codable, Equatable, Sendable {
+    public struct Stop: Codable, Equatable, Sendable {
+        public var time: String
+        public var name: String
+        public var detail: String
+
+        public init(time: String = "", name: String, detail: String = "") {
+            self.time = time
+            self.name = name
+            self.detail = detail
+        }
+    }
+
+    public var number: Int
+    public var title: String
+    public var stops: [Stop]
+    public var imageFile = ""
+
+    public init(number: Int, title: String = "", stops: [Stop] = []) {
+        self.number = number
+        self.title = title
+        self.stops = stops
+    }
+}
+
+/// What the page says. A quick answer fills `lead` and `points`, picks fill `options`. Records
+/// from before 1.9 have no layout and use `points` with `sections`, or `intro` with `options`.
 public struct LookupAnswer: Codable, Equatable, Sendable {
     public var title: String
     public var points: [LookupPoint]
     public var sections: [LookupSection]
     public var intro: String
     public var options: [LookupOption]
+    public var layout: LookupLayout?
+    public var lead: LookupPoint?
+    public var comparison: LookupComparison?
+    public var days: [LookupDay]
+    /// The page a plan of days came from.
+    public var planSource: Int
 
-    public init(title: String, points: [LookupPoint] = [], sections: [LookupSection] = [], intro: String = "", options: [LookupOption] = []) {
+    public init(title: String, points: [LookupPoint] = [], sections: [LookupSection] = [], intro: String = "", options: [LookupOption] = [],
+                layout: LookupLayout? = nil, lead: LookupPoint? = nil, comparison: LookupComparison? = nil, days: [LookupDay] = [], planSource: Int = 0) {
         self.title = title
         self.points = points
         self.sections = sections
         self.intro = intro
         self.options = options
+        self.layout = layout
+        self.lead = lead
+        self.comparison = comparison
+        self.days = days
+        self.planSource = planSource
     }
 
-    public var isEmpty: Bool { points.isEmpty && sections.isEmpty && options.isEmpty }
+    public var isEmpty: Bool {
+        points.isEmpty && sections.isEmpty && options.isEmpty && lead == nil && (comparison?.rows.isEmpty ?? true) && days.allSatisfy(\.stops.isEmpty)
+    }
 }
 
 // MARK: - The Record
@@ -175,14 +285,10 @@ public struct LookupRecord: Codable, Equatable, Sendable {
     public var answer: LookupAnswer?
     public var outcome: LookupOutcome
     public var seconds: Double
-    /// The space's accent as `#rrggbb`.
-    public var accentHex: String
-
-    public static let defaultAccent = "#3a6df0"
 
     public init(id: UUID = UUID(), request: String, searchURL: URL? = nil, startedAt: Date = Date(), plan: LookupPlan? = nil,
                 booking: BookingDetails? = nil, sources: [LookupSource] = [], answer: LookupAnswer? = nil,
-                outcome: LookupOutcome = .running, seconds: Double = 0, accentHex: String = LookupRecord.defaultAccent) {
+                outcome: LookupOutcome = .running, seconds: Double = 0) {
         self.id = id
         self.request = request
         self.searchURL = searchURL
@@ -193,7 +299,6 @@ public struct LookupRecord: Codable, Equatable, Sendable {
         self.answer = answer
         self.outcome = outcome
         self.seconds = seconds
-        self.accentHex = accentHex
     }
 }
 
@@ -227,6 +332,8 @@ extension LookupPoint {
         label = values.text(.label)
         sentence = values.text(.sentence)
         source = values.number(.source)
+        figure = values.text(.figure)
+        quote = values.text(.quote)
     }
 }
 
@@ -244,6 +351,12 @@ extension LookupOption {
         name = values.text(.name)
         detail = values.text(.detail)
         source = values.number(.source)
+        price = values.text(.price)
+        award = values.text(.award)
+        awardSource = values.number(.awardSource)
+        tops = values.list(.tops)
+        quote = values.text(.quote)
+        imageFile = values.text(.imageFile)
     }
 }
 
@@ -255,5 +368,10 @@ extension LookupAnswer {
         sections = values.list(.sections)
         intro = values.text(.intro)
         options = values.list(.options)
+        layout = LookupLayout(rawValue: values.text(.layout))
+        lead = try? values.decodeIfPresent(LookupPoint.self, forKey: .lead)
+        comparison = try? values.decodeIfPresent(LookupComparison.self, forKey: .comparison)
+        days = values.list(.days)
+        planSource = values.number(.planSource)
     }
 }

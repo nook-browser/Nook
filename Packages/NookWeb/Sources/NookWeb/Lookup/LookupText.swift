@@ -12,6 +12,44 @@
 
 import Foundation
 
+/// What a page's HTML gave.
+public struct LookupPageContent: Equatable, Sendable {
+    public var title: String?
+    public var image: URL?
+    public var text: String
+    /// The name the site gives itself.
+    public var site: String?
+    /// The newest day the page says it was written or changed, `yyyy-MM-dd`.
+    public var date: String?
+    /// Every table as rows of cells.
+    public var tables: [[[String]]]
+    public var pictures: [LookupPicture]
+
+    public init(title: String? = nil, image: URL? = nil, text: String = "", site: String? = nil, date: String? = nil,
+                tables: [[[String]]] = [], pictures: [LookupPicture] = []) {
+        self.title = title
+        self.image = image
+        self.text = text
+        self.site = site
+        self.date = date
+        self.tables = tables
+        self.pictures = pictures
+    }
+}
+
+/// A picture in a page: what it says it shows, and the heading it is the first picture under.
+public struct LookupPicture: Equatable, Sendable {
+    public var url: URL
+    public var alt: String
+    public var heading: String
+
+    public init(url: URL, alt: String = "", heading: String = "") {
+        self.url = url
+        self.alt = alt
+        self.heading = heading
+    }
+}
+
 public enum LookupText {
     /// Fewer characters than this and a fetched page counts as unread.
     public static let thin = 800
@@ -20,42 +58,132 @@ public enum LookupText {
     /// How far into a page its title and meta tags are looked for.
     private static let maxHead = 200_000
     private static let maxFragment = 2_000
+    private static let leastArticle = 1_500
+    private static let maxSite = 40
+    private static let maxDates = 40
+    private static let maxTables = 40
+    private static let maxRows = 200
+    private static let maxPictures = 200
     private static let dropped = ["head", "script", "style", "noscript", "svg", "nav", "header", "footer", "aside", "form", "iframe"]
     /// Elements that start and end on their own line.
     private static let blocks: Set<String> = ["p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "div", "tr", "section", "blockquote", "dd", "dt", "ul", "ol", "table"]
 
     // MARK: - Fetched HTML
 
-    public static func page(fromHTML html: String, baseURL: URL) -> (title: String?, image: URL?, text: String) {
+    public static func page(fromHTML html: String, baseURL: URL) -> LookupPageContent {
         let source = String(html.prefix(maxHTML)) as NSString
         let head = source.substring(to: min(source.length, maxHead)) as NSString
         let title = elements(["title"], in: head, first: true).first.map(plain)
-        return (title?.isEmpty == false ? title : nil, image(in: head, baseURL: baseURL), text(in: source))
+        var body = source
+        for tag in dropped { body = removing(tag, from: body) }
+        let site = meta("og:site_name", in: head).map { String(plain($0).prefix(maxSite)) }
+        return LookupPageContent(
+            title: title?.isEmpty == false ? title : nil,
+            image: meta("og:image", in: head).flatMap { picture($0, baseURL: baseURL) },
+            text: text(in: body), site: site?.isEmpty == false ? site : nil,
+            date: date(in: source, head: head), tables: tables(in: body), pictures: pictures(in: body, baseURL: baseURL))
     }
 
     /// The article or main element when it holds real text, else the body; lists and headings kept.
     private static func text(in source: NSString) -> String {
         var body = source
-        for tag in dropped { body = removing(tag, from: body) }
         if let main = elements(["article", "main"], in: body, first: false).max(by: { $0.count < $1.count }), main.count > 2000 {
             body = main as NSString
         }
-        return tidy(innerText: decoded(withoutTags(body, blockBreaks: true)))
+        return withoutComments(tidy(innerText: decoded(withoutTags(body, blockBreaks: true))))
     }
 
-    /// The page's `og:image`, https only.
-    private static func image(in head: NSString, baseURL: URL) -> URL? {
+    /// `text` up to the count that opens its visitors' comments. A count near the top is a byline's.
+    private static func withoutComments(_ text: String) -> String {
+        let from = text.index(text.startIndex, offsetBy: leastArticle, limitedBy: text.endIndex) ?? text.endIndex
+        guard let count = text.range(of: #"(?im)^(there (are|is) )?\d+ (comments?|responses|replies|thoughts)\b.{0,80}$|^leave a (comment|reply)\b.{0,30}$"#,
+                                     options: .regularExpression, range: from..<text.endIndex) else { return text }
+        return text[..<count.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The content of the first `<meta property="name">`.
+    private static func meta(_ name: String, in head: NSString) -> String? {
         var cursor = 0
         while let open = find("<meta", in: head, from: cursor), let close = find(">", in: head, from: open.upperBound) {
             cursor = close.upperBound
             let tag = head.substring(with: NSRange(location: open.lowerBound, length: min(close.upperBound - open.lowerBound, maxFragment)))
-            guard tag.range(of: #"property\s*=\s*["']og:image["']"#, options: [.regularExpression, .caseInsensitive]) != nil,
-                  let content = tag.range(of: #"content\s*=\s*["'][^"']+["']"#, options: [.regularExpression, .caseInsensitive]) else { continue }
-            let quoted = tag[content].drop { $0 != "\"" && $0 != "'" }.dropFirst().dropLast()
-            guard let url = URL(string: decoded(String(quoted)), relativeTo: baseURL)?.absoluteURL, url.scheme?.lowercased() == "https" else { return nil }
-            return url
+            guard attribute("property", in: tag)?.lowercased() == name, let content = attribute("content", in: tag) else { continue }
+            return decoded(content)
         }
         return nil
+    }
+
+    /// The value of a quoted attribute in one tag.
+    private static func attribute(_ name: String, in tag: String) -> String? {
+        guard let found = tag.range(of: "[\\s\"']\(name)\\s*=\\s*(\"[^\"]*\"|'[^']*')", options: [.regularExpression, .caseInsensitive]),
+              // By scalar: an accent right after the quote makes one character of the two.
+              case let part = tag[found].unicodeScalars.dropFirst(), let quote = part.firstIndex(where: { $0 == "\"" || $0 == "'" }) else { return nil }
+        return String(String.UnicodeScalarView(part[part.index(after: quote)...].dropLast()))
+    }
+
+    /// `address` made whole, https only.
+    private static func picture(_ address: String, baseURL: URL) -> URL? {
+        guard let url = URL(string: address, relativeTo: baseURL)?.absoluteURL, url.scheme?.lowercased() == "https" else { return nil }
+        return url
+    }
+
+    /// The newest day named by the page's own date fields that is not still to come.
+    private static func date(in source: NSString, head: NSString) -> String? {
+        var found = ["article:modified_time", "article:published_time", "og:updated_time"].compactMap { meta($0, in: head) }
+        for key in ["\"dateModified\"", "\"datePublished\""] {
+            var cursor = 0
+            while found.count < maxDates, let at = find(key, in: source, from: cursor) {
+                cursor = at.upperBound
+                let near = source.substring(with: NSRange(location: cursor, length: min(40, source.length - cursor)))
+                if let day = near.range(of: #"^\s*:\s*"20\d\d-\d\d-\d\d"#, options: .regularExpression) { found.append(String(near[day].suffix(10))) }
+            }
+        }
+        let today = String(ISO8601DateFormatter().string(from: Date()).prefix(10))
+        return found.map { String($0.prefix(10)) }
+            .filter { $0.range(of: #"^20\d\d-\d\d-\d\d$"#, options: .regularExpression) != nil && $0 <= today }.max()
+    }
+
+    /// The page's tables with two rows or more.
+    private static func tables(in body: NSString) -> [[[String]]] {
+        elements(["table"], in: body, first: false).prefix(maxTables).compactMap { table in
+            let rows = elements(["tr"], in: table as NSString, first: false).prefix(maxRows).map { row in
+                elements(["td", "th"], in: row as NSString, first: false).map { cell in
+                    // Tags become spaces: a cell's lines are only a `<br>` apart.
+                    decoded(withoutTags(String(cell.prefix(maxFragment)) as NSString, blockBreaks: true)).replacingOccurrences(of: "\u{200C}", with: "")
+                        .components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+                }
+            }
+            return rows.count > 1 ? Array(rows) : nil
+        }
+    }
+
+    /// The page's pictures in order. Only the first one after a heading carries that heading.
+    private static func pictures(in body: NSString, baseURL: URL) -> [LookupPicture] {
+        var found: [LookupPicture] = []
+        var heading = ""
+        var cursor = 0
+        while found.count < maxPictures, let open = find("<", in: body, from: cursor), let close = find(">", in: body, from: open.upperBound) {
+            cursor = close.upperBound
+            let tag = body.substring(with: NSRange(location: open.lowerBound, length: min(close.upperBound - open.lowerBound, maxFragment)))
+            let name = String(tag.dropFirst().prefix { $0.isLetter || $0.isNumber }).lowercased()
+            if ["h1", "h2", "h3", "h4"].contains(name), let end = find("</\(name)>", in: body, from: cursor, within: maxFragment) {
+                heading = plain(body.substring(with: NSRange(location: cursor, length: end.lowerBound - cursor)))
+            } else if name == "img" {
+                let sets = ["data-srcset", "srcset"].compactMap { attribute($0, in: tag)?.split(separator: " ").first.map(String.init) }
+                let address = (["data-src", "data-lazy-src", "src"].compactMap { attribute($0, in: tag) } + sets).first { !$0.isEmpty && !$0.hasPrefix("data:") }
+                guard let address, let url = picture(decoded(address), baseURL: baseURL), !isMark(url, tag: tag) else { continue }
+                found.append(LookupPicture(url: url, alt: attribute("alt", in: tag).map(plain) ?? "", heading: heading))
+                heading = ""
+            }
+        }
+        return found
+    }
+
+    /// A logo, an icon or a tracking pixel.
+    private static func isMark(_ url: URL, tag: String) -> Bool {
+        let path = url.path.lowercased()
+        if ["logo", "icon", "avatar", "pixel", "sprite", ".svg", ".gif"].contains(where: path.contains) { return true }
+        return attribute("width", in: tag).flatMap(Int.init).map { $0 < 200 } ?? false
     }
 
     /// A fetched page's bytes as text: in the encoding its response named, else the one its own
@@ -139,9 +267,9 @@ public enum LookupText {
     // MARK: - Scanning
 
     /// Where `needle` next occurs at or after `from`, case-insensitive.
-    private static func find(_ needle: String, in text: NSString, from: Int) -> Range<Int>? {
+    private static func find(_ needle: String, in text: NSString, from: Int, within: Int = .max) -> Range<Int>? {
         guard from < text.length else { return nil }
-        let found = text.range(of: needle, options: .caseInsensitive, range: NSRange(location: from, length: text.length - from))
+        let found = text.range(of: needle, options: .caseInsensitive, range: NSRange(location: from, length: min(within, text.length - from)))
         return found.location == NSNotFound ? nil : found.location..<(found.location + found.length)
     }
 
@@ -221,7 +349,16 @@ public enum LookupText {
         "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "nbsp": " ", "rsquo": "\u{2019}", "lsquo": "\u{2018}",
         "ldquo": "\u{201C}", "rdquo": "\u{201D}", "ndash": "\u{2013}", "mdash": "\u{2014}", "hellip": "\u{2026}",
         "copy": "\u{A9}", "reg": "\u{AE}", "trade": "\u{2122}", "middot": "\u{B7}", "bull": "\u{2022}", "deg": "\u{B0}",
-    ]
+        "zwnj": "", "euro": "\u{20AC}", "OElig": "\u{152}", "oelig": "\u{153}", "Scaron": "\u{160}", "scaron": "\u{161}",
+    ].merging(latin) { first, _ in first }
+
+    /// HTML's names for U+00C0 to U+00FF, in order.
+    private static let latin = Dictionary(uniqueKeysWithValues: """
+        Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml \
+        ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig \
+        agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml \
+        eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml
+        """.split(separator: " ").enumerated().map { (String($1), String(Unicode.Scalar(UInt8(0xC0 + $0)))) })
 
     /// Named and numeric character references; one it does not know is left as written.
     static func decoded(_ text: String) -> String {
