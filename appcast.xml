@@ -318,5 +318,22 @@
       length="17170102"
       type="application/octet-stream"/>
   </item>
+  <item>
+    <title>Version 1.8.0</title>
+    <link>https://github.com/nook-browser/Nook/releases/tag/v1.8.0</link>
+    <sparkle:releaseNotesLink>https://github.com/nook-browser/Nook/releases/tag/v1.8.0</sparkle:releaseNotesLink>
+    <sparkle:informationalUpdate>
+      <sparkle:belowVersion>110</sparkle:belowVersion>
+    </sparkle:informationalUpdate>
+    <pubDate>Tue, 29 Dec 2026 02:15:13 +0000</pubDate>
+    <sparkle:minimumSystemVersion>15.5</sparkle:minimumSystemVersion>
+    <enclosure
+      url="https://github.com/nook-browser/Nook/releases/download/v1.8.0/Nook-v1.8.0.dmg"
+      sparkle:version="125"
+      sparkle:shortVersionString="1.8.0"
+      sparkle:edSignature="0ApIeVej6jtO6g+/IWZLnWhszdJjWBG8ss63I8bKZ8WAKGl1CYEt4XABPHRZSJKBaxPgVOvBwG+o2uyxNKsuCg=="
+      length="15308628"
+      type="application/octet-stream"/>
+  </item>
 </channel>
 </rss>
