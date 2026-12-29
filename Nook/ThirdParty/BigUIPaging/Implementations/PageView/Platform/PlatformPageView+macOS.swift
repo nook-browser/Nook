@@ -26,6 +26,12 @@ extension PlatformPageView: NSViewRepresentable {
         context.coordinator.refresh(to: selection, animated: context.transaction.animation != nil)
     }
 
+    // Nook: the pager fills what it is offered. Without this SwiftUI asks Auto Layout for a fitting
+    // size, which walks every row of every page on each hover and scroll frame.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: SwipePagerView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
     }
@@ -598,6 +604,7 @@ extension PlatformPageView: NSViewRepresentable {
 
         init(rootView: Content) {
             hostingView = HostingView(rootView: rootView)
+            hostingView.sizingOptions = []  // the pager sets the frame
             super.init(frame: .zero)
             wantsLayer = true
             hostingView.autoresizingMask = [.width, .height]
