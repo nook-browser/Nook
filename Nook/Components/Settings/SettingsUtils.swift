@@ -57,7 +57,7 @@ enum SettingsTabs: String, Hashable, CaseIterable {
     var searchKeywords: [String] {
         switch self {
         case .general: return ["startup", "search engine", "tabs", "quit", "update"]
-        case .appearance: return ["theme", "dark", "light", "sidebar"]
+        case .appearance: return ["theme", "dark", "light", "sidebar", "app icon", "dock"]
         case .ai: return ["gemini", "openrouter", "ollama", "rapid-mlx", "mcp"]
         case .privacy: return ["cookies", "cache", "tracking", "website data"]
         case .adBlocker: return ["ads", "filters", "blocking", "allowlist", "whitelist"]

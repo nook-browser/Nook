@@ -57,6 +57,7 @@ public final class NookSettingsService {
     private let tabLayoutKey = "settings.tabLayout"
     private let customSearchEnginesKey = "settings.customSearchEngines"
     private let appearanceModeKey = "settings.appearanceMode"
+    private let appIconKey = "settings.appIcon"
     private let pinnedExtensionIDsKey = "settings.pinnedExtensionIDs"
     private let developerSitesKey = "settings.developerSites"
     private let tabOrganizerEnabledKey = "settings.tabOrganizerEnabled"
@@ -323,6 +324,14 @@ public final class NookSettingsService {
         didSet {
             userDefaults.set(appearanceMode.rawValue, forKey: appearanceModeKey)
             NotificationCenter.default.post(name: .appearanceModeChanged, object: nil)
+        }
+    }
+
+    public var appIcon: AppIcon {
+        didSet {
+            guard appIcon != oldValue else { return }
+            userDefaults.set(appIcon.rawValue, forKey: appIconKey)
+            NotificationCenter.default.post(name: .appIconChanged, object: nil)
         }
     }
 
@@ -780,6 +789,7 @@ public final class NookSettingsService {
         self.hideWebContentBorder = userDefaults.bool(forKey: hideWebContentBorderKey)
         self.tabLayout = TabLayout(rawValue: userDefaults.string(forKey: tabLayoutKey) ?? TabLayout.sidebar.rawValue) ?? .sidebar
         self.appearanceMode = AppearanceMode(rawValue: userDefaults.string(forKey: appearanceModeKey) ?? AppearanceMode.system.rawValue) ?? .system
+        self.appIcon = userDefaults.string(forKey: appIconKey).flatMap(AppIcon.init) ?? .classic
         self.didFinishOnboarding = userDefaults.bool(forKey: didFinishOnboardingKey)
         self.tabOrganizerEnabled = userDefaults.bool(forKey: tabOrganizerEnabledKey)
         self.autoRenamePinnedTabs = userDefaults.bool(forKey: autoRenamePinnedTabsKey)
@@ -926,6 +936,7 @@ public enum OpenRouterModel: String, CaseIterable, Identifiable {
 extension Notification.Name {
     public static let tabManagementModeChanged = Notification.Name("tabManagementModeChanged")
     public static let appearanceModeChanged = Notification.Name("appearanceModeChanged")
+    public static let appIconChanged = Notification.Name("appIconChanged")
     public static let adBlockerEnabledChanged = Notification.Name("adBlockerEnabledChanged")
     public static let adBlockerStateChanged = Notification.Name("adBlockerStateChanged")
 }

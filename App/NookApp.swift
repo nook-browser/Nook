@@ -183,6 +183,16 @@ struct NookApp: App {
             applyAppearanceMode(settings.appearanceMode)
         }
 
+        // Classic is what the bundle already shows, so only another choice needs applying at launch.
+        if settingsManager.appIcon != .classic { settingsManager.appIcon.apply() }
+        NotificationCenter.default.addObserver(
+            forName: .appIconChanged,
+            object: nil,
+            queue: .main
+        ) { [weak settingsManager] _ in
+            MainActor.assumeIsolated { settingsManager?.appIcon.apply() }
+        }
+
         // Initialize keyboard shortcut manager
         keyboardShortcutManager.setBrowserManager(browserManager)
         browserManager.keyboardShortcutManager = keyboardShortcutManager

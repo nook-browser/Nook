@@ -148,6 +148,10 @@ jobs:
           # directory and double-signing would invalidate the signature.
           codesign --force --sign "$SIGNING_IDENTITY" --timestamp --options runtime "$SPARKLE"
 
+          # The Dock loads this plug-in to draw the chosen app icon while Nook is not running
+          codesign --force --sign "$SIGNING_IDENTITY" --timestamp --options runtime \
+            "Nook.app/Contents/PlugIns/NookDockTile.plugin"
+
           # Re-sign the main app with CI entitlements (omits aps-environment and
           # autofill-credential-provider which require a provisioning profile)
           codesign --force --sign "$SIGNING_IDENTITY" --timestamp \
