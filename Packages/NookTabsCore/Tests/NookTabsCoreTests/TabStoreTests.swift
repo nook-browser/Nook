@@ -19,7 +19,7 @@ struct TabStoreTests {
         try! f.tree.rename(regular, customTitle: "Mine", now: fixedNow)
         var device = DeviceState()
         device.openFolders = [folder]
-        device.windows = [WindowRecord(spaceID: f.spaceA, selectedItemBySpace: [f.spaceA: regular])]
+        device.windows = [WindowRecord(spaceID: f.spaceA, selectedItemBySpace: [f.spaceA: regular], isFullScreen: true)]
         device.firstLaunchCompleted = true
         return (f.tree, device, f)
     }
@@ -53,6 +53,13 @@ struct TabStoreTests {
         #expect(reloaded.outcome == .loaded)
         #expect(reloaded.tree == tree)
         #expect(reloaded.device == device)
+    }
+
+    @Test func readsWindowRecordsSavedBeforeFullScreen() throws {
+        var saved = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(WindowRecord(frame: "{{0, 82}, {1728, 1002}}", isFullScreen: true))) as? [String: Any])
+        #expect(saved.removeValue(forKey: "isFullScreen") as? Bool == true)
+        let old = try JSONDecoder().decode(WindowRecord.self, from: JSONSerialization.data(withJSONObject: saved))
+        #expect(old.isFullScreen == nil && old.frame == "{{0, 82}, {1728, 1002}}")
     }
 
     @Test func coalescesBurstsIntoOneWrite() throws {

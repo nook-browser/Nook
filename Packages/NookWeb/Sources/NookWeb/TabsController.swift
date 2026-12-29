@@ -730,6 +730,7 @@ public final class TabsController {
             window.selectedItemBySpace = record.selectedItemBySpace.filter { tree.item($0.value) != nil }
             window.split = record.split
             window.pendingFrame = record.frame
+            window.pendingFullScreen = record.isFullScreen ?? false
             window.applyPendingFrame()
             device.windows[index].id = window.id
         }
@@ -771,14 +772,18 @@ public final class TabsController {
     public func mirror(_ window: BrowserWindowState) {
         guard window.privateTree == nil else { return }
         // No window yet (attach runs first) or one in full screen keeps the frame it had.
-        let frame = window.windowHandle?.frameString ?? device.windows.first { $0.id == window.id }?.frame
+        let saved = device.windows.first { $0.id == window.id }
+        let frame = window.windowHandle?.frameString ?? saved?.frame
         let record = WindowRecord(
             id: window.id, spaceID: window.spaceID, selectedItemBySpace: window.selectedItemBySpace,
-            split: window.split, frame: frame)
+            split: window.split, frame: frame,
+            isFullScreen: window.windowHandle?.isFullScreen ?? saved?.isFullScreen)
         if let index = device.windows.firstIndex(where: { $0.id == window.id }) {
             guard device.windows[index] != record else { return }
             device.windows[index] = record
         } else {
+            // A late page selection must not bring a closed window back at the next launch.
+            guard allWindows.contains(where: { $0.id == window.id }) else { return }
             device.windows.append(record)
         }
         save()

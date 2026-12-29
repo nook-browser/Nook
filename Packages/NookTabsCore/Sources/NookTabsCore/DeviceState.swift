@@ -69,13 +69,16 @@ public struct WindowRecord: Codable, Hashable, Sendable, Identifiable {
     public var split: SplitRecord?
     /// `NSStringFromRect` of the window frame, restored by the app.
     public var frame: String?
+    /// Nil in records saved before full screen was remembered.
+    public var isFullScreen: Bool?
 
-    public init(id: UUID = UUID(), spaceID: UUID? = nil, selectedItemBySpace: [UUID: UUID] = [:], split: SplitRecord? = nil, frame: String? = nil) {
+    public init(id: UUID = UUID(), spaceID: UUID? = nil, selectedItemBySpace: [UUID: UUID] = [:], split: SplitRecord? = nil, frame: String? = nil, isFullScreen: Bool? = nil) {
         self.id = id
         self.spaceID = spaceID
         self.selectedItemBySpace = selectedItemBySpace
         self.split = split
         self.frame = frame
+        self.isFullScreen = isFullScreen
     }
 }
 

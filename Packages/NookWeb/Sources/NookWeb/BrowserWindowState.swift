@@ -17,6 +17,8 @@ public protocol WindowHandle: AnyObject {
     /// The frame as a string the same platform can parse back (`NSStringFromRect` on macOS).
     var frameString: String? { get }
     func applyFrame(_ rectString: String)
+    var isFullScreen: Bool { get }
+    func enterFullScreen()
     func bringToFront()
 }
 
@@ -136,13 +138,18 @@ public class BrowserWindowState {
 
     /// Saved frame to apply once the platform window exists.
     @ObservationIgnored var pendingFrame: String?
+    /// Whether the saved window was in full screen, applied with `pendingFrame`.
+    @ObservationIgnored var pendingFullScreen = false
 
     /// Applies `pendingFrame` after the window's own setup, which restores the autosaved frame
     /// asynchronously and would otherwise overwrite the saved one.
     func applyPendingFrame() {
-        guard let frame = pendingFrame, let handle = windowHandle else { return }
+        guard let handle = windowHandle else { return }
+        // The frame first: it is the size the window has once it leaves full screen.
+        if let frame = pendingFrame { handle.applyFrame(frame) }
+        if pendingFullScreen { handle.enterFullScreen() }
         pendingFrame = nil
-        handle.applyFrame(frame)
+        pendingFullScreen = false
     }
 
     // MARK: - Incognito/Ephemeral State

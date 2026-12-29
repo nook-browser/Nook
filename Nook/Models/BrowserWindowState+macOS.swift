@@ -25,6 +25,24 @@ extension NSWindow: WindowHandle {
         }
     }
 
+    public var isFullScreen: Bool { styleMask.contains(.fullScreen) }
+
+    public func enterFullScreen() {
+        // Same two hops as applyFrame, so this follows it.
+        DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in self?.tryFullScreen(attempts: 20) }
+        }
+    }
+
+    /// macOS ignores the request while another window is on its way in, so ask again.
+    private func tryFullScreen(attempts: Int) {
+        guard attempts > 0, isVisible, !isFullScreen else { return }
+        toggleFullScreen(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            self?.tryFullScreen(attempts: attempts - 1)
+        }
+    }
+
     public func bringToFront() { makeKeyAndOrderFront(nil) }
 }
 
