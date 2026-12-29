@@ -44,9 +44,10 @@ struct ContentView: View {
             .environmentObject(browserManager.gradientColorManager)
             .background(WindowFocusBridge(windowState: windowState, windowRegistry: windowRegistry))
             .frame(minWidth: 470, minHeight: 382)
-            // Going in, the window still has the size to reopen at; once in, full screen is saved.
+            // Going in, the window still has the size to reopen at; once in or out, that is saved.
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.willEnterFullScreenNotification)
-                .merge(with: NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification))) { note in
+                .merge(with: NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification))
+                .merge(with: NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification))) { note in
                 if note.object as? NSWindow === windowState.window { browserManager.tabs.mirror(windowState) }
             }
             .onAppear {
