@@ -23,7 +23,6 @@ private let cbLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Nook", ca
 @MainActor
 final class ContentRuleListCompiler {
 
-    private static let chunkSize = 30_000
     // Bumped for the adblock-rust swap so the first launch after it recompiles
     // rather than adopting rule lists SafariConverterLib produced.
     private static let storeIdentifierPrefix = "NookAdBlockerRust"
@@ -43,8 +42,9 @@ final class ContentRuleListCompiler {
         return appSupport.appendingPathComponent("\(Bundle.main.bundleIdentifier ?? "Nook")/ContentBlocker/Cache", isDirectory: true)
     }
 
-    private static var hashFile: URL { cacheDir.appendingPathComponent("rules.sha256") }
-    private static var chunkCountFile: URL { cacheDir.appendingPathComponent("chunk-count.txt") }
+    /// The hash of the input rules, then the store identifiers they compiled to, one per line in
+    /// rule order. One file, so a quit between two writes cannot pair new rules with old lists.
+    private static var chunkIDsFile: URL { cacheDir.appendingPathComponent("chunk-ids.txt") }
     /// Written only by saveCache. Its absence means the cache predates the adblock-rust swap.
     /// The hash is over the input rules, so bump this name when the converter's output changes.
     private static var converterStampFile: URL { cacheDir.appendingPathComponent("converter-adblock-rust-v4") }
@@ -76,43 +76,41 @@ final class ContentRuleListCompiler {
 
         cbLog.info("Cache miss — converting \(rules.count) rules via adblock-rust")
 
-        let converted = await Task.detached(priority: .userInitiated) {
-            RustContentBlockingConverter.convert(rules: rules)
+        let (converted, chunks) = await Task.detached(priority: .userInitiated) {
+            let (important, others) = ContentRuleChunks.separatingImportant(rules)
+            let converted = [others, important].map(RustContentBlockingConverter.convert)
+            return (converted, converted.flatMap { ContentRuleChunks.split($0.json) })
         }.value
+        let ruleCount = converted.map(\.ruleCount).reduce(0, +)
 
-        cbLog.info("adblock-rust: \(rules.count) source, \(converted.ruleCount) safari, \(converted.skippedCount) skipped (cancel other rules), \(converted.unconvertedCount) no Safari equivalent")
-
-        let allEntries = converted.entries
-
-        // Remove old rule lists
-        await removeOldRuleLists(store: store)
-
-        // Compile in chunks
-        let chunks = stride(from: 0, to: allEntries.count, by: chunkSize).map { start in
-            Array(allEntries[start..<min(start + chunkSize, allEntries.count)])
-        }
+        cbLog.info("adblock-rust: \(rules.count) source, \(ruleCount) safari, \(converted[0].skippedCount) skipped (cancel other rules), \(converted[0].unconvertedCount) no Safari equivalent")
 
         var compiled: [WKContentRuleList] = []
-        for (index, chunk) in chunks.enumerated() {
-            let identifier = "\(storeIdentifierPrefix)_\(index)"
-            if let list = await compileChunk(chunk, identifier: identifier, store: store) {
+        var reused = 0
+        var complete = true
+        for chunk in chunks {
+            if let list = await reuseOrCompile(chunk, store: store, reused: &reused) {
                 compiled.append(list)
             } else {
-                cbLog.info("Retrying chunk \(index) as two halves")
-                let half = chunk.count / 2
-                if let r1 = await compileChunk(Array(chunk[0..<half]), identifier: "\(identifier)a", store: store) {
-                    compiled.append(r1)
-                }
-                if let r2 = await compileChunk(Array(chunk[half...]), identifier: "\(identifier)b", store: store) {
-                    compiled.append(r2)
+                cbLog.info("Retrying chunk \(chunk.id, privacy: .public) as two halves")
+                let halves = ContentRuleChunks.halves(of: chunk)
+                if halves.isEmpty { complete = false }
+                for half in halves {
+                    if let list = await reuseOrCompile(half, store: store, reused: &reused) {
+                        compiled.append(list)
+                    } else {
+                        complete = false
+                    }
                 }
             }
         }
 
-        cbLog.info("Compiled \(compiled.count) rule list(s) from \(allEntries.count) entries")
+        cbLog.info("\(compiled.count, privacy: .public) rule list(s) from \(ruleCount, privacy: .public) entries, \(reused, privacy: .public) already compiled")
 
-        // Persist cache metadata for next launch
-        saveCache(hash: rulesHash, chunkCount: compiled.count)
+        let identifiers = compiled.compactMap(\.identifier)
+        await removeOldRuleLists(store: store, keeping: Set(identifiers))
+        // With a piece missing, the next launch tries it again.
+        if complete { saveCache(hash: rulesHash, identifiers: identifiers) } else { clearCache() }
 
         return CompilationResult(
             ruleLists: compiled,
@@ -135,17 +133,17 @@ final class ContentRuleListCompiler {
             }
             if let existing { return (existing, true) }
         }
-        let entries = rules.isEmpty ? [] : await Task.detached(priority: .userInitiated) {
-            RustContentBlockingConverter.convert(rules: rules).entries
+        let converted = rules.isEmpty ? nil : await Task.detached(priority: .userInitiated) {
+            RustContentBlockingConverter.convert(rules: rules)
         }.value
-        guard !entries.isEmpty else {
+        guard let converted, converted.ruleCount > 0 else {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 store.removeContentRuleList(forIdentifier: identifier) { _ in cont.resume() }
             }
             defaults.set(userKey([]), forKey: userKeyDefaults)
             return (nil, true)
         }
-        let list = await compileChunk(entries, identifier: identifier, store: store)
+        let list = await compileChunk(converted.json, identifier: identifier, store: store)
         if list != nil { defaults.set(key, forKey: userKeyDefaults) }
         return (list, list != nil)
     }
@@ -181,11 +179,8 @@ final class ContentRuleListCompiler {
     }
 
     private static func loadFromCache(hash: String, store: WKContentRuleListStore) async -> CompilationResult? {
-        // Check hash matches
-        guard let storedHash = try? String(contentsOf: hashFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-              storedHash == hash else {
-            return nil
-        }
+        let saved = (try? String(contentsOf: chunkIDsFile, encoding: .utf8))?.split(separator: "\n").map(String.init) ?? []
+        guard saved.count > 1, saved[0] == hash else { return nil }
 
         // The converter changed. A hash written by SafariConverterLib says nothing
         // about rule lists this build can use, and the hash is over the input rules
@@ -195,16 +190,9 @@ final class ContentRuleListCompiler {
             return nil
         }
 
-        // Read chunk count
-        guard let countStr = try? String(contentsOf: chunkCountFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-              let chunkCount = Int(countStr), chunkCount > 0 else {
-            return nil
-        }
-
         // Look up all compiled rule lists from the store
         var lists: [WKContentRuleList] = []
-        for i in 0..<chunkCount {
-            let identifier = "\(storeIdentifierPrefix)_\(i)"
+        for identifier in saved.dropFirst() {
             guard let list = await lookupRuleList(identifier: identifier, store: store) else {
                 cbLog.info("Cache invalid: rule list \(identifier, privacy: .public) not found in store")
                 return nil
@@ -215,16 +203,14 @@ final class ContentRuleListCompiler {
         return CompilationResult(ruleLists: lists)
     }
 
-    private static func saveCache(hash: String, chunkCount: Int) {
+    private static func saveCache(hash: String, identifiers: [String]) {
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        try? hash.write(to: hashFile, atomically: true, encoding: .utf8)
-        try? "\(chunkCount)".write(to: chunkCountFile, atomically: true, encoding: .utf8)
+        try? ([hash] + identifiers).joined(separator: "\n").write(to: chunkIDsFile, atomically: true, encoding: .utf8)
         try? Data().write(to: converterStampFile)
     }
 
     private static func clearCache() {
-        try? FileManager.default.removeItem(at: hashFile)
-        try? FileManager.default.removeItem(at: chunkCountFile)
+        try? FileManager.default.removeItem(at: chunkIDsFile)
         try? FileManager.default.removeItem(at: converterStampFile)
     }
 
@@ -238,7 +224,19 @@ final class ContentRuleListCompiler {
 
     // MARK: - Rule List Management
 
-    private static func removeOldRuleLists(store: WKContentRuleListStore) async {
+    private static func identifier(of chunk: ContentRuleChunk) -> String { "\(storeIdentifierPrefix)_\(chunk.id)" }
+
+    private static func reuseOrCompile(
+        _ chunk: ContentRuleChunk, store: WKContentRuleListStore, reused: inout Int
+    ) async -> WKContentRuleList? {
+        if let list = await lookupRuleList(identifier: identifier(of: chunk), store: store) {
+            reused += 1
+            return list
+        }
+        return await compileChunk(chunk.json, identifier: identifier(of: chunk), store: store)
+    }
+
+    private static func removeOldRuleLists(store: WKContentRuleListStore, keeping kept: Set<String> = []) async {
         let identifiers = await withCheckedContinuation { (cont: CheckedContinuation<[String]?, Never>) in
             store.getAvailableContentRuleListIdentifiers { ids in
                 cont.resume(returning: ids)
@@ -247,7 +245,7 @@ final class ContentRuleListCompiler {
 
         guard let ids = identifiers else { return }
 
-        for id in ids where id.hasPrefix(storeIdentifierPrefix) {
+        for id in ids where id.hasPrefix(storeIdentifierPrefix) && !kept.contains(id) {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 store.removeContentRuleList(forIdentifier: id) { _ in
                     cont.resume()
@@ -257,20 +255,14 @@ final class ContentRuleListCompiler {
     }
 
     private static func compileChunk(
-        _ rules: [[String: Any]],
+        _ json: String,
         identifier: String,
         store: WKContentRuleListStore
     ) async -> WKContentRuleList? {
-        guard let data = try? JSONSerialization.data(withJSONObject: rules, options: []),
-              let json = String(data: data, encoding: .utf8) else {
-            cbLog.error("Failed to serialize chunk \(identifier, privacy: .public)")
-            return nil
-        }
-
         return await withCheckedContinuation { (cont: CheckedContinuation<WKContentRuleList?, Never>) in
             store.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: json) { list, error in
                 if let error {
-                    cbLog.error("Compile error for \(identifier, privacy: .public) (\(rules.count) rules): \(error.localizedDescription, privacy: .public)")
+                    cbLog.error("Compile error for \(identifier, privacy: .public) (\(json.utf8.count) bytes): \(error.localizedDescription, privacy: .public)")
                 }
                 cont.resume(returning: list)
             }

@@ -25,7 +25,7 @@ from `Sources/NookBlocker/Resources/`.
 Filter lists (bundled snapshots in Resources/, refreshed on each list's own interval)
   ↓ FilterListManager
   ↓ RustContentBlockingConverter.convert()   (adblock-rust, feature `content_blocking`)
-  ├─ content-blocking JSON → ContentRuleListCompiler → 30K-entry chunks
+  ├─ content-blocking JSON → ContentRuleListCompiler → 20-30K-rule chunks
   │    → WKContentRuleListStore.compile() → [WKContentRuleList]
   │      (network blocking plus css-display-none, including :has())
   ├─ cosmetic rules the converter could not express → BlockerEngine (adblock::Engine)
@@ -40,10 +40,14 @@ request. Each list refreshes on its own `! Expires:` interval with a conditional
 `scripts/refresh-filter-lists.sh` updates the bundled snapshots and runs in CI before each
 release build.
 
-**ContentRuleListCompiler** splits the converted rules into 30,000-entry chunks and compiles
-each into the `WKContentRuleListStore`. Results are keyed by a SHA-256 of the rule text, and
-a `converter-adblock-rust` stamp file in the cache directory invalidates anything written by
-the old converter.
+**ContentRuleListCompiler** compiles the converted rules into the `WKContentRuleListStore` in
+chunks of 20,000 to 30,000. `ContentRuleChunks` ends each chunk at a rule picked by its own
+content and names it by a hash of what it holds, so a filter list update recompiles only the
+chunks it changed. WebKit applies an exception (`@@`) only to blocks before it in the same
+compiled list, so each chunk ends with the exceptions that can match what its blocks match, and
+`$important` blocks get chunks with none. `chunk-ids.txt` in the cache directory pairs a SHA-256
+of the rule text with the chunk names, and a `converter-adblock-rust` stamp file next to it
+invalidates anything written by an older converter.
 
 **BlockerEngine** owns the single `adblock::Engine` in the app. It is `@MainActor` with a
 synchronous `configuration(for:topUrl:)` lookup, because the main-frame config script has to

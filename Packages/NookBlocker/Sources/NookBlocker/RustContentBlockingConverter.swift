@@ -18,7 +18,8 @@ private let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Nook", cate
 enum RustContentBlockingConverter {
 
     struct Output {
-        let entries: [[String: Any]]
+        /// A JSON array of rule list entries, in the order of the lines they came from.
+        let json: String
         let ruleCount: Int
         /// Lines skipped on purpose: cosmetic exceptions and `$badfilter`, which
         /// cancel other rules and have no standalone content-blocking form.
@@ -29,7 +30,7 @@ enum RustContentBlockingConverter {
         let unconvertedCount: Int
     }
 
-    /// Convert filter rules to WKContentRuleList entries.
+    /// Convert filter rules to WKContentRuleList JSON.
     /// Safe to call off the main actor; holds no shared state.
     nonisolated static func convert(rules: [String]) -> Output {
         var text = rules.joined(separator: "\n")
@@ -48,15 +49,11 @@ enum RustContentBlockingConverter {
             return String(cString: raw)
         }
 
-        guard let json, let data = json.data(using: .utf8) else {
+        guard let json else {
             log.error("adblock-rust conversion returned nothing")
-            return Output(entries: [], ruleCount: 0, skippedCount: 0, unconvertedCount: rules.count)
+            return Output(json: "[]", ruleCount: 0, skippedCount: 0, unconvertedCount: rules.count)
         }
-        guard let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            log.error("adblock-rust conversion produced unparseable JSON")
-            return Output(entries: [], ruleCount: 0, skippedCount: 0, unconvertedCount: rules.count)
-        }
-        return Output(entries: entries, ruleCount: ruleCount,
+        return Output(json: json, ruleCount: ruleCount,
                       skippedCount: skipped, unconvertedCount: unconverted)
     }
 }
