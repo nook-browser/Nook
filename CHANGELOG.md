@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.8.1
+
+### Added
+
+- App icons, 23 to pick from in Settings > Appearance
+
+### Fixed
+
+- Double-clicking the top bar expands the window again
+- Full-screen windows reopen on the right display
+
 ## 1.8.0
 
 ### Added
