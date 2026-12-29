@@ -151,11 +151,15 @@ public enum LookupPageRenderer {
         let lede = page.map { "\(hasTimes ? "Times and prices are from" : "From") \(escaped(name($0)))\(updated)." } ?? ""
         return header(record, title: title(record), lede: lede) + answer.days.filter { live || !$0.stops.isEmpty || record.outcome == .done }.map { day in
             let id = "day-\(day.number)"
-            return "<section class=\"card day\" id=\"\(id)\" data-parts>" + (image(day.imageFile).map { "<div class=\"shown\" id=\"\(id)-pic\">\($0)</div>" } ?? "")
-                + "<div class=\"dayhead\" id=\"\(id)-head\"><p class=\"k\">Day <b>\(day.number)</b></p><h2>\(escaped(day.title))</h2></div>"
-                + (day.stops.isEmpty ? !live ? "" : waiting("div", id: "\(id)-wait") : "<ol id=\"\(id)-stops\" data-reveal>" + day.stops.map { stop in
-                    "<li><time>\(escaped(stop.time))</time><div><b>\(escaped(stop.name))</b>" + (stop.detail.isEmpty ? "" : "<p>\(escaped(stop.detail))</p>") + "</div></li>"
-                }.joined() + "</ol>") + "</section>"
+            let picture = image(day.imageFile).map { "<div class=\"shown\" id=\"\(id)-pic\">\($0)</div>" } ?? ""
+            let head = "<div class=\"dayhead\" id=\"\(id)-head\"><p class=\"k\">Day <b>\(day.number)</b></p><h2>\(escaped(day.title))</h2></div>"
+            let items: [String] = day.stops.map { stop in
+                let detail = stop.detail.isEmpty ? "" : "<p>\(escaped(stop.detail))</p>"
+                return "<li><time>\(escaped(stop.time))</time><div><b>\(escaped(stop.name))</b>\(detail)</div></li>"
+            }
+            var list = live ? waiting("div", id: "\(id)-wait") : ""
+            if !items.isEmpty { list = "<ol id=\"\(id)-stops\" data-reveal>\(items.joined())</ol>" }
+            return "<section class=\"card day\" id=\"\(id)\" data-parts>\(picture)\(head)\(list)</section>"
         }.joined() + sources(record)
     }
 
