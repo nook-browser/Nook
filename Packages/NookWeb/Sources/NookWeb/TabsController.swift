@@ -773,7 +773,7 @@ public final class TabsController {
         guard window.privateTree == nil else { return }
         // No window yet (attach runs first) or one in full screen keeps the frame it had.
         let saved = device.windows.first { $0.id == window.id }
-        let frame = window.windowHandle?.frameString ?? saved?.frame
+        let frame = window.windowHandle?.frameToSave(replacing: saved?.frame) ?? saved?.frame
         let record = WindowRecord(
             id: window.id, spaceID: window.spaceID, selectedItemBySpace: window.selectedItemBySpace,
             split: window.split, frame: frame,

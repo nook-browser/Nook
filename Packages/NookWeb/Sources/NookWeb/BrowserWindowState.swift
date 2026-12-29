@@ -14,8 +14,9 @@ import SwiftUI
 /// The platform window behind a `BrowserWindowState`. AppKit's `NSWindow` conforms in the app.
 @MainActor
 public protocol WindowHandle: AnyObject {
-    /// The frame as a string the same platform can parse back (`NSStringFromRect` on macOS).
-    var frameString: String? { get }
+    /// The frame to reopen at, given the one saved before, as a string the same platform can
+    /// parse back (`NSStringFromRect` on macOS).
+    func frameToSave(replacing saved: String?) -> String?
     func applyFrame(_ rectString: String)
     var isFullScreen: Bool { get }
     func enterFullScreen()

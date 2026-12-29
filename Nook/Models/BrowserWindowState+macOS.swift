@@ -10,8 +10,12 @@ import AppKit
 import NookWeb
 
 extension NSWindow: WindowHandle {
-    /// Nil in full screen, where the frame is the screen's and not the one to reopen at.
-    public var frameString: String? { styleMask.contains(.fullScreen) ? nil : NSStringFromRect(frame) }
+    /// In full screen the frame is the screen's, so the saved one is kept, on this display.
+    public func frameToSave(replacing saved: String?) -> String? {
+        guard isFullScreen else { return NSStringFromRect(frame) }
+        guard let saved, let screen else { return saved }
+        return NSStringFromRect(NSRectFromString(saved).moved(onto: screen.frame, visible: screen.visibleFrame))
+    }
 
     public func applyFrame(_ rectString: String) {
         let rect = NSRectFromString(rectString)
