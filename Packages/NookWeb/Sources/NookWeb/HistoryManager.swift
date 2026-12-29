@@ -169,6 +169,10 @@ public final class HistoryManager {
 
 @ModelActor
 actor HistoryStore {
+    /// SwiftData's own executor runs a call from the main actor on the main thread.
+    private nonisolated let queue = DispatchSerialQueue(label: "com.gstudios.nook.history", qos: .userInitiated)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
     private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Nook", category: "History")
     /// Past this age the autofill index is rebuilt, whatever it holds.
     private static let indexMaxAge: TimeInterval = 300

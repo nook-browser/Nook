@@ -14,6 +14,8 @@ struct HistoryRegression {
             return
         }
         let store = await Task.detached { HistoryStore(modelContainer: container) }.value
+        let onMain = await Task { @MainActor in await store.isOnMainThread() }.value
+        precondition(!onMain, "A call from the main actor must not run on the main thread")
         let profile = UUID(), other = UUID()
         let now = Date()
         let legacy = URL(string: "https://legacy.example")!
@@ -77,4 +79,8 @@ struct HistoryRegression {
         precondition(removed.count == 1099 && survivors.map(\.id) == [bulkRows.last!.id], "Bulk deletion must match its ids")
         print("PASS: range clearing, bulk deletion, index migration, profile isolation/adoption, batched writes, recency, localized paginated search, write ordering, incognito and retention across spaces")
     }
+}
+
+extension HistoryStore {
+    func isOnMainThread() -> Bool { Thread.isMainThread }
 }
