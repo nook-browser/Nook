@@ -1,5 +1,49 @@
 # Changelog
 
+## 1.8.0
+
+### Added
+
+- Clear history by time, Shift-click to select a range
+- Cancel downloads, with progress and time left in the Library
+- Find in Tabs & History with AI (#453)
+- Run extensions from Cmd-T (#450)
+- Calculator in Cmd-T, end with = (#451)
+- Separate search model for Look It Up (#452)
+- Allow an extension on every website from its prompt
+- Rapid-MLX as a local AI provider (#448)
+
+### Changed
+
+- Windows reopen in full screen
+- Links opened in the background load right away (#447)
+- Smoother typing in Cmd-T and sidebar scrolling
+
+### Ad Blocker
+
+- YouTube ads in tabs open at launch
+- Malware list updates again
+- Fewer pages blocked by mistake
+- List updates use less CPU and disk
+
+### Fixed
+
+- Extensions asking for the same site after every restart (#442)
+- Bitwarden's inline menu (#434)
+- Middle click also loading the link in the current tab (#433)
+- Window buttons covering the top bar with the sidebar on the right (#449)
+- Swiping spaces with Cmd-T open (#446)
+- Quick swipes landing on the wrong space (#445)
+- F1 to F12 in custom shortcuts (#439)
+- Empty Favorites box when not dragging (#437)
+- One-time sign-in links used up before the page loads
+- Hidden tabs holding on to audio output
+- Bugs
+
+### Thanks
+
+- @autaut03, @lucasfth, @raullenchai
+
 ## 1.7.0
 
 ### Added
