@@ -106,12 +106,16 @@ struct LookupTextCheck {
         // a main that never closes is read as text around its article
         precondition(LookupText.page(fromHTML: "<body><main>Intro " + story(1) + "</body>", baseURL: e).text.contains("Story 1"))
         // many articles: each is paired with its own closing tag in one pass, not one pass to the end per article
-        let long = "<body><main>" + (1...600).map(story).joined() + "</main></body>"
-        precondition(long.utf8.count > 1_300_000)
-        let tookLong = seconds { _ = LookupText.page(fromHTML: long, baseURL: e) }
-        precondition(tookLong < 1, "600 articles took \(tookLong) s")
-        let tookMany = seconds { _ = LookupText.page(fromHTML: "<body>" + String(repeating: story(0), count: 600) + "</body>", baseURL: e) }
-        precondition(tookMany < 1, "600 sibling articles took \(tookMany) s")
+        // Four times the articles takes about 4 times as long; a pass to the end per article took 15.
+        func growth(_ html: (Int) -> String) -> Double {
+            let few = html(150), many = html(600)
+            let tookFew = seconds { _ = LookupText.page(fromHTML: few, baseURL: e) }
+            return seconds { _ = LookupText.page(fromHTML: many, baseURL: e) } / tookFew
+        }
+        let nested = growth { "<body><main>" + (1...$0).map(story).joined() + "</main></body>" }
+        precondition(nested < 8, "4 times the articles took \(nested) times as long")
+        let siblings = growth { "<body>" + String(repeating: story(0), count: $0) + "</body>" }
+        precondition(siblings < 8, "4 times the sibling articles took \(siblings) times as long")
         // an element left open is read as text, as before
         precondition(LookupText.page(fromHTML: "<body><nav>Menu<p>Kept text</p>", baseURL: e).text == "Menu\nKept text")
         precondition(LookupText.page(fromHTML: "<title>Never closed", baseURL: e).title == nil)
