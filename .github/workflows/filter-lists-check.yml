@@ -14,7 +14,7 @@ permissions:
 jobs:
   check:
     name: Convert the live lists
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Checkout code

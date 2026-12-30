@@ -1,9 +1,9 @@
 name: macOS Compatibility Build
 
+# Not on push: GitHub's Mac runners are often out of capacity, and a job that gets none within
+# 15 minutes counts as failed. Start it by hand on develop before tagging a release.
 on:
   pull_request:
-  push:
-    branches: [develop]
   workflow_dispatch:
 
 permissions:
