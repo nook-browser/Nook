@@ -9,7 +9,8 @@ extension CloudSyncEngine {
         guard syncEngine === engine else { return }
         switch event {
         case .stateUpdate(let update):
-            saveStateSerialization(update.stateSerialization)
+            // Never checkpoint a token ahead of its corresponding server rows.
+            if !needsServerBaseline, saveSnapshot() { saveStateSerialization(update.stateSerialization) }
         case .accountChange(let change):
             handleAccountChange(change)
         case .fetchedDatabaseChanges(let changes):
@@ -19,23 +20,44 @@ extension CloudSyncEngine {
                                 deletedIDs: changes.deletions.map(\.recordID))
         case .sentRecordZoneChanges(let sent):
             handleSentRecordZoneChanges(sent)
-        case .willFetchChanges, .willSendChanges:
+        case .willFetchChanges:
+            if status != .quotaExceeded { status = .syncing }
+        case .willSendChanges:
+            sendHadQuotaFailure = false
+            sendSavedRecord = false
             if status != .quotaExceeded { status = .syncing }
         case .didFetchChanges:
             delegate?.syncFetchDidComplete()
-            if status == .syncing { status = .synced }
+            if status == .syncing, !needsServerBaseline { status = .synced }
+        case .didFetchRecordZoneChanges(let result):
+            if needsServerBaseline, result.zoneID == RecordMapper.zoneID, result.error == nil {
+                needsServerBaseline = false
+                delegate?.syncFetchDidComplete()
+                noteLocalChange()
+            }
         case .didSendChanges:
-            if status == .syncing { status = .synced }
-        case .sentDatabaseChanges, .willFetchRecordZoneChanges, .didFetchRecordZoneChanges:
+            completeSendCycle()
+        case .sentDatabaseChanges(let changes):
+            if needsServerBaseline, changes.savedZones.contains(where: { $0.zoneID == RecordMapper.zoneID }) {
+                fetchServerBaseline()
+            }
+        case .willFetchRecordZoneChanges:
             break
         @unknown default:
             break
         }
     }
 
+    func completeSendCycle() {
+        if sendHadQuotaFailure { status = .quotaExceeded }
+        else if (status == .syncing && !needsServerBaseline) || (status == .quotaExceeded && sendSavedRecord) {
+            status = .synced
+        }
+    }
+
     public func nextRecordZoneChangeBatch(_ context: CKSyncEngine.SendChangesContext,
                                           syncEngine: CKSyncEngine) async -> CKSyncEngine.RecordZoneChangeBatch? {
-        guard syncEngine === engine else { return nil }
+        guard syncEngine === engine, !needsServerBaseline else { return nil }
         let scope = context.options.scope
         let pending = syncEngine.state.pendingRecordZoneChanges.filter { scope.contains($0) }
         guard !pending.isEmpty, let tree = delegate?.syncCurrentTree else { return nil }
@@ -76,6 +98,7 @@ extension CloudSyncEngine {
         case .signOut, .switchAccounts:
             log.info("iCloud account changed; sync stopped and state discarded")
             stop(discardState: true)
+            delegate?.syncDisabledRemotely()
         case .signIn:
             break
         @unknown default:
@@ -92,6 +115,7 @@ extension CloudSyncEngine {
                 saveSnapshot()
                 refreshOtherDevices()
                 lastPublishedTabs = nil
+                lastDevicePublishDate = nil
                 engine?.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: RecordMapper.zoneID))])
                 noteLocalChange()
             case .disable:
@@ -104,6 +128,8 @@ extension CloudSyncEngine {
     }
 
     private func handleSentRecordZoneChanges(_ sent: CKSyncEngine.Event.SentRecordZoneChanges) {
+        sendSavedRecord = sendSavedRecord || !sent.savedRecords.isEmpty
+        var needsItemDiff = false
         for record in sent.savedRecords {
             switch record.recordType {
             case SyncRecordType.space:
@@ -115,9 +141,14 @@ extension CloudSyncEngine {
                 if let item = RecordMapper.item(from: record) {
                     snapshot.items[item.id] = item
                     snapshot.systemFields[item.id] = SyncRecordProvider.systemFields(of: record)
+                    snapshot.legacyLiveSourceIDs?.remove(item.id)
+                    if item.deletedAt != nil { snapshot.scopeExits?[item.id] = nil }
+                    if let local = delegate?.syncCurrentTree {
+                        needsItemDiff = needsItemDiff || local.items[item.id] != item
+                    }
                 }
             case SyncRecordType.device:
-                snapshot.systemFields[deviceID] = SyncRecordProvider.systemFields(of: record)
+                acknowledgeDeviceRecord(record)
             default:
                 break
             }
@@ -127,9 +158,14 @@ extension CloudSyncEngine {
                 snapshot.spaces[id] = nil
                 snapshot.items[id] = nil
                 snapshot.systemFields[id] = nil
+            } else if deletion.recordName.hasPrefix("device-"),
+                      let id = UUID(uuidString: String(deletion.recordName.dropFirst("device-".count))) {
+                snapshot.devices[id] = nil
+                snapshot.systemFields[id] = nil
             }
         }
         saveSnapshot()
+        if needsItemDiff { noteLocalChange() }
         var conflicts: [CKRecord] = []
         for failure in sent.failedRecordSaves {
             if failure.error.code == .serverRecordChanged, let server = failure.error.serverRecord {
@@ -147,6 +183,14 @@ extension CloudSyncEngine {
         }
     }
 
+    func acknowledgeDeviceRecord(_ record: CKRecord) {
+        guard record.recordID == deviceRecordID, let payload = DeviceTabs.payload(from: record) else { return }
+        snapshot.systemFields[deviceID] = SyncRecordProvider.systemFields(of: record)
+        lastPublishedTabs = payload.tabs
+        lastDevicePublishDate = payload.lastSeen
+        noteLocalChange()
+    }
+
     private func handleSaveFailure(_ failure: CKSyncEngine.Event.SentRecordZoneChanges.FailedRecordSave) {
         let recordID = failure.record.recordID
         switch failure.error.code {
@@ -155,9 +199,17 @@ extension CloudSyncEngine {
             engine?.state.add(pendingRecordZoneChanges: [.saveRecord(recordID)])
         case .unknownItem:
             // Deleted server-side; drop stale system fields and save fresh.
-            if let id = UUID(uuidString: recordID.recordName) { snapshot.systemFields[id] = nil }
+            // Device records have a "device-" prefix; strip it before parsing UUID.
+            let recordName = recordID.recordName
+            if recordName.hasPrefix("device-"),
+               let id = UUID(uuidString: String(recordName.dropFirst("device-".count))) {
+                snapshot.systemFields[id] = nil
+            } else if let id = UUID(uuidString: recordName) {
+                snapshot.systemFields[id] = nil
+            }
             engine?.state.add(pendingRecordZoneChanges: [.saveRecord(recordID)])
         case .quotaExceeded:
+            sendHadQuotaFailure = true
             status = .quotaExceeded
             log.error("iCloud quota exceeded; sync paused")
         default:

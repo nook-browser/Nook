@@ -61,6 +61,65 @@ struct LifecycleTests {
         #expect(engine.status == .off)
     }
 
+    @Test func unchangedDevicePresenceIsRateLimited() {
+        let engine = makeEngine()
+        let now = Date(timeIntervalSince1970: 1_000)
+        #expect(engine.shouldPublishDevice([], now: now))
+        engine.lastPublishedTabs = []
+        engine.lastDevicePublishDate = now
+        #expect(!engine.shouldPublishDevice([], now: now.addingTimeInterval(30)))
+        #expect(engine.shouldPublishDevice([], now: now.addingTimeInterval(86_400)))
+        let tab = DeviceTabsPayload.Tab(url: URL(string: "https://example.com")!, title: "New", spaceID: UUID())
+        #expect(engine.shouldPublishDevice([tab], now: now.addingTimeInterval(30)))
+    }
+
+    @Test func acknowledgedDevicePayloadSupersedesEarlierQueuedTabs() {
+        let engine = makeEngine()
+        let now = Date(timeIntervalSince1970: 1_000)
+        let a = DeviceTabsPayload.Tab(url: URL(string: "https://a.example")!, title: "A", spaceID: UUID())
+        let b = DeviceTabsPayload.Tab(url: URL(string: "https://b.example")!, title: "B", spaceID: a.spaceID)
+        engine.lastPublishedTabs = [a]
+        engine.lastDevicePublishDate = now
+        let upload = DeviceTabsPayload(deviceID: engine.deviceID, name: "Test Mac", lastSeen: now, tabs: [b])
+        engine.acknowledgeDeviceRecord(DeviceTabs.record(for: upload, base: nil))
+        #expect(engine.lastPublishedTabs == [b])
+        #expect(engine.shouldPublishDevice([a], now: now))
+        #expect(!engine.shouldPublishDevice([b], now: now))
+    }
+
+    @Test func quotaFailureWinsOverAnySuccessInTheSameSend() {
+        let engine = makeEngine()
+        engine.status = .quotaExceeded
+        engine.sendHadQuotaFailure = true
+        engine.sendSavedRecord = true
+        engine.completeSendCycle()
+        #expect(engine.status == .quotaExceeded)
+        engine.sendHadQuotaFailure = false
+        engine.sendSavedRecord = false
+        engine.completeSendCycle()
+        #expect(engine.status == .quotaExceeded)
+        engine.sendSavedRecord = true
+        engine.completeSendCycle()
+        #expect(engine.status == .synced)
+    }
+
+    @Test func failedDeletionLeavesStateAndAllowsRetry() async throws {
+        let engine = makeEngine()
+        let space = retainedSpace()
+        engine.snapshot.spaces[space.id] = space
+        await #expect(throws: CKError.self) {
+            try await engine.deleteCloudData { throw CKError(.networkUnavailable) }
+        }
+        #expect(!engine.deletingCloudData)
+        #expect(engine.snapshot.spaces[space.id] == space)
+        try await engine.deleteCloudData {
+            #expect(engine.deletingCloudData)
+            throw CKError(.zoneNotFound)
+        }
+        #expect(!engine.deletingCloudData)
+        #expect(engine.snapshot.spaces.isEmpty)
+    }
+
     // M10: a session that never configured the engine holds an empty in-memory
     // snapshot; its quit flush must keep the retained file intact.
     @Test func quitFlushKeepsRetainedSnapshotWhenSyncNeverRan() throws {

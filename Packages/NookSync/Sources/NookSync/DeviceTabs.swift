@@ -38,7 +38,7 @@ public enum DeviceTabs {
     /// folder contents in place. Pinned, favorites and tombstones never appear.
     public static func payload(tree: TabTree, deviceID: UUID, name: String, now: Date = Date()) -> DeviceTabsPayload {
         var tabs: [DeviceTabsPayload.Tab] = []
-        for space in tree.orderedSpaces {
+        for space in tree.orderedSpaces where !space.isAgent {
             collect(tree: tree, parent: .tabs(spaceID: space.id), spaceID: space.id, into: &tabs)
         }
         return DeviceTabsPayload(deviceID: deviceID, name: name, lastSeen: now, tabs: tabs)
@@ -52,8 +52,9 @@ public enum DeviceTabs {
                 tabs.append(.init(url: url, title: child.displayTitle.isEmpty ? pageTitle : child.displayTitle,
                                   spaceID: spaceID))
             case .folder:
-                collect(tree: tree, parent: .folder(itemID: child.id), spaceID: spaceID, into: &tabs)
+                break
             }
+            collect(tree: tree, parent: .folder(itemID: child.id), spaceID: spaceID, into: &tabs)
         }
     }
 

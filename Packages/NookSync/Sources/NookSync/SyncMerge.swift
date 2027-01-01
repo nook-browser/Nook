@@ -34,10 +34,15 @@ public enum SyncMerge {
         }
 
         for incoming in remote.items {
-            // An id the local device holds in its tabs section left the synced scope
-            // here; nothing remote moves it back (the scope-exit tombstone wins later).
-            if items[incoming.id] != nil, case .tabs = tree.section(of: incoming.id) { continue }
-            if let local = items[incoming.id], local.modifiedAt > incoming.modifiedAt { continue }
+            if let local = items[incoming.id] {
+                if case .tabs = tree.section(of: incoming.id),
+                   !tree.hasRepairPlacement(inAncestryOf: incoming.id) {
+                    // A deliberate scope exit is device-local, even against a
+                    // newer folder-placement record or a remote tombstone.
+                    continue
+                }
+                if local.modifiedAt > incoming.modifiedAt { continue }
+            }
             items[incoming.id] = incoming
         }
 

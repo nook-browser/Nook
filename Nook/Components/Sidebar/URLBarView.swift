@@ -439,6 +439,14 @@ struct URLBarView: View {
     private func beginEditing(_ address: String) {
         searchManager.setTabs(browserManager.tabs, window: windowState)
         searchManager.setHistoryManager(browserManager.historyManager)
+        searchManager.setRemoteTabs { [weak browserManager] in
+            guard let devices = browserManager?.tabs.syncEngine?.otherDevices else { return [] }
+            return devices.flatMap { device in
+                device.tabs.map {
+                    SearchManager.RemoteTabMatch(url: $0.url, title: $0.title, deviceName: device.name)
+                }
+            }
+        }
         prefilledAddress = address
         addressText = address
         selectedSuggestion = nil

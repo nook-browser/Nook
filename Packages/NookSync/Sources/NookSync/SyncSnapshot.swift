@@ -13,20 +13,79 @@ public struct SyncSnapshot: Codable, Equatable, Sendable {
     /// Device records by device id, own included. Kept here because an
     /// incremental fetch never redelivers an unchanged record.
     public var devices: [UUID: DeviceTabsPayload] = [:]
+    // Optional on disk for snapshots written before scope exits were journaled.
+    var scopeExits: [UUID: Date]?
+    var legacyLiveSourceIDs: Set<UUID>?
+    /// True when a valid snapshot (empty or not) was loaded. False when the file
+    /// was missing, corrupt, or could not be decoded. This lets the engine
+    /// distinguish a clean slate from a failed load when retained CKSyncEngine
+    /// state exists. Not persisted — reset on every load. Excluded from equality
+    /// so round-trip tests pass.
+    public var snapshotLoaded = false
 
     public init() {}
+
+    // MARK: - Codable (snapshotLoaded is runtime-only)
+
+    private enum CodingKeys: String, CodingKey {
+        case spaces, items, systemFields, devices, scopeExits, legacyLiveSourceIDs
+    }
+
+    // MARK: - Equatable (snapshotLoad is runtime-only)
+
+    public static func == (lhs: SyncSnapshot, rhs: SyncSnapshot) -> Bool {
+        lhs.spaces == rhs.spaces &&
+        lhs.items == rhs.items &&
+        lhs.systemFields == rhs.systemFields &&
+        lhs.devices == rhs.devices &&
+        lhs.scopeExits == rhs.scopeExits &&
+        lhs.legacyLiveSourceIDs == rhs.legacyLiveSourceIDs
+    }
 
     public func save(to url: URL) throws {
         try JSONEncoder().encode(self).write(to: url, options: .atomic)
     }
 
-    /// Missing or corrupt file loads empty: the next diff re-uploads everything,
-    /// which converges through LWW rather than losing anything.
+    /// Missing or corrupt file loads empty with snapshotLoaded false so the
+    /// engine can drop its old change token and fetch a fresh baseline.
     public static func load(from url: URL) -> SyncSnapshot {
         guard let data = try? Data(contentsOf: url),
-              let snapshot = try? JSONDecoder().decode(SyncSnapshot.self, from: data)
+              var snapshot = try? JSONDecoder().decode(SyncSnapshot.self, from: data)
         else { return SyncSnapshot() }
+        snapshot.snapshotLoaded = true
         return snapshot
+    }
+
+    var recoveryBatch: RemoteBatch {
+        .init(spaces: Array(spaces.values), items: items.values.filter { scopeExits?[$0.id] == nil }, deletions: [])
+    }
+
+    /// Keep a deliberate exit even when the regular tab is subsequently closed.
+    mutating func recordScopeExits(in tree: TabTree, now: Date = Date()) -> Bool {
+        var intents = scopeExits ?? [:]
+        for (id, row) in items where row.deletedAt == nil && tree.items[id] != nil {
+            if isScopeExit(id, in: tree) { intents[id] = intents[id] ?? now }
+            else { intents[id] = nil }
+        }
+        guard intents != (scopeExits ?? [:]) else { return false }
+        scopeExits = intents
+        return true
+    }
+
+    private func isScopeExit(_ id: UUID, in tree: TabTree) -> Bool {
+        guard case .tabs = tree.section(of: id) else { return false }
+        return !tree.hasRepairPlacement(inAncestryOf: id) && syncedSection(of: id) != nil
+    }
+
+    func scopeExitTombstone(_ id: UUID, in tree: TabTree, now: Date) -> Item? {
+        guard var row = items[id], row.deletedAt == nil else { return nil }
+        if tree.items[id] != nil {
+            guard isScopeExit(id, in: tree) else { return nil }
+        } else if scopeExits?[id] == nil { return nil }
+        let stamp = max(scopeExits?[id] ?? now, row.modifiedAt)
+        row.deletedAt = stamp
+        row.modifiedAt = stamp
+        return row
     }
 
     /// The favorites or pinned section a row sits under by the server's own
@@ -41,7 +100,11 @@ public struct SyncSnapshot: Codable, Equatable, Sendable {
             parent = folder.parent
         }
         switch parent {
-        case .favorites, .pinned: return parent
+        case .favorites(let spaceID), .pinned(let spaceID):
+            // Only treat the section as resolved when the root space exists in the
+            // snapshot. An unresolved chain never proves a user scope exit.
+            if spaces[spaceID] != nil { return parent }
+            return nil
         case .tabs, .folder: return nil
         }
     }
@@ -64,8 +127,12 @@ public enum SyncDiff {
         for space in tree.spaces.values where snapshot.spaces[space.id] != space {
             out.upsertSpaces.append(space)
         }
-        for id in snapshot.spaces.keys where tree.spaces[id] == nil {
-            out.deleteIDs.append(id)
+        // The local store can lag the snapshot after a crash or backup restore.
+        // Missing rows are never delete intent. Local deletions produce dated
+        // tombstones; only an expired server tombstone can be hard-deleted.
+        let purgeBefore = now.addingTimeInterval(-TabTree.tombstoneLifetime)
+        for (id, row) in snapshot.spaces where tree.spaces[id] == nil {
+            if let deletedAt = row.deletedAt, deletedAt < purgeBefore { out.deleteIDs.append(id) }
         }
 
         // Items the diff considers part of the synced scope right now. An
@@ -76,7 +143,9 @@ public enum SyncDiff {
             switch tree.section(of: item.id) {
             case .favorites, .pinned:
                 held.insert(item.id)
-                if snapshot.items[item.id] != item { out.upsertItems.append(item) }
+                if snapshot.items[item.id] != item || snapshot.legacyLiveSourceIDs?.contains(item.id) == true {
+                    out.upsertItems.append(item)
+                }
             case nil:
                 held.insert(item.id)
             case .tabs, .folder:
@@ -85,14 +154,10 @@ public enum SyncDiff {
         }
 
         for (id, row) in snapshot.items where !held.contains(id) {
-            if tree.items[id] == nil {
-                out.deleteIDs.append(id)
-            } else if row.deletedAt == nil, case .tabs = tree.section(of: id),
-                      snapshot.syncedSection(of: id) != nil {
-                var tombstone = row
-                tombstone.deletedAt = now
-                tombstone.modifiedAt = now
+            if let tombstone = snapshot.scopeExitTombstone(id, in: tree, now: now) {
                 out.upsertItems.append(tombstone)
+            } else if tree.items[id] == nil, let deletedAt = row.deletedAt, deletedAt < purgeBefore {
+                out.deleteIDs.append(id)
             }
         }
         return out

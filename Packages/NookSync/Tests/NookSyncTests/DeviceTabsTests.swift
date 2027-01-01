@@ -46,6 +46,27 @@ struct DeviceTabsTests {
         #expect(payload.tabs.map(\.spaceID) == [spaceA, spaceA, spaceB])
     }
 
+    @Test func agentSpaceIsNeverPublished() throws {
+        var tree = makeTree()
+        let agent = try #require(tree.ensureAgentSpace(loginsFrom: spaceA)?.id)
+        try tree.createTab(url: URL(string: "https://agent.example")!, title: "Agent",
+                           in: .tabs(spaceID: agent), after: nil)
+        let payload = DeviceTabs.payload(tree: tree, deviceID: deviceID, name: "Studio", now: t0)
+        #expect(payload.tabs.map(\.title) == ["A1", "A2", "B1"])
+    }
+
+    @Test func publishesParentTabsAndTheirTrailDescendantsInOrder() throws {
+        var tree = makeTree()
+        let parent = try #require(tree.children(of: .tabs(spaceID: spaceA)).first?.id)
+        let child = UUID()
+        try tree.createTab(id: child, url: URL(string: "https://child.example")!, title: "Child",
+                           in: .folder(itemID: parent), after: nil)
+        try tree.createTab(url: URL(string: "https://grandchild.example")!, title: "Grandchild",
+                           in: .folder(itemID: child), after: nil)
+        let payload = DeviceTabs.payload(tree: tree, deviceID: deviceID, name: "Studio", now: t0)
+        #expect(payload.tabs.map(\.title) == ["A1", "Child", "Grandchild", "A2", "B1"])
+    }
+
     @Test func recordRoundTrip() {
         let payload = DeviceTabs.payload(tree: makeTree(), deviceID: deviceID, name: "Studio", now: t0)
         let record = DeviceTabs.record(for: payload, base: nil)

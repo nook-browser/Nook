@@ -11,9 +11,11 @@ public protocol CloudSyncEngineDelegate: AnyObject {
     /// End of a fetch cycle. The delegate runs `repair` here, never per batch,
     /// so a child whose folder arrives in a later batch is not ejected.
     func syncFetchDidComplete()
-    /// The user deleted Nook's iCloud data from elsewhere. The engine has
-    /// stopped; the delegate turns the setting off so a relaunch does not
-    /// upload everything again.
+    /// The user deleted Nook's iCloud data from elsewhere, or the iCloud account
+    /// changed (sign-out or switch accounts). The engine has stopped; the delegate
+    /// turns the setting off so a relaunch does not upload everything again.
+    /// If resuming after sign-out is supported, only restart when the stored
+    /// account identity matches.
     func syncDisabledRemotely()
 }
 
@@ -53,7 +55,12 @@ public final class CloudSyncEngine: CKSyncEngineDelegate {
     /// that never synced holds an empty in-memory snapshot; flushing that at
     /// quit would clobber the retained file from an earlier enabled session.
     @ObservationIgnored var snapshotLoaded = false
-    @ObservationIgnored var deletingCloudData = false
+    public internal(set) var deletingCloudData = false
+    @ObservationIgnored var needsServerBaseline = false
+    @ObservationIgnored var sendHadQuotaFailure = false
+    @ObservationIgnored var sendSavedRecord = false
+    @ObservationIgnored var presenceTask: Task<Void, Never>?
+    @ObservationIgnored var lastDevicePublishDate: Date?
     @ObservationIgnored var diffScheduled = false
     @ObservationIgnored var devicePublishScheduled = false
     @ObservationIgnored var lastPublishedTabs: [DeviceTabsPayload.Tab]?
@@ -120,22 +127,54 @@ public final class CloudSyncEngine: CKSyncEngineDelegate {
     private func configureEngine() {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         snapshot = SyncSnapshot.load(from: snapshotURL)
+        if snapshot.legacyLiveSourceIDs == nil {
+            snapshot.legacyLiveSourceIDs = Set(snapshot.items.values.filter { $0.live != nil }.map(\.id))
+        }
+        // A retained change token is only meaningful with its matching server rows.
+        let state = snapshot.snapshotLoaded ? loadStateSerialization() : nil
+        needsServerBaseline = state == nil
         snapshotLoaded = true
+        if needsServerBaseline { try? FileManager.default.removeItem(at: stateURL) }
+        if snapshot.snapshotLoaded {
+            // Reapply known rows before diffing. The previous fetch may have
+            // saved the snapshot just before a crash or local backup restore.
+            let retained = snapshot.recoveryBatch
+            if !retained.isEmpty { delegate?.syncApplyRemote(retained) }
+            delegate?.syncFetchDidComplete()
+        }
         refreshOtherDevices()
         let database = CKContainer(identifier: containerID).privateCloudDatabase
-        let configuration = CKSyncEngine.Configuration(
-            database: database,
-            stateSerialization: loadStateSerialization(),
-            delegate: self
-        )
+        let configuration = CKSyncEngine.Configuration(database: database, stateSerialization: state, delegate: self)
         let engine = CKSyncEngine(configuration)
         self.engine = engine
-        if snapshot.spaces.isEmpty && snapshot.items.isEmpty {
+        if needsServerBaseline {
+            // Saving an existing zone is harmless. Wait for a successful fetch
+            // of that zone before scheduling any record changes.
             engine.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: RecordMapper.zoneID))])
+            fetchServerBaseline()
+        } else {
+            noteLocalChange()
         }
-        status = .synced
-        noteLocalChange()
+        presenceTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(Self.presenceRefreshInterval)) }
+                catch { return }
+                self?.publishDeviceRecordIfChanged()
+            }
+        }
         log.info("Sync engine started")
+    }
+
+    func fetchServerBaseline() {
+        guard needsServerBaseline, let engine else { return }
+        Task { [weak self] in
+            do {
+                try await engine.fetchChanges(.init(scope: .zoneIDs([RecordMapper.zoneID])))
+            } catch {
+                guard let self, self.engine === engine, self.needsServerBaseline else { return }
+                self.log.error("Initial iCloud fetch failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 
     public func stop(discardState: Bool) {
@@ -145,6 +184,11 @@ public final class CloudSyncEngine: CKSyncEngineDelegate {
         status = .off
         otherDevices = []
         lastPublishedTabs = nil
+        lastDevicePublishDate = nil
+        presenceTask?.cancel()
+        presenceTask = nil
+        diffScheduled = false
+        devicePublishScheduled = false
         if discardState {
             snapshot = SyncSnapshot()
             snapshotLoaded = false
@@ -158,7 +202,9 @@ public final class CloudSyncEngine: CKSyncEngineDelegate {
 
     /// Called after every TabsController save. Cheap; real work is coalesced.
     public func noteLocalChange() {
-        guard engine != nil else { return }
+        guard engine != nil, let tree = delegate?.syncCurrentTree else { return }
+        if snapshot.recordScopeExits(in: tree) { saveSnapshot() }
+        guard !needsServerBaseline else { return }
         scheduleDiff()
         scheduleDevicePublish()
     }
@@ -166,16 +212,17 @@ public final class CloudSyncEngine: CKSyncEngineDelegate {
     private func scheduleDiff() {
         guard !diffScheduled else { return }
         diffScheduled = true
+        let generation = lifecycleGeneration
         Task { [weak self] in
             try? await Task.sleep(for: Self.diffCoalesce)
-            guard let self else { return }
+            guard let self, self.lifecycleGeneration == generation else { return }
             self.diffScheduled = false
             self.runDiff()
         }
     }
 
     func runDiff() {
-        guard let engine, let tree = delegate?.syncCurrentTree else { return }
+        guard let engine, !needsServerBaseline, let tree = delegate?.syncCurrentTree else { return }
         let changes = SyncDiff.changes(tree: tree, snapshot: snapshot)
         guard !changes.isEmpty else { return }
         var pending: [CKSyncEngine.PendingRecordZoneChange] = []
@@ -188,20 +235,28 @@ public final class CloudSyncEngine: CKSyncEngineDelegate {
     private func scheduleDevicePublish() {
         guard !devicePublishScheduled else { return }
         devicePublishScheduled = true
+        let generation = lifecycleGeneration
         Task { [weak self] in
             try? await Task.sleep(for: Self.devicePublishInterval)
-            guard let self else { return }
+            guard let self, self.lifecycleGeneration == generation else { return }
             self.devicePublishScheduled = false
             self.publishDeviceRecordIfChanged()
         }
     }
 
-    func publishDeviceRecordIfChanged() {
-        guard let engine, let tree = delegate?.syncCurrentTree else { return }
-        let tabs = DeviceTabs.payload(tree: tree, deviceID: deviceID, name: deviceName).tabs
-        guard tabs != lastPublishedTabs else { return }
-        lastPublishedTabs = tabs
+    static let presenceRefreshInterval: TimeInterval = 24 * 60 * 60
+
+    func publishDeviceRecordIfChanged(now: Date = Date()) {
+        guard let engine, !needsServerBaseline, let tree = delegate?.syncCurrentTree else { return }
+        let tabs = DeviceTabs.payload(tree: tree, deviceID: deviceID, name: deviceName, now: now).tabs
+        guard shouldPublishDevice(tabs, now: now) else { return }
         engine.state.add(pendingRecordZoneChanges: [.saveRecord(deviceRecordID)])
+    }
+
+    func shouldPublishDevice(_ tabs: [DeviceTabsPayload.Tab], now: Date) -> Bool {
+        tabs != lastPublishedTabs || (lastDevicePublishDate.map {
+            now.timeIntervalSince($0) >= Self.presenceRefreshInterval
+        } ?? true)
     }
 
     /// Best effort at quit, next to TabStore.flushSync.
@@ -234,23 +289,51 @@ public final class CloudSyncEngine: CKSyncEngineDelegate {
     /// Stops first: a live engine answers the deletion's zoneNotFound errors
     /// by creating the zone again. The flag keeps start() from configuring a
     /// new engine while the zone deletion is in flight.
-    public func deleteCloudData() async {
-        stop(discardState: true)
+    public func deleteCloudData() async throws {
+        try await deleteCloudData {
+            let database = CKContainer(identifier: containerID).privateCloudDatabase
+            let result = try await database.modifyRecordZones(saving: [], deleting: [RecordMapper.zoneID])
+            guard let deletion = result.deleteResults[RecordMapper.zoneID] else {
+                throw CloudDeletionError.missingResult
+            }
+            try deletion.get()
+        }
+    }
+
+    enum CloudDeletionError: LocalizedError {
+        case missingResult
+
+        var errorDescription: String? { "iCloud did not confirm that Nook data was deleted." }
+    }
+
+    func deleteCloudData(using removeZone: () async throws -> Void) async throws {
+        guard !deletingCloudData else { return }
         deletingCloudData = true
-        let database = CKContainer(identifier: containerID).privateCloudDatabase
+        defer { deletingCloudData = false }
+        stop(discardState: false)
         do {
-            _ = try await database.modifyRecordZones(saving: [], deleting: [RecordMapper.zoneID])
+            try await removeZone()
+        } catch let error as CKError where error.code == .zoneNotFound {
+            // The desired state already exists.
         } catch {
             log.error("Zone delete failed: \(error.localizedDescription, privacy: .public)")
+            throw error
         }
-        deletingCloudData = false
+        stop(discardState: true)
     }
 
     // MARK: - Persistence
 
-    func saveSnapshot() {
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try? snapshot.save(to: snapshotURL)
+    @discardableResult
+    func saveSnapshot() -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try snapshot.save(to: snapshotURL)
+            return true
+        } catch {
+            log.error("Sync snapshot could not be saved: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
     }
 
     func loadStateSerialization() -> CKSyncEngine.State.Serialization? {

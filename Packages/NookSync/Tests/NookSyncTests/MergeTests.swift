@@ -101,6 +101,25 @@ struct MergeTests {
         #expect(merged.scope(of: childID) == .synced)
     }
 
+    @Test func concurrentDeletesRecoverAUserSpaceWithoutRevivingTombstones() throws {
+        let otherID = UUID()
+        var tree = TabTree(spaces: [space(), space(otherID)])
+        let agent = try #require(tree.ensureAgentSpace(loginsFrom: spaceID)?.id)
+        _ = try tree.deleteSpace(spaceID, now: t1)
+        var incoming = space(otherID, modifiedAt: t1)
+        incoming.deletedAt = t1
+        let batch = RemoteBatch(spaces: [incoming], items: [], deletions: [])
+        var (merged, _) = SyncMerge.merge(batch, into: tree)
+        #expect(merged.orderedSpaces.map(\.id) == [agent])
+        let repaired = merged.repair(now: t2, ensureUserSpace: true)
+        #expect(repaired)
+        #expect(merged.orderedSpaces.filter { !$0.isAgent }.count == 1)
+        #expect(merged.spaces[spaceID]?.deletedAt == t1)
+        #expect(merged.spaces[otherID]?.deletedAt == t1)
+        let repairedAgain = merged.repair(now: t2, ensureUserSpace: true)
+        #expect(!repairedAgain)
+    }
+
     @Test func firstSyncUnion() {
         let otherSpace = UUID()
         let tree = TabTree(spaces: [space()])
@@ -108,6 +127,25 @@ struct MergeTests {
         let (merged, _) = SyncMerge.merge(remote, into: tree)
         #expect(merged.space(spaceID) != nil)
         #expect(merged.space(otherSpace) != nil)
+    }
+
+    @Test func organizerUndoTombstonesPinnedFolderWithoutChangingRemoteRemovalSemantics() throws {
+        let folder = Item(parent: .pinned(spaceID: spaceID), order: OrderKey("V"), kind: .folder, modifiedAt: t0)
+        var tree = TabTree(spaces: [space()], items: [folder])
+        var undo = Change()
+        undo.items.updateValue(nil, forKey: folder.id)
+        var snapshot = SyncSnapshot()
+        snapshot.items[folder.id] = folder
+        snapshot.spaces[spaceID] = space()
+        let redo = tree.apply(undo, tombstoneSyncedRemovals: true, now: t1)
+        let changes = SyncDiff.changes(tree: tree, snapshot: snapshot, now: t1)
+        #expect(changes.upsertItems.first?.deletedAt == t1)
+        #expect(tree.item(folder.id) == nil)
+        tree.apply(redo)
+        #expect(tree.item(folder.id) == folder)
+        tree.apply(undo)
+        #expect(tree.items[folder.id] == nil)
+        #expect(SyncDiff.changes(tree: tree, snapshot: snapshot, now: t1).isEmpty)
     }
 
     @Test func remoteDeletionRemovesTombstoneOnly() {
@@ -124,6 +162,74 @@ struct MergeTests {
 }
 
 extension MergeTests {
+    @Test func newerFolderTombstoneCannotDeleteARegularTab() throws {
+        let id = UUID()
+        let folderID = UUID()
+        let folder = Item(id: folderID, parent: .pinned(spaceID: spaceID), order: OrderKey("V"),
+                          kind: .folder, modifiedAt: t0)
+        let pin = pinnedTab(id, modifiedAt: t0, parent: .folder(itemID: folderID))
+        var tree = TabTree(spaces: [space()], items: [folder, pin])
+        try tree.move(id, to: .tabs(spaceID: spaceID), after: nil, now: t1)
+        for deletion in [nil, t2] {
+            let incoming = pinnedTab(id, modifiedAt: t2, deletedAt: deletion, parent: pin.parent)
+            let batch = RemoteBatch(spaces: [], items: [incoming], deletions: [])
+            #expect(SyncMerge.merge(batch, into: tree).tree.item(id) == tree.item(id))
+        }
+    }
+
+    @Test func repairedOrphanReturnsWhenOnlyItsParentArrivesAfterRelaunch() throws {
+        let id = UUID()
+        let folderID = UUID()
+        let pin = pinnedTab(id, modifiedAt: t0, parent: .folder(itemID: folderID))
+        var tree = TabTree(spaces: [space()], items: [pin])
+        tree.repair(now: t2)
+        tree = try JSONDecoder().decode(TabTree.self, from: JSONEncoder().encode(tree))
+        let folder = Item(id: folderID, parent: .pinned(spaceID: spaceID), order: OrderKey("V"),
+                          kind: .folder, modifiedAt: t0)
+        let batch = RemoteBatch(spaces: [], items: [folder], deletions: [])
+        var merged = SyncMerge.merge(batch, into: tree).tree
+        merged.repair(now: t2)
+        #expect(merged.item(id) == pin)
+
+        try tree.move(id, to: .tabs(spaceID: spaceID), after: nil, now: t2)
+        var deliberatelyMoved = SyncMerge.merge(batch, into: tree).tree
+        deliberatelyMoved.repair(now: t2)
+        #expect(deliberatelyMoved.section(of: id) == .tabs(spaceID: spaceID))
+    }
+
+    @Test func archivedOrphanRestorationKeepsTheExplicitTabsPlacement() throws {
+        let folder = Item(parent: .pinned(spaceID: spaceID), order: OrderKey("V"), kind: .folder, modifiedAt: t0)
+        let pin = pinnedTab(UUID(), modifiedAt: t0, parent: .folder(itemID: folder.id))
+        var tree = TabTree(spaces: [space()], items: [pin])
+        tree.repair(now: t1)
+        let archived = try tree.close(pin.id, now: t1).closed
+        _ = try tree.restore(archived.items, toTopOf: spaceID, now: t1)
+        let batch = RemoteBatch(spaces: [], items: [folder], deletions: [])
+        var merged = SyncMerge.merge(batch, into: tree).tree
+        merged.repair(now: t2)
+        #expect(merged.item(pin.id)?.parent == .tabs(spaceID: spaceID))
+        #expect(!merged.hasRepairPlacement(inAncestryOf: pin.id))
+    }
+
+    @Test func rejectedDropDoesNotJoinAnOrphanFoldersLaterRepair() throws {
+        let parent = Item(parent: .pinned(spaceID: spaceID), order: OrderKey("V"), kind: .folder, modifiedAt: t0)
+        let orphan = Item(parent: .folder(itemID: parent.id), order: OrderKey("V"), kind: .folder, modifiedAt: t0)
+        let child = pinnedTab(UUID(), modifiedAt: t0, parent: .folder(itemID: orphan.id))
+        let pin = pinnedTab(UUID(), modifiedAt: t0)
+        var tree = TabTree(spaces: [space()], items: [orphan, child, pin])
+        tree.repair(now: t1)
+        #expect(tree.section(of: orphan.id) == .tabs(spaceID: spaceID))
+        #expect(throws: TreeError.missingParent) {
+            try tree.move(pin.id, to: .folder(itemID: orphan.id), after: nil, now: t1)
+        }
+        let batch = RemoteBatch(spaces: [], items: [parent], deletions: [])
+        var merged = SyncMerge.merge(batch, into: tree).tree
+        merged.repair(now: t2)
+        #expect(merged.item(orphan.id)?.parent == .folder(itemID: parent.id))
+        #expect(merged.item(child.id)?.parent == .folder(itemID: orphan.id))
+        #expect(merged.item(pin.id) == pin)
+    }
+
     @Test func changeFromToReachesTargetIncludingRemovals() {
         let keepID = UUID()
         let goneID = UUID()

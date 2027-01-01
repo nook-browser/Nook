@@ -47,11 +47,44 @@ struct RecordProviderTests {
                          modifiedAt: t0)
         var snap = SyncSnapshot()
         snap.items[id] = pinned
+        snap.spaces[spaceID] = space
         let tree = TabTree(spaces: [space], items: [moved])
         let record = provided(id.uuidString, tree: tree, snapshot: snap)
         let back = record.flatMap(RecordMapper.item(from:))
         #expect(back?.deletedAt == now)
         #expect(back?.modifiedAt == now)
+    }
+
+    @Test func pendingSaveDoesNotTurnMissingRowsIntoTombstones() {
+        let item = Item(parent: .pinned(spaceID: spaceID), order: OrderKey("V"), kind: .folder)
+        var snapshot = SyncSnapshot()
+        snapshot.spaces[spaceID] = space
+        snapshot.items[item.id] = item
+        #expect(provided(spaceID.uuidString, tree: TabTree(), snapshot: snapshot) == nil)
+        #expect(provided(item.id.uuidString, tree: TabTree(), snapshot: snapshot) == nil)
+    }
+
+    @Test func unpinThenCloseRetainsTombstoneAcrossSnapshotReload() throws {
+        let pinned = Item(parent: .pinned(spaceID: spaceID), order: OrderKey("V"),
+                          kind: .tab(url: URL(string: "https://example.com")!, pageTitle: "T"), modifiedAt: t0)
+        var tree = TabTree(spaces: [space], items: [pinned])
+        var snapshot = SyncSnapshot()
+        snapshot.spaces[spaceID] = space
+        snapshot.items[pinned.id] = pinned
+        try tree.move(pinned.id, to: .tabs(spaceID: spaceID), after: nil, now: now)
+        let journaled = snapshot.recordScopeExits(in: tree, now: now)
+        #expect(journaled)
+        _ = try tree.close(pinned.id, now: now)
+        #expect(tree.items[pinned.id] == nil)
+        snapshot = try JSONDecoder().decode(SyncSnapshot.self, from: JSONEncoder().encode(snapshot))
+        #expect(snapshot.recoveryBatch.items.isEmpty)
+        #expect(SyncDiff.changes(tree: tree, snapshot: snapshot, now: now).upsertItems.map(\.id) == [pinned.id])
+        let record = try #require(provided(pinned.id.uuidString, tree: tree, snapshot: snapshot))
+        #expect(RecordMapper.item(from: record)?.deletedAt == now)
+        var batch = RemoteBatch(spaces: [], items: [], deletions: [])
+        #expect(snapshot.absorb(record, into: &batch))
+        #expect(snapshot.scopeExits?[pinned.id] == nil)
+        #expect(SyncDiff.changes(tree: tree, snapshot: snapshot, now: now).isEmpty)
     }
 
     @Test func unknownIDProvidesNothing() {

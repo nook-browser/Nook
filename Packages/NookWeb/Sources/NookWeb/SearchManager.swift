@@ -80,10 +80,10 @@ public class SearchManager {
             self.type = type
         }
 
-        /// An open tab or a history page, not a web search or address.
+        /// A tab or a history page, not a web search or typed address.
         public var isLocal: Bool {
             switch type {
-            case .tab, .history: return true
+            case .tab, .history, .remoteTab: return true
             case .search, .url: return false
             }
         }
@@ -349,11 +349,11 @@ public class SearchManager {
 
     @MainActor private func searchRemoteTabs(for query: String) -> [SearchSuggestion] {
         guard let matches = remoteTabsProvider?(), !matches.isEmpty else { return [] }
-        let lowercaseQuery = query.lowercased()
+        let words = Self.words(of: query)
         return matches
-            .filter {
-                $0.title.lowercased().contains(lowercaseQuery)
-                    || $0.url.absoluteString.lowercased().contains(lowercaseQuery)
+            .filter { match in
+                let haystack = match.title.lowercased() + " " + match.url.absoluteString.lowercased()
+                return words.allSatisfy(haystack.contains)
             }
             .map { SearchSuggestion(text: $0.title, type: .remoteTab($0)) }
     }

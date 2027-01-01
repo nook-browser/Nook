@@ -29,6 +29,13 @@ public enum RecordMapper {
         record["order"] = space.order.rawValue
         record["modifiedAt"] = space.modifiedAt
         record["deletedAt"] = space.deletedAt
+        record["dataStoreID"] = space.dataStoreID?.uuidString
+        record["profileName"] = space.profileName
+        if let theme = space.theme {
+            record["theme"] = try? JSONEncoder().encode(theme)
+        } else {
+            record["theme"] = nil
+        }
         return record
     }
 
@@ -40,13 +47,18 @@ public enum RecordMapper {
               let order = record["order"] as? String,
               let modifiedAt = record["modifiedAt"] as? Date
         else { return nil }
+        let themeData = record["theme"] as? Data
+        let theme = themeData.flatMap { try? JSONDecoder().decode(SpaceTheme.self, from: $0) }
         return SpaceRecord(id: id,
                            name: name,
                            icon: record["icon"] as? String ?? "house",
                            accentHex: accentHex,
                            order: OrderKey(order),
                            modifiedAt: modifiedAt,
-                           deletedAt: record["deletedAt"] as? Date)
+                           deletedAt: record["deletedAt"] as? Date,
+                           dataStoreID: (record["dataStoreID"] as? String).flatMap(UUID.init),
+                           profileName: record["profileName"] as? String,
+                           theme: theme)
     }
 
     // MARK: - Items
@@ -60,6 +72,8 @@ public enum RecordMapper {
         record["modifiedAt"] = item.modifiedAt
         record["deletedAt"] = item.deletedAt
         record.encryptedValues["customTitle"] = item.customTitle
+        record.encryptedValues["liveSource"] = item.live?.rawValue
+        record["live"] = nil
         switch item.kind {
         case .tab(let url, let pageTitle):
             record["kind"] = "tab"
@@ -93,13 +107,16 @@ public enum RecordMapper {
         default:
             return nil
         }
+        let liveRaw = (record.encryptedValues["liveSource"] as? String) ?? (record["live"] as? String)
+        let live = liveRaw.map(LiveSource.init)
         return Item(id: id,
                     parent: parent,
                     order: OrderKey(order),
                     kind: kind,
                     customTitle: record.encryptedValues["customTitle"] as? String,
                     modifiedAt: modifiedAt,
-                    deletedAt: record["deletedAt"] as? Date)
+                    deletedAt: record["deletedAt"] as? Date,
+                    live: live)
     }
 
     // MARK: - Parent encoding

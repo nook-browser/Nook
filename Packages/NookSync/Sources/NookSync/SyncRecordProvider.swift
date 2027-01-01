@@ -5,7 +5,7 @@ import NookTabsCore
 
 /// Builds the CKRecord for a pending save at send time, from the tree as it is
 /// then. A row that left the synced scope since it was enqueued resolves to a
-/// tombstone from the snapshot; a row gone from both resolves to nothing.
+/// tombstone from the snapshot, even after an explicitly unpinned tab closes.
 public enum SyncRecordProvider {
     public static func record(recordName: String, tree: TabTree, snapshot: SyncSnapshot,
                               deviceID: UUID, deviceName: String, now: Date = Date()) -> CKRecord? {
@@ -17,25 +17,16 @@ public enum SyncRecordProvider {
         if let space = tree.spaces[id] {
             return RecordMapper.record(for: space, base: base(snapshot.systemFields[id]))
         }
-        if let item = tree.items[id] {
+        if let item = tree.items[id], !tree.hasRepairPlacement(inAncestryOf: id) {
             switch tree.section(of: id) {
-            case .favorites, .pinned, nil:
+            case .favorites, .pinned:
                 return RecordMapper.record(for: item, base: base(snapshot.systemFields[id]))
-            case .tabs, .folder:
-                break // fell out of the synced scope; tombstone below
+            default:
+                break
             }
         }
-        if var row = snapshot.items[id] {
-            row.deletedAt = now
-            row.modifiedAt = now
-            return RecordMapper.record(for: row, base: base(snapshot.systemFields[id]))
-        }
-        if var row = snapshot.spaces[id] {
-            row.deletedAt = row.deletedAt ?? now
-            row.modifiedAt = now
-            return RecordMapper.record(for: row, base: base(snapshot.systemFields[id]))
-        }
-        return nil
+        guard let row = snapshot.scopeExitTombstone(id, in: tree, now: now) else { return nil }
+        return RecordMapper.record(for: row, base: base(snapshot.systemFields[id]))
     }
 
     // MARK: - System fields

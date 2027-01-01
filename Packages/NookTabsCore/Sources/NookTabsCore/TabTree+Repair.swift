@@ -13,15 +13,40 @@ extension TabTree {
     /// child of a tab that cannot hold it (a pinned tab, a favorite, or a folder child) is lifted.
     /// Returns true when anything changed.
     @discardableResult
-    public mutating func repair(now: Date = Date()) -> Bool {
+    public mutating func repair(now: Date = Date(), ensureUserSpace: Bool = false) -> Bool {
         var changed = false
 
         let cutoff = now.addingTimeInterval(-Self.tombstoneLifetime)
         for (id, s) in Array(spaces) where (s.deletedAt ?? .distantFuture) < cutoff { spaces[id] = nil; changed = true }
         for (id, i) in Array(items) where (i.deletedAt ?? .distantFuture) < cutoff { items[id] = nil; changed = true }
 
-        guard let firstSpace = orderedSpaces.first else { return changed }
+        // Concurrent local last-space checks can both pass before deletions
+        // converge. Create a fresh user space, never revive a deleted one.
+        if ensureUserSpace && !orderedSpaces.contains(where: { !$0.isAgent }) {
+            createSpace(name: "Personal", icon: "house", accentHex: "#7C7C7C", after: nil, now: now)
+            changed = true
+        }
+        guard let firstSpace = orderedSpaces.first(where: { !$0.isAgent }) ?? orderedSpaces.first else { return changed }
         let fallback = Parent.tabs(spaceID: firstSpace.id)
+
+        // Restore placements whose missing parent arrived in a later fetch, even
+        // if the child itself wasn't fetched again. The marker survives relaunch.
+        var restored = true
+        while restored {
+            restored = false
+            for (id, item) in Array(items) where item.deletedAt == nil {
+                guard let placement = item.repairPlacement,
+                      let root = sectionOf(placement.parent)?.spaceID, space(root) != nil,
+                      (try? validate(parent: placement.parent, placing: id, isFolder: item.isFolder)) != nil
+                else { continue }
+                if case .folder(let parentID) = placement.parent, hasRepairPlacement(inAncestryOf: parentID) { continue }
+                items[id]?.parent = placement.parent
+                items[id]?.order = placement.order
+                items[id]?.repairPlacement = nil
+                changed = true
+                restored = true
+            }
+        }
 
         // Parents and cycles. Repeat until stable: lifting one item can expose a child's problem.
         var pass = true
@@ -31,9 +56,13 @@ extension TabTree {
                 guard let target = repairedParent(for: id, fallback: fallback) else { continue }
                 if target != item.parent {
                     let order = OrderKey.between(children(of: target).last?.order, nil) ?? item.order
+                    if case .tabs = target, hasMissingParent(of: item) {
+                        items[id]?.repairPlacement = item.repairPlacement ?? .init(parent: item.parent, order: item.order)
+                    } else {
+                        items[id]?.modifiedAt = now
+                    }
                     items[id]?.parent = target
                     items[id]?.order = order
-                    items[id]?.modifiedAt = now
                     pass = true
                     changed = true
                 }
@@ -54,6 +83,22 @@ extension TabTree {
             }
         }
         return changed
+    }
+
+    public func hasRepairPlacement(inAncestryOf id: UUID) -> Bool {
+        items[id]?.repairPlacement != nil || (folderChain(of: id)?.folders.contains {
+            items[$0]?.repairPlacement != nil
+        } ?? false)
+    }
+
+    private func hasMissingParent(of item: Item) -> Bool {
+        switch item.parent {
+        case .folder(let id):
+            guard self.item(id) != nil, let chain = folderChain(of: item.id) else { return true }
+            return chain.folders.contains { self.item($0) == nil } || chain.section.spaceID.flatMap(space) == nil
+        case .favorites(let id), .pinned(let id), .tabs(let id):
+            return space(id) == nil
+        }
     }
 
     /// The parent an item should have, or nil when it has no live position at all.

@@ -10,7 +10,8 @@ struct MappingTests {
 
     @Test func spaceRoundTrip() {
         let space = SpaceRecord(name: "Work", icon: "house", accentHex: "#112233",
-                                order: OrderKey("V"), modifiedAt: Date(timeIntervalSince1970: 100))
+                                order: OrderKey("V"), modifiedAt: Date(timeIntervalSince1970: 100),
+                                dataStoreID: UUID(), profileName: "Shared", theme: .init(points: [.center], mode: .dark))
         let record = RecordMapper.record(for: space, base: nil)
         #expect(record.recordType == SyncRecordType.space)
         #expect(record.recordID.recordName == space.id.uuidString)
@@ -39,10 +40,45 @@ struct MappingTests {
     @Test func folderRoundTrip() {
         let folder = Item(parent: .pinned(spaceID: spaceID), order: OrderKey("V"),
                           kind: .folder, customTitle: "Stuff",
-                          modifiedAt: Date(timeIntervalSince1970: 600))
+                          modifiedAt: Date(timeIntervalSince1970: 600), live: .githubPulls)
         let record = RecordMapper.record(for: folder, base: nil)
         #expect(record != nil)
         #expect(RecordMapper.item(from: record!) == folder)
+    }
+
+    @Test func clearingOptionalFieldsClearsReusedRecords() {
+        var space = SpaceRecord(name: "Work", icon: "house", accentHex: "#112233", order: OrderKey("V"),
+                                dataStoreID: UUID(), profileName: "Shared", theme: .init(points: [.center]))
+        let spaceRecord = RecordMapper.record(for: space, base: nil)
+        space.theme = nil
+        space.dataStoreID = nil
+        space.profileName = nil
+        #expect(RecordMapper.space(from: RecordMapper.record(for: space, base: spaceRecord)) == space)
+
+        var folder = Item(parent: .pinned(spaceID: spaceID), order: OrderKey("V"), kind: .folder, live: .githubPulls)
+        let folderRecord = RecordMapper.record(for: folder, base: nil)
+        folder.live = nil
+        #expect(RecordMapper.record(for: folder, base: folderRecord).flatMap(RecordMapper.item(from:)) == folder)
+    }
+
+    @Test func migratesPlaintextFeedToEncryptedField() throws {
+        let feed = LiveSource.feed(URL(string: "https://example.test/rss?token=fixture")!)
+        let item = Item(parent: .pinned(spaceID: spaceID), order: OrderKey("V"), kind: .folder, live: feed)
+        let legacy = try #require(RecordMapper.record(for: item, base: nil))
+        legacy.encryptedValues["liveSource"] = nil
+        legacy["live"] = feed.rawValue
+        #expect(RecordMapper.item(from: legacy) == item)
+        var snapshot = SyncSnapshot()
+        var batch = RemoteBatch(spaces: [], items: [], deletions: [])
+        #expect(snapshot.absorb(legacy, into: &batch))
+        let space = SpaceRecord(id: spaceID, name: "A", icon: "house", accentHex: "#000000", order: OrderKey("V"))
+        let tree = TabTree(spaces: [space], items: [item])
+        #expect(SyncDiff.changes(tree: tree, snapshot: snapshot).upsertItems == [item])
+        let updated = try #require(RecordMapper.record(for: item, base: SyncRecordProvider.base(snapshot.systemFields[item.id])))
+        #expect(updated.changedKeys().contains("live"))
+        #expect(updated["live"] == nil)
+        #expect(updated.encryptedValues["liveSource"] as? String == feed.rawValue)
+        #expect(RecordMapper.item(from: updated) == item)
     }
 
     @Test func nestedFolderParentRoundTrip() {

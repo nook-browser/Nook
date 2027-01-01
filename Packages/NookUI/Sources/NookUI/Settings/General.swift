@@ -18,6 +18,7 @@ public struct SettingsGeneralTab: View {
     @State private var showingAddSite = false
     @State private var showingAddEngine = false
     @State private var showingDeleteSyncData = false
+    @State private var deletionError: String?
 
     private var syncStatusText: String {
         // Without an engine there is nothing to enable: reduced-entitlement
@@ -26,6 +27,7 @@ public struct SettingsGeneralTab: View {
         guard let engine = tabs.syncEngine else {
             return "Unavailable — this build or session has no iCloud sync"
         }
+        if engine.deletingCloudData { return "Deleting iCloud data…" }
         guard nookSettings.syncEnabled else { return "Off" }
         switch engine.status {
         case .off: return "Off"
@@ -89,27 +91,41 @@ public struct SettingsGeneralTab: View {
                         }
                     }
                 ))
-                .disabled(tabs.syncEngine == nil)
+                .disabled(tabs.syncEngine == nil || tabs.syncEngine?.deletingCloudData == true)
                 LabeledContent("Status") {
                     Text(syncStatusText)
                         .foregroundStyle(.secondary)
                 }
-                Button("Delete iCloud Data…", role: .destructive) {
+                if let error = deletionError {
+                    LabeledContent("Error") {
+                        Text(error)
+                            .foregroundStyle(.red)
+                    }
+                }
+                Button(deletionError == nil ? "Delete iCloud Data…" : "Retry Deleting iCloud Data…", role: .destructive) {
                     showingDeleteSyncData = true
                 }
-                .disabled(tabs.syncEngine == nil)
+                .disabled(tabs.syncEngine == nil || tabs.syncEngine?.deletingCloudData == true)
             } header: {
                 Text("iCloud Sync")
             } footer: {
-                Text("Favorites, pinned tabs and spaces stay the same on every Mac signed into your iCloud account. Regular tabs stay on the Mac they were opened on.")
+                Text("Favorites, pinned tabs and spaces stay the same on every Mac signed into your iCloud account. Regular tabs stay open on the Mac where you opened them; their titles and URLs appear under Devices on your other Macs.")
             }
             .confirmationDialog(
                 "Delete all Nook data from iCloud?",
                 isPresented: $showingDeleteSyncData
             ) {
                 Button("Delete iCloud Data", role: .destructive) {
+                    guard let engine = tabs.syncEngine else { return }
                     nookSettings.syncEnabled = false
-                    Task { await tabs.syncEngine?.deleteCloudData() }
+                    Task {
+                        do {
+                            try await engine.deleteCloudData()
+                            deletionError = nil
+                        } catch {
+                            deletionError = error.localizedDescription
+                        }
+                    }
                 }
             } message: {
                 Text("Sync turns off and every synced space and tab is removed from your iCloud account. Nothing on this Mac is deleted.")

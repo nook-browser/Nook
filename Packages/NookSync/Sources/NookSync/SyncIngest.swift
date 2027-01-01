@@ -24,7 +24,10 @@ extension SyncSnapshot {
             guard let item = RecordMapper.item(from: record) else { return false }
             items[item.id] = item
             systemFields[item.id] = SyncRecordProvider.systemFields(of: record)
-            batch.items.append(item)
+            if record["live"] != nil { legacyLiveSourceIDs = (legacyLiveSourceIDs ?? []).union([item.id]) }
+            else { legacyLiveSourceIDs?.remove(item.id) }
+            if item.deletedAt != nil { scopeExits?[item.id] = nil }
+            if scopeExits?[item.id] == nil { batch.items.append(item) }
         case SyncRecordType.device:
             guard let payload = DeviceTabs.payload(from: record) else { return false }
             devices[payload.deviceID] = payload
@@ -40,6 +43,8 @@ extension SyncSnapshot {
         if let id = UUID(uuidString: name) {
             spaces[id] = nil
             items[id] = nil
+            scopeExits?[id] = nil
+            legacyLiveSourceIDs?.remove(id)
             systemFields[id] = nil
             batch.deletions.append(id)
         } else if name.hasPrefix("device-"), let id = UUID(uuidString: String(name.dropFirst("device-".count))) {

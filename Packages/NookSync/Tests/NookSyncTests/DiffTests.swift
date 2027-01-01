@@ -107,9 +107,17 @@ struct DiffTests {
         deadSpace = SpaceRecord(id: deadSpaceID, name: "Gone", icon: "house", accentHex: "#000000",
                                 order: OrderKey("X"), modifiedAt: t0, deletedAt: t0)
         let snap = snapshot(spaces: [space, deadSpace], items: [pinnedTab(itemID, modifiedAt: t0, deletedAt: t0)])
-        let changes = SyncDiff.changes(tree: tree, snapshot: snap, now: now)
+        let afterExpiry = t0.addingTimeInterval(TabTree.tombstoneLifetime + 1)
+        let changes = SyncDiff.changes(tree: tree, snapshot: snap, now: afterExpiry)
         #expect(Set(changes.deleteIDs) == [itemID, deadSpaceID])
         #expect(changes.upsertItems.isEmpty)
+    }
+
+    @Test func snapshotOnlyLiveRowsAndFreshTombstonesDoNotEmitDeletes() {
+        let orphan = pinnedTab(UUID(), modifiedAt: t0, parent: .folder(itemID: UUID()))
+        let freshTombstone = pinnedTab(UUID(), modifiedAt: now, deletedAt: now)
+        let snap = snapshot(spaces: [space], items: [orphan, freshTombstone])
+        #expect(SyncDiff.changes(tree: TabTree(), snapshot: snap, now: now).isEmpty)
     }
 
     @Test func snapshotRoundTripsThroughDisk() throws {
