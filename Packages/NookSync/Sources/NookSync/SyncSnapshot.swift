@@ -1,4 +1,5 @@
 // Licensed under GPL-3.0. See LICENSE.
+import CloudKit
 import Foundation
 import NookTabsCore
 
@@ -15,6 +16,8 @@ public struct SyncSnapshot: Codable, Equatable, Sendable {
     public var devices: [UUID: DeviceTabsPayload] = [:]
     // Optional on disk for snapshots written before scope exits were journaled.
     var scopeExits: [UUID: Date]?
+    /// Live rows handed to CloudKit that are not yet in the acknowledged snapshot.
+    var submittedLiveItems: Set<UUID>?
     var legacyLiveSourceIDs: Set<UUID>?
     /// True when a valid snapshot (empty or not) was loaded. False when the file
     /// was missing, corrupt, or could not be decoded. This lets the engine
@@ -28,7 +31,7 @@ public struct SyncSnapshot: Codable, Equatable, Sendable {
     // MARK: - Codable (snapshotLoaded is runtime-only)
 
     private enum CodingKeys: String, CodingKey {
-        case spaces, items, systemFields, devices, scopeExits, legacyLiveSourceIDs
+        case spaces, items, systemFields, devices, scopeExits, submittedLiveItems, legacyLiveSourceIDs
     }
 
     // MARK: - Equatable (snapshotLoad is runtime-only)
@@ -39,6 +42,7 @@ public struct SyncSnapshot: Codable, Equatable, Sendable {
         lhs.systemFields == rhs.systemFields &&
         lhs.devices == rhs.devices &&
         lhs.scopeExits == rhs.scopeExits &&
+        lhs.submittedLiveItems == rhs.submittedLiveItems &&
         lhs.legacyLiveSourceIDs == rhs.legacyLiveSourceIDs
     }
 
@@ -60,12 +64,30 @@ public struct SyncSnapshot: Codable, Equatable, Sendable {
         .init(spaces: Array(spaces.values), items: items.values.filter { scopeExits?[$0.id] == nil }, deletions: [])
     }
 
+    mutating func recordSubmittedSaves(_ pending: [CKSyncEngine.PendingRecordZoneChange], in tree: TabTree) -> Bool {
+        var submitted = submittedLiveItems ?? []
+        for change in pending {
+            guard case .saveRecord(let recordID) = change, recordID.zoneID == RecordMapper.zoneID,
+                  let id = UUID(uuidString: recordID.recordName), items[id]?.deletedAt != nil || items[id] == nil,
+                  tree.item(id) != nil, tree.scope(of: id) == .synced else { continue }
+            submitted.insert(id)
+        }
+        guard submitted != (submittedLiveItems ?? []) else { return false }
+        submittedLiveItems = submitted
+        return true
+    }
+
     /// Keep a deliberate exit even when the regular tab is subsequently closed.
     mutating func recordScopeExits(in tree: TabTree, now: Date = Date()) -> Bool {
         var intents = scopeExits ?? [:]
-        for (id, row) in items where row.deletedAt == nil && tree.items[id] != nil {
-            if isScopeExit(id, in: tree) { intents[id] = intents[id] ?? now }
-            else { intents[id] = nil }
+        let candidates = Set(items.keys).union(submittedLiveItems ?? []).union(intents.keys)
+        for id in candidates {
+            guard tree.item(id) != nil, !tree.hasRepairPlacement(inAncestryOf: id) else { continue }
+            switch tree.section(of: id) {
+            case .tabs where isScopeExit(id, in: tree): intents[id] = intents[id] ?? now
+            case .favorites, .pinned: intents[id] = nil
+            default: break
+            }
         }
         guard intents != (scopeExits ?? [:]) else { return false }
         scopeExits = intents
@@ -74,13 +96,15 @@ public struct SyncSnapshot: Codable, Equatable, Sendable {
 
     private func isScopeExit(_ id: UUID, in tree: TabTree) -> Bool {
         guard case .tabs = tree.section(of: id) else { return false }
-        return !tree.hasRepairPlacement(inAncestryOf: id) && syncedSection(of: id) != nil
+        return !tree.hasRepairPlacement(inAncestryOf: id) &&
+            (submittedLiveItems?.contains(id) == true || (items[id]?.deletedAt == nil && syncedSection(of: id) != nil))
     }
 
     func scopeExitTombstone(_ id: UUID, in tree: TabTree, now: Date) -> Item? {
         guard var row = items[id], row.deletedAt == nil else { return nil }
         if tree.items[id] != nil {
-            guard isScopeExit(id, in: tree) else { return nil }
+            guard case .tabs = tree.section(of: id), !tree.hasRepairPlacement(inAncestryOf: id),
+                  scopeExits?[id] != nil || isScopeExit(id, in: tree) else { return nil }
         } else if scopeExits?[id] == nil { return nil }
         let stamp = max(scopeExits?[id] ?? now, row.modifiedAt)
         row.deletedAt = stamp

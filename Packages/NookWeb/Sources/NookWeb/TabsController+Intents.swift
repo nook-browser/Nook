@@ -854,13 +854,18 @@ extension TabsController {
         applyTreeChange(change, tombstoneSyncedRemovals: true)
     }
 
-    func applyTreeChange(_ change: Change, tombstoneSyncedRemovals: Bool) {
+    func applyTreeChange(_ change: Change, tombstoneSyncedRemovals: Bool,
+                         reconcile: ((Set<UUID>) -> Void)? = nil) {
         let before = Set(tree.items.keys.filter { tree.item($0) != nil })
-        moveSelectionOff(Set(change.items.compactMap { id, value in value == nil || value?.deletedAt != nil ? id : nil }))
+        if reconcile == nil {
+            moveSelectionOff(Set(change.items.compactMap { id, value in value == nil || value?.deletedAt != nil ? id : nil }))
+        }
         perform(.main, "apply", undoable: false) { tree in
             tree.apply(change, tombstoneSyncedRemovals: tombstoneSyncedRemovals)
         }
-        for id in before where tree.item(id) == nil { endSession(id) }
+        let removed = before.filter { tree.item($0) == nil }
+        for id in removed { endSession(id) }
+        reconcile?(removed)
         // Items the change brought back must not also reopen from the history.
         let restored = Set(change.items.keys.filter { !before.contains($0) && tree.item($0) != nil })
         // A tab comes back with the guard it closed with; the entries that carry it go next.

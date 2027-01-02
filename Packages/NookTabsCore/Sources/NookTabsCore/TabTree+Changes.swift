@@ -29,6 +29,13 @@ extension TabTree {
                 items[id] = value
             }
         }
+        if tombstoneSyncedRemovals {
+            // Resolve restored rows against the final ancestry, including restored folders.
+            for (id, value) in change.items where value != nil && scope(of: id) == .synced {
+                let replaced = redo.items[id] ?? nil
+                items[id]?.modifiedAt = max(now, replaced?.modifiedAt ?? now)
+            }
+        }
         return redo
     }
 

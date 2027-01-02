@@ -87,6 +87,80 @@ struct RecordProviderTests {
         #expect(SyncDiff.changes(tree: tree, snapshot: snapshot, now: now).isEmpty)
     }
 
+    @Test func unpinBeforeFirstAcknowledgementSurvivesCloseAndReload() throws {
+        let pin = Item(parent: .pinned(spaceID: spaceID), order: OrderKey("V"),
+                       kind: .tab(url: URL(string: "https://example.com")!, pageTitle: "T"), modifiedAt: t0)
+        var tree = TabTree(spaces: [space], items: [pin])
+        var snapshot = SyncSnapshot()
+        let saved = try #require(provided(pin.id.uuidString, tree: tree))
+        let submitted = snapshot.recordSubmittedSaves([.saveRecord(saved.recordID)], in: tree)
+        #expect(submitted)
+        #expect(snapshot.items[pin.id] == nil)
+        try tree.move(pin.id, to: .tabs(spaceID: spaceID), after: nil, now: now)
+        let journaled = snapshot.recordScopeExits(in: tree, now: now)
+        #expect(journaled)
+        _ = try tree.close(pin.id, now: now)
+        snapshot = try JSONDecoder().decode(SyncSnapshot.self, from: JSONEncoder().encode(snapshot))
+        let acknowledged = snapshot.acknowledgeItemSave(saved)
+        #expect(acknowledged?.id == pin.id)
+        #expect(snapshot.submittedLiveItems?.contains(pin.id) == false)
+        #expect(snapshot.recoveryBatch.items.isEmpty)
+        let diff = SyncDiff.changes(tree: tree, snapshot: snapshot, now: now)
+        #expect(diff.upsertItems.map(\.deletedAt) == [now])
+        let tombstone = try #require(provided(pin.id.uuidString, tree: tree, snapshot: snapshot))
+        let deleted = snapshot.acknowledgeItemSave(tombstone)
+        #expect(deleted?.deletedAt == now)
+        #expect(snapshot.scopeExits?[pin.id] == nil)
+    }
+
+    @Test func pendingUnpinSurvivesUnresolvedFetchedParentAndClose() throws {
+        let folder = Item(parent: .pinned(spaceID: spaceID), order: OrderKey("V"), kind: .folder)
+        let pin = Item(parent: .folder(itemID: folder.id), order: OrderKey("V"),
+                       kind: .tab(url: URL(string: "https://example.com")!, pageTitle: "T"), modifiedAt: t0)
+        var tree = TabTree(spaces: [space], items: [folder, pin])
+        var snapshot = SyncSnapshot()
+        var received = RemoteBatch(spaces: [], items: [], deletions: [])
+        let uploaded = try #require(provided(pin.id.uuidString, tree: tree))
+        #expect(snapshot.absorb(uploaded, into: &received))
+        #expect(snapshot.absorb(RecordMapper.record(for: space, base: nil), into: &received))
+        let parentRecord = try #require(RecordMapper.record(for: folder, base: nil))
+        #expect(snapshot.absorb(parentRecord, into: &received))
+        try tree.move(pin.id, to: .tabs(spaceID: spaceID), after: nil, now: now)
+        let journaled = snapshot.recordScopeExits(in: tree, now: now)
+        #expect(journaled)
+
+        let newFolder = Item(parent: folder.parent, order: folder.order, kind: .folder)
+        var movedPin = pin
+        movedPin.parent = .folder(itemID: newFolder.id)
+        received.items = []
+        let movedRecord = try #require(RecordMapper.record(for: movedPin, base: nil))
+        #expect(snapshot.absorb(movedRecord, into: &received))
+        #expect(received.items.isEmpty)
+        _ = snapshot.recordScopeExits(in: tree, now: now)
+        _ = try tree.close(pin.id, now: now)
+        let newParentRecord = try #require(RecordMapper.record(for: newFolder, base: nil))
+        #expect(snapshot.absorb(newParentRecord, into: &received))
+        let tombstone = provided(pin.id.uuidString, tree: tree, snapshot: snapshot)
+        #expect(tombstone.flatMap(RecordMapper.item(from:))?.deletedAt == now)
+    }
+
+    @Test func organizerUndoRestoresPinnedTitleAsNewEdit() throws {
+        let pin = Item(parent: .pinned(spaceID: spaceID), order: OrderKey("V"),
+                       kind: .tab(url: URL(string: "https://example.com")!, pageTitle: "T"), modifiedAt: t0)
+        var tree = TabTree(spaces: [space], items: [pin])
+        let undo = try tree.rename(pin.id, customTitle: "Organized", now: t0.addingTimeInterval(1))
+        let organized = tree
+        tree.apply(undo, tombstoneSyncedRemovals: true, now: now)
+        let restored = try #require(tree.item(pin.id))
+        #expect(restored.customTitle == nil)
+        #expect(restored.modifiedAt == now)
+        let merged = SyncMerge.merge(.init(spaces: [], items: [restored], deletions: []), into: organized)
+        #expect(merged.tree.item(pin.id) == restored)
+
+        tree.apply(undo, now: now)
+        #expect(tree.item(pin.id)?.modifiedAt == t0)
+    }
+
     @Test func unknownIDProvidesNothing() {
         let tree = TabTree(spaces: [space])
         #expect(provided(UUID().uuidString, tree: tree) == nil)

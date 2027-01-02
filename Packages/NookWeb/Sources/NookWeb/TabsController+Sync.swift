@@ -28,41 +28,61 @@ extension TabsController: CloudSyncEngineDelegate {
     }
 
     private func applySyncTree(_ target: TabTree) {
+        let previous = tree
+        applyTreeChange(SyncMerge.change(from: previous, to: target), tombstoneSyncedRemovals: false) { [self] removed in
+            reconcileSyncWindows(previous: previous, removed: removed)
+        }
+    }
+
+    private func reconcileSyncWindows(previous: TabTree, removed: Set<UUID>) {
         func dataStore(in tree: TabTree, for itemID: UUID) -> UUID? {
             tree.spaceID(of: itemID).flatMap { tree.dataStoreID(for: $0) }
         }
-        // Compare effective store IDs before swapping trees, including descendants
-        // whose own row was unchanged when their folder crossed spaces.
-        let affected = sessions.map(\.itemID).filter { id in
-            target.item(id) != nil && dataStore(in: tree, for: id) != dataStore(in: target, for: id)
+        // The new tree is installed. Discard old profile views and interaction state
+        // before any selection can activate a fallback or refresh a window.
+        var reload: [PageSession] = []
+        for page in sessions where !page.isPrivate {
+            let id = page.itemID
+            guard dataStore(in: previous, for: id) != dataStore(in: tree, for: id) else { continue }
+            if page.webView != nil {
+                page.unload()
+                reload.append(page)
+            }
+            page.savedHistory = nil
         }
-        let previous = tree
-        applyTreeChange(SyncMerge.change(from: previous, to: target), tombstoneSyncedRemovals: false)
         for window in regularWindows {
+            func belongs(_ id: UUID, to space: UUID) -> Bool {
+                tree.item(id) != nil && tree.spaceID(of: id) == space
+            }
+            for (space, item) in window.selectedItemBySpace where space != window.spaceID && !belongs(item, to: space) {
+                window.selectedItemBySpace[space] = nil
+            }
             guard let spaceID = window.spaceID, tree.space(spaceID) != nil else {
+                window.split = nil
+                if let space = window.spaceID { window.selectedItemBySpace[space] = nil }
                 if let fallback = tree.orderedSpaces.first(where: { !$0.isAgent }) {
                     setSpace(fallback.id, in: window)
                 }
+                moveSelectionOff(removed, in: [window])
                 continue
-            }
-            for (space, item) in window.selectedItemBySpace where space != spaceID && tree.spaceID(of: item) != space {
-                window.selectedItemBySpace[space] = nil
-            }
-            if let split = window.split,
-               tree.spaceID(of: split.leftItemID) != spaceID || tree.spaceID(of: split.rightItemID) != spaceID {
-                window.split = nil
-            }
-            if let selected = window.selectedItemID, tree.spaceID(of: selected) != spaceID {
-                moveSelectionOff([selected], in: [window])
             }
             if previous.dataStoreID(for: spaceID) != tree.dataStoreID(for: spaceID) {
                 sessionDelegate?.windowSpaceChanged(window)
             }
+            if let split = window.split,
+               !belongs(split.leftItemID, to: spaceID) || !belongs(split.rightItemID, to: spaceID) {
+                window.split = nil
+            }
+            var invalid = removed
+            if let selected = window.selectedItemID, !belongs(selected, to: spaceID) {
+                invalid.insert(selected)
+            }
+            moveSelectionOff(invalid, in: [window])
             mirror(window)
-            window.refreshCompositor()
         }
-        unloadPagesOnWrongDataStore(affected)
-        save()
+        for page in reload where page.profile != nil && isVisibleInAnyWindow(page.itemID) {
+            page.loadWebViewIfNeeded()
+        }
     }
 
     public func syncDisabledRemotely() {

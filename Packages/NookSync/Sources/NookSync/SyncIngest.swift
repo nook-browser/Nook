@@ -10,6 +10,16 @@ import NookTabsCore
 extension SyncSnapshot {
     static let staleDeviceCutoff: TimeInterval = 14 * 24 * 60 * 60
 
+    mutating func acknowledgeItemSave(_ record: CKRecord) -> Item? {
+        guard let item = RecordMapper.item(from: record) else { return nil }
+        items[item.id] = item
+        systemFields[item.id] = SyncRecordProvider.systemFields(of: record)
+        submittedLiveItems?.remove(item.id)
+        legacyLiveSourceIDs?.remove(item.id)
+        if item.deletedAt != nil { scopeExits?[item.id] = nil }
+        return item
+    }
+
     /// False for a record of ours that fails to decode, and for record types a
     /// newer Nook may add. Neither aborts the batch.
     @discardableResult
@@ -26,7 +36,12 @@ extension SyncSnapshot {
             systemFields[item.id] = SyncRecordProvider.systemFields(of: record)
             if record["live"] != nil { legacyLiveSourceIDs = (legacyLiveSourceIDs ?? []).union([item.id]) }
             else { legacyLiveSourceIDs?.remove(item.id) }
-            if item.deletedAt != nil { scopeExits?[item.id] = nil }
+            // A live fetch may precede the save acknowledgement. Retain the pending
+            // evidence until the save finishes or the server confirms removal.
+            if item.deletedAt != nil {
+                scopeExits?[item.id] = nil
+                submittedLiveItems?.remove(item.id)
+            }
             if scopeExits?[item.id] == nil { batch.items.append(item) }
         case SyncRecordType.device:
             guard let payload = DeviceTabs.payload(from: record) else { return false }
@@ -44,6 +59,7 @@ extension SyncSnapshot {
             spaces[id] = nil
             items[id] = nil
             scopeExits?[id] = nil
+            submittedLiveItems?.remove(id)
             legacyLiveSourceIDs?.remove(id)
             systemFields[id] = nil
             batch.deletions.append(id)

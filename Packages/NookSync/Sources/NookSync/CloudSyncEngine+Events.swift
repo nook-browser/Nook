@@ -61,6 +61,8 @@ extension CloudSyncEngine {
         let scope = context.options.scope
         let pending = syncEngine.state.pendingRecordZoneChanges.filter { scope.contains($0) }
         guard !pending.isEmpty, let tree = delegate?.syncCurrentTree else { return nil }
+        // The batch captures this tree, so an unpin can race the first save acknowledgement.
+        if snapshot.recordSubmittedSaves(pending, in: tree) { saveSnapshot() }
         let snapshot = self.snapshot
         let deviceID = self.deviceID
         let deviceName = self.deviceName
@@ -138,11 +140,7 @@ extension CloudSyncEngine {
                     snapshot.systemFields[space.id] = SyncRecordProvider.systemFields(of: record)
                 }
             case SyncRecordType.item:
-                if let item = RecordMapper.item(from: record) {
-                    snapshot.items[item.id] = item
-                    snapshot.systemFields[item.id] = SyncRecordProvider.systemFields(of: record)
-                    snapshot.legacyLiveSourceIDs?.remove(item.id)
-                    if item.deletedAt != nil { snapshot.scopeExits?[item.id] = nil }
+                if let item = snapshot.acknowledgeItemSave(record) {
                     if let local = delegate?.syncCurrentTree {
                         needsItemDiff = needsItemDiff || local.items[item.id] != item
                     }
@@ -157,6 +155,8 @@ extension CloudSyncEngine {
             if let id = UUID(uuidString: deletion.recordName) {
                 snapshot.spaces[id] = nil
                 snapshot.items[id] = nil
+                snapshot.submittedLiveItems?.remove(id)
+                snapshot.scopeExits?[id] = nil
                 snapshot.systemFields[id] = nil
             } else if deletion.recordName.hasPrefix("device-"),
                       let id = UUID(uuidString: String(deletion.recordName.dropFirst("device-".count))) {
