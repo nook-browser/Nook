@@ -31,6 +31,8 @@ struct SidebarMenu: View {
                     SidebarMenuHistoryTab()
                 case .downloads:
                     SidebarMenuDownloadsTab()
+                case .devices:
+                    SidebarMenuDevicesTab()
                 case .spaces:
                     SidebarMenuSpacesTab(onOpenSpace: openSpace, onNewSpace: newSpace)
                 case .archive:
@@ -107,6 +109,17 @@ struct SidebarMenu: View {
                         windowState.sidebarMenuSelectedTab = .downloads
                     }
                 )
+                if browserManager.tabs.syncEngine != nil {
+                    SidebarMenuTab(
+                        image: "laptopcomputer.and.iphone",
+                        activeImage: "laptopcomputer.and.iphone",
+                        title: "Devices",
+                        isActive: windowState.sidebarMenuSelectedTab == .devices,
+                        action: {
+                            windowState.sidebarMenuSelectedTab = .devices
+                        }
+                    )
+                }
             }
             
             Spacer()

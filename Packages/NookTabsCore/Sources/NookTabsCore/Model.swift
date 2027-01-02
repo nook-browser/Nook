@@ -95,6 +95,12 @@ public struct Item: Identifiable, Codable, Hashable, Sendable {
     public var deletedAt: Date?
     /// Set on a folder whose tabs follow a source (`reconcileLive`).
     public var live: LiveSource?
+    /// Device-only provenance for a temporary move made by repair, not the user.
+    public struct RepairPlacement: Codable, Hashable, Sendable {
+        let parent: Parent
+        let order: OrderKey
+    }
+    public internal(set) var repairPlacement: RepairPlacement?
 
     public init(id: UUID = UUID(), parent: Parent, order: OrderKey, kind: ItemKind, customTitle: String? = nil, modifiedAt: Date = Date(), deletedAt: Date? = nil, live: LiveSource? = nil) {
         self.id = id

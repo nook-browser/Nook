@@ -415,6 +415,7 @@ struct URLBarView: View {
         switch suggestion.type {
         case .history(let entry): return entry.url
         case .tab(let match): return match.url
+        case .remoteTab(let remote): return remote.url
         case .url: return URL(string: normalizeURL(suggestion.text, queryTemplate: SearchProvider.google.queryTemplate))
         case .search: return nil
         }
@@ -424,6 +425,7 @@ struct URLBarView: View {
         switch suggestion.type {
         case .history: return "clock"
         case .search: return "magnifyingglass"
+        case .remoteTab: return "laptopcomputer"
         case .url, .tab: return "globe"
         }
     }
@@ -437,6 +439,14 @@ struct URLBarView: View {
     private func beginEditing(_ address: String) {
         searchManager.setTabs(browserManager.tabs, window: windowState)
         searchManager.setHistoryManager(browserManager.historyManager)
+        searchManager.setRemoteTabs { [weak browserManager] in
+            guard let devices = browserManager?.tabs.syncEngine?.otherDevices else { return [] }
+            return devices.flatMap { device in
+                device.tabs.map {
+                    SearchManager.RemoteTabMatch(url: $0.url, title: $0.title, deviceName: device.name)
+                }
+            }
+        }
         prefilledAddress = address
         addressText = address
         selectedSuggestion = nil
@@ -473,6 +483,7 @@ struct URLBarView: View {
         switch suggestion.type {
         case .history(let entry): url = entry.url
         case .tab(let match): url = match.url
+        case .remoteTab(let remote): url = remote.url
         case .url, .search:
             let template = browserManager.nookSettings?.resolvedSearchEngineTemplate ?? SearchProvider.google.queryTemplate
             url = URL(string: normalizeURL(suggestion.text, queryTemplate: template))
@@ -601,6 +612,7 @@ private struct AddressSuggestionFavicon: View {
         switch suggestion.type {
         case .history(let entry): return entry.url
         case .tab(let match): return match.url
+        case .remoteTab(let remote): return remote.url
         case .url: return URL(string: normalizeURL(suggestion.text, queryTemplate: SearchProvider.google.queryTemplate))
         case .search: return nil
         }

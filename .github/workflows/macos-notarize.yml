@@ -78,8 +78,8 @@ jobs:
         run: |
           set -e
           mkdir -p build
-          # CI entitlements omit push/autofill which require provisioning profiles.
-          # The re-sign step applies the same reduced entitlements before notarization.
+          # CI entitlements omit push, iCloud and autofill, which need a provisioning
+          # profile. The re-sign step adds push and iCloud when the profile secret is set.
           ENTITLEMENTS="$(pwd)/Nook/Nook-CI.entitlements"
           # Apple Silicon only; the app supports macOS 15.5 and later.
           xcodebuild -scheme Nook -configuration Release \
@@ -115,6 +115,8 @@ jobs:
           echo "MINIMUM_MACOS=$MINIMUM_MACOS" >> "$GITHUB_ENV"
 
       - name: Re-sign for notarization
+        env:
+          DEVELOPER_ID_PROVISION_B64: ${{ secrets.DEVELOPER_ID_PROVISION_B64 }}
         run: |
           # Notarization requires all binaries to be signed with our Developer ID,
           # a secure timestamp, and hardened runtime. Sparkle ships pre-signed with
@@ -148,15 +150,34 @@ jobs:
           # directory and double-signing would invalidate the signature.
           codesign --force --sign "$SIGNING_IDENTITY" --timestamp --options runtime "$SPARKLE"
 
-          # The Dock loads this plug-in to draw the chosen app icon while Nook is not running
+          # The Dock loads this plug-in to draw the chosen app icon while Nook is not running.
           codesign --force --sign "$SIGNING_IDENTITY" --timestamp --options runtime \
             "Nook.app/Contents/PlugIns/NookDockTile.plugin"
 
-          # Re-sign the main app with CI entitlements (omits aps-environment and
-          # autofill-credential-provider which require a provisioning profile)
+          # iCloud and push require an embedded Developer ID provisioning profile.
+          ENTITLEMENTS="$(pwd)/Nook/Nook-CI.entitlements"
+          if [ -n "$DEVELOPER_ID_PROVISION_B64" ]; then
+            signing_dir=$(mktemp -d)
+            trap 'rm -rf "$signing_dir"' EXIT
+            profile="Nook.app/Contents/embedded.provisionprofile"
+            printf '%s' "$DEVELOPER_ID_PROVISION_B64" | base64 --decode > "$profile"
+            security cms -D -i "$profile" -o "$signing_dir/profile.plist"
+            ENTITLEMENTS="$signing_dir/entitlements.plist"
+            cp Nook/Nook-CI-iCloud.entitlements "$ENTITLEMENTS"
+            # Copy only the identity keys: the full profile grants capabilities
+            # that the app should not necessarily request in its signature.
+            for key in com.apple.application-identifier com.apple.developer.team-identifier; do
+              value=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:$key" "$signing_dir/profile.plist")
+              test -n "$value"
+              /usr/libexec/PlistBuddy -c "Add :$key string $value" "$ENTITLEMENTS"
+            done
+          else
+            echo "::warning::DEVELOPER_ID_PROVISION_B64 is not set; this DMG ships without iCloud sync"
+          fi
+
           codesign --force --sign "$SIGNING_IDENTITY" --timestamp \
             --options runtime \
-            --entitlements "$(pwd)/Nook/Nook-CI.entitlements" \
+            --entitlements "$ENTITLEMENTS" \
             "Nook.app"
 
       - name: Verify signature before notarizing

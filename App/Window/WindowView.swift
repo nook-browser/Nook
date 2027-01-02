@@ -106,6 +106,18 @@ struct WindowView: View {
                     TabClosureToast()
                 }
 
+                // One-time iCloud sync offer
+                if browserManager.showSyncOfferToast {
+                    SyncOfferToast(
+                        onTurnOn: {
+                            browserManager.nookSettings?.syncEnabled = true
+                            browserManager.tabs.syncEngine?.start()
+                            browserManager.showSyncOfferToast = false
+                        },
+                        onDismiss: { browserManager.showSyncOfferToast = false }
+                    )
+                }
+
                 // Tidy Downloads rename, in the window it started from
                 if let tidied = browserManager.downloadManager.lastTidied,
                    windowRegistry.activeWindowId == windowState.id {
@@ -146,6 +158,7 @@ struct WindowView: View {
             .padding(10)
             // Animate toast insertions/removals
             .animation(.smooth(duration: 0.25), value: browserManager.showTabClosureToast)
+            .animation(.smooth(duration: 0.25), value: browserManager.showSyncOfferToast)
             .animation(.smooth(duration: 0.25), value: windowState.isShowingCopyURLToast)
             .animation(.smooth(duration: 0.25), value: browserManager.downloadManager.lastTidied?.id)
             .animation(.smooth(duration: 0.25), value: windowState.isShowingShortcutConflictToast)

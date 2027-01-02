@@ -8,7 +8,12 @@ extension TabTree {
 
     /// Restores the recorded values and returns the change that redoes this one.
     @discardableResult
-    public mutating func apply(_ change: Change) -> Change {
+    public mutating func apply(_ change: Change, tombstoneSyncedRemovals: Bool = false,
+                               now: Date = Date()) -> Change {
+        // Classify before applying any parent changes, including undo of a moved subtree.
+        let localRemovals = tombstoneSyncedRemovals ? Set(change.items.compactMap { id, row in
+            row == nil && item(id) != nil && scope(of: id) == .synced ? id : nil
+        }) : []
         var redo = Change()
         for (id, value) in change.spaces {
             redo.spaces[id] = .some(spaces[id])
@@ -16,7 +21,20 @@ extension TabTree {
         }
         for (id, value) in change.items {
             redo.items[id] = .some(items[id])
-            items[id] = value
+            if localRemovals.contains(id), var item = items[id] {
+                item.deletedAt = now
+                item.modifiedAt = now
+                items[id] = item
+            } else {
+                items[id] = value
+            }
+        }
+        if tombstoneSyncedRemovals {
+            // Resolve restored rows against the final ancestry, including restored folders.
+            for (id, value) in change.items where value != nil && scope(of: id) == .synced {
+                let replaced = redo.items[id] ?? nil
+                items[id]?.modifiedAt = max(now, replaced?.modifiedAt ?? now)
+            }
         }
         return redo
     }
@@ -48,6 +66,11 @@ extension TabTree {
     @discardableResult
     public mutating func move(_ id: UUID, to parent: Parent, after: UUID?, currentURL: URL? = nil, now: Date = Date()) throws -> Change {
         guard var moving = item(id) else { throw TreeError.missingItem }
+        // An orphan temporarily parked in Tabs may jump back to its original
+        // section. Don't let an explicit drop inherit that temporary placement.
+        if case .folder(let host) = parent, hasRepairPlacement(inAncestryOf: host) {
+            throw TreeError.missingParent
+        }
         // Trails live in the Tabs section only. Moving into pinned or favorites flattens every
         // trail in the moved subtree, parents first, so each child lands right after its parent.
         // A parent tab moved alone leaves its children in its place and validates as a plain tab;
@@ -60,6 +83,7 @@ extension TabTree {
         for trail in trails { promoteChildren(of: trail, change: &change, now: now) }
         moving.order = placeKey(in: parent, after: after, excluding: id, change: &change, now: now)
         moving.parent = parent
+        moving.repairPlacement = nil
         moving.modifiedAt = now
         record(&change, item: moving)
         if let currentURL, case .tab(_, let title) = moving.kind, scope(of: id) != before {
@@ -151,6 +175,7 @@ extension TabTree {
         for var restored in records {
             if restored.id == root.id {
                 restored.parent = parent
+                restored.repairPlacement = nil
                 restored.order = placeKey(in: parent, after: nil, excluding: root.id, change: &change, now: now)
             }
             restored.deletedAt = nil

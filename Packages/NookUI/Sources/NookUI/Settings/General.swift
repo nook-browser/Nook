@@ -9,6 +9,7 @@
 import SwiftUI
 import NookDesign
 import NookSettings
+import NookSync
 import NookWeb
 
 public struct SettingsGeneralTab: View {
@@ -16,6 +17,27 @@ public struct SettingsGeneralTab: View {
     @Environment(NookSettingsService.self) var nookSettings
     @State private var showingAddSite = false
     @State private var showingAddEngine = false
+    @State private var showingDeleteSyncData = false
+    @State private var deletionError: String?
+
+    private var syncStatusText: String {
+        // Without an engine there is nothing to enable: reduced-entitlement
+        // builds and read-only sessions never attach one, and the optional
+        // chaining in the controls below would silently do nothing.
+        guard let engine = tabs.syncEngine else {
+            return "Unavailable — this build or session has no iCloud sync"
+        }
+        if engine.deletingCloudData { return "Deleting iCloud data…" }
+        guard nookSettings.syncEnabled else { return "Off" }
+        switch engine.status {
+        case .off: return "Off"
+        case .noAccount: return "No iCloud account"
+        case .syncing: return "Syncing…"
+        case .synced: return "Synced"
+        case .quotaExceeded: return "iCloud storage is full"
+        case .error(let message): return message
+        }
+    }
 
     public init() {}
 
@@ -55,6 +77,58 @@ public struct SettingsGeneralTab: View {
                 Toggle("Nest tabs opened from links", isOn: $settings.nestTabsFromLinks)
             } footer: {
                 Text("A tab opened from a link sits under the page that opened it, and Back returns to that page.")
+            }
+
+            Section {
+                Toggle("Sync spaces and pinned tabs with iCloud", isOn: Binding(
+                    get: { nookSettings.syncEnabled },
+                    set: { enabled in
+                        nookSettings.syncEnabled = enabled
+                        if enabled {
+                            tabs.syncEngine?.start()
+                        } else {
+                            tabs.syncEngine?.stop(discardState: false)
+                        }
+                    }
+                ))
+                .disabled(tabs.syncEngine == nil || tabs.syncEngine?.deletingCloudData == true)
+                LabeledContent("Status") {
+                    Text(syncStatusText)
+                        .foregroundStyle(.secondary)
+                }
+                if let error = deletionError {
+                    LabeledContent("Error") {
+                        Text(error)
+                            .foregroundStyle(.red)
+                    }
+                }
+                Button(deletionError == nil ? "Delete iCloud Data…" : "Retry Deleting iCloud Data…", role: .destructive) {
+                    showingDeleteSyncData = true
+                }
+                .disabled(tabs.syncEngine == nil || tabs.syncEngine?.deletingCloudData == true)
+            } header: {
+                Text("iCloud Sync")
+            } footer: {
+                Text("Favorites, pinned tabs and spaces stay the same on every Mac signed into your iCloud account. Regular tabs stay open on the Mac where you opened them; their titles and URLs appear under Devices on your other Macs.")
+            }
+            .confirmationDialog(
+                "Delete all Nook data from iCloud?",
+                isPresented: $showingDeleteSyncData
+            ) {
+                Button("Delete iCloud Data", role: .destructive) {
+                    guard let engine = tabs.syncEngine else { return }
+                    nookSettings.syncEnabled = false
+                    Task {
+                        do {
+                            try await engine.deleteCloudData()
+                            deletionError = nil
+                        } catch {
+                            deletionError = error.localizedDescription
+                        }
+                    }
+                }
+            } message: {
+                Text("Sync turns off and every synced space and tab is removed from your iCloud account. Nothing on this Mac is deleted.")
             }
 
             Section {

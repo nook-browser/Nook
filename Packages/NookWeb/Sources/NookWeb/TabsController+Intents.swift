@@ -529,8 +529,8 @@ extension TabsController {
 
     /// Before items disappear (or a pinned tab's page ends), every window selecting one returns
     /// to the item it selected before, else the next item in display order, else the previous.
-    private func moveSelectionOff(_ ids: Set<UUID>) {
-        for window in allWindows {
+    func moveSelectionOff(_ ids: Set<UUID>, in windows: [BrowserWindowState]? = nil) {
+        for window in windows ?? allWindows {
             for space in window.recentItemsBySpace.keys {
                 window.recentItemsBySpace[space]?.removeAll { ids.contains($0) }
             }
@@ -544,7 +544,7 @@ extension TabsController {
                 continue
             }
             let order = displayOrder(in: window)
-            let index = order.firstIndex(of: selected) ?? 0
+            let index = order.firstIndex(of: selected)
             // Recent items stay eligible inside collapsed folders; ones moved to another space do not.
             let source = tree(owner(of: window))
             // Only open tabs qualify: every tab in the tabs section, and pinned tabs or favorites
@@ -558,8 +558,8 @@ extension TabsController {
                 return source.spaceID(of: id) == spaceID
             }
             let candidates = recent
-                + order[(index + 1)...].filter { !ids.contains($0) && isOpen($0) }
-                + order[..<index].reversed().filter { !ids.contains($0) && isOpen($0) }
+                + order.dropFirst(index.map { $0 + 1 } ?? 0).filter { !ids.contains($0) && isOpen($0) }
+                + order.prefix(index ?? 0).reversed().filter { !ids.contains($0) && isOpen($0) }
             for (space, item) in window.selectedItemBySpace where ids.contains(item) {
                 window.selectedItemBySpace[space] = nil
             }
@@ -777,10 +777,10 @@ extension TabsController {
     }
 
     /// Pages whose item now belongs to another space reload on that space's data store.
-    private func unloadPagesOnWrongDataStore(_ ids: [UUID]) {
+    func unloadPagesOnWrongDataStore(_ ids: [UUID]) {
         for id in ids {
-            guard let page = session(for: id), let view = page.webView, let profile = page.profile,
-                  view.configuration.websiteDataStore !== profile.dataStore else { continue }
+            guard let page = session(for: id), let view = page.webView,
+                  page.profile?.dataStore !== view.configuration.websiteDataStore else { continue }
             unload(id)
         }
     }
@@ -857,10 +857,21 @@ extension TabsController {
 
     /// Applies a change built elsewhere (the tab organizer's undo) to the main tree.
     public func apply(_ change: Change) {
+        applyTreeChange(change, tombstoneSyncedRemovals: true)
+    }
+
+    func applyTreeChange(_ change: Change, tombstoneSyncedRemovals: Bool,
+                         reconcile: ((Set<UUID>) -> Void)? = nil) {
         let before = Set(tree.items.keys.filter { tree.item($0) != nil })
-        moveSelectionOff(Set(change.items.compactMap { id, value in value == nil || value?.deletedAt != nil ? id : nil }))
-        perform(.main, "apply", undoable: false) { tree in tree.apply(change) }
-        for id in before where tree.item(id) == nil { endSession(id) }
+        if reconcile == nil {
+            moveSelectionOff(Set(change.items.compactMap { id, value in value == nil || value?.deletedAt != nil ? id : nil }))
+        }
+        perform(.main, "apply", undoable: false) { tree in
+            tree.apply(change, tombstoneSyncedRemovals: tombstoneSyncedRemovals)
+        }
+        let removed = before.filter { tree.item($0) == nil }
+        for id in removed { endSession(id) }
+        reconcile?(removed)
         // Items the change brought back must not also reopen from the history.
         let restored = Set(change.items.keys.filter { !before.contains($0) && tree.item($0) != nil })
         // A tab comes back with the guard it closed with; the entries that carry it go next.
