@@ -33,9 +33,12 @@ extension TabsController {
 
         inheritGuard(id, from: opener)
         if opener != nil { revealTrail(position.0) }
+        // A tab an agent's page opened is that agent's too.
+        let agent = actingAgent ?? opener.flatMap(agent(of:))
+        if let agent { agentTabs.claim(id, for: agent) }
 
         if placement != .background {
-            select(id, in: window)
+            asAgent(agent) { select(id, in: window) }
             return id
         }
 
@@ -224,7 +227,7 @@ extension TabsController {
             session.load(url)
         }
         // Select only after the session owns its view, so selection cannot create a second one.
-        select(id, in: window)
+        asAgent(agent(of: opener.itemID)) { select(id, in: window) }
         return id
     }
 
@@ -253,9 +256,12 @@ extension TabsController {
         }
         window.multiSelection.clear()
         // An agent tab never pulls a window into the Agent space; the person opens it to watch.
+        // Their own clicks there move the shared agent, never a session's.
         if isInAgentSpace(itemID) {
-            guard window.spaceID == agentSpaceID else { return selectForAgent(itemID) }
-            agentItemID = itemID
+            if let actingAgent { return selectForAgent(itemID, as: actingAgent) }
+            let owner = agentTabs.owner(of: itemID)
+            guard window.spaceID == agentSpaceID else { return selectForAgent(itemID, as: owner) }
+            if owner == AgentTabs.shared { agentTabs.pick(itemID, for: owner) }
         }
         // Choosing the tab under History shows it, though the selection does not change.
         window.closeHistoryPage()

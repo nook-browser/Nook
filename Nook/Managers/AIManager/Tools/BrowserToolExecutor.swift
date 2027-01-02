@@ -20,11 +20,14 @@ class BrowserToolExecutor {
     weak var windowState: BrowserWindowState?
     /// DevMCP's Agent space: tools act on its tabs instead of what the window shows.
     let agentSpace: UUID?
+    /// The DevMCP agent whose tabs those are; nil in the chat.
+    private let agent: String?
 
-    init(browserManager: BrowserManager? = nil, windowState: BrowserWindowState? = nil, agentSpace: UUID? = nil) {
+    init(browserManager: BrowserManager? = nil, windowState: BrowserWindowState? = nil, agentSpace: UUID? = nil, agent: String? = nil) {
         self.browserManager = browserManager
         self.windowState = windowState
         self.agentSpace = agentSpace
+        self.agent = agentSpace == nil ? nil : agent ?? AgentTabs.shared
     }
 
     // MARK: - Tool Definitions
@@ -110,21 +113,28 @@ class BrowserToolExecutor {
     }
 
     private func getWebView(browserManager: BrowserManager, windowState: BrowserWindowState) -> WKWebView? {
-        if agentSpace != nil { return (try? browserManager.agentWebView()) ?? nil }
+        if let agent { return (try? browserManager.agentWebView(for: agent)) ?? nil }
         guard let itemID = windowState.selectedItemID else { return nil }
         return browserManager.getWebView(for: itemID, in: windowState.id)
     }
 
     private func tabOrder(_ tabs: TabsController, _ windowState: BrowserWindowState) -> [UUID] {
-        agentSpace.map(tabs.displayOrder(inSpace:)) ?? tabs.displayOrder(in: windowState)
+        agent.map(tabs.agentOrder(for:)) ?? tabs.displayOrder(in: windowState)
+    }
+
+    /// The tab the tools act on.
+    private func currentItem(_ tabs: TabsController, _ windowState: BrowserWindowState) -> UUID? {
+        agent.map(tabs.agentItem(for:)) ?? windowState.selectedItemID
     }
 
     /// A new selected tab: in the Agent space when there is one, without showing it. Opened
     /// while the tools' tab is guarded, it is guarded too.
     @discardableResult
     private func openTab(_ url: URL, _ tabs: TabsController, _ windowState: BrowserWindowState) -> UUID? {
-        let from = agentSpace != nil ? tabs.agentItem : windowState.selectedItemID
-        let opened = tabs.open(url: url, in: windowState, placement: .newTab, parent: agentSpace.map { .tabs(spaceID: $0) })
+        let from = currentItem(tabs, windowState)
+        let opened = tabs.asAgent(agent) {
+            tabs.open(url: url, in: windowState, placement: .newTab, parent: agentSpace.map { .tabs(spaceID: $0) })
+        }
         if let opened, let from, tabs.session(for: from)?.guardsCommits == true { tabs.markGuarded(opened) }
         return opened
     }
@@ -158,9 +168,9 @@ class BrowserToolExecutor {
 
         let newTab = args["newTab"] as? Bool ?? false
         let tabs = browserManager.tabs
-        if agentSpace != nil {
-            if !newTab, let id = tabs.agentItem, let session = tabs.ensureSession(for: id) {
-                tabs.select(id, in: windowState)
+        if let agent {
+            if !newTab, let id = tabs.agentItem(for: agent), let session = tabs.ensureSession(for: id) {
+                tabs.asAgent(agent) { tabs.select(id, in: windowState) }
                 session.load(url)
             } else {
                 openTab(url, tabs, windowState)
@@ -500,13 +510,16 @@ class BrowserToolExecutor {
         }
 
         var tabList: [[String: Any]] = []
+        let current = currentItem(controller, windowState)
         for (index, itemID) in order.enumerated() {
-            tabList.append([
+            var entry: [String: Any] = [
                 "index": index,
                 "title": tabTitle(itemID, in: controller),
                 "url": (controller.session(for: itemID)?.url ?? controller.item(itemID)?.url)?.absoluteString ?? "",
-                "isActive": itemID == (agentSpace != nil ? controller.agentItem : windowState.selectedItemID)
-            ])
+                "isActive": itemID == current
+            ]
+            if let agent, controller.agent(of: itemID) != agent { entry["free"] = true }
+            tabList.append(entry)
         }
 
         let data = try? JSONSerialization.data(withJSONObject: tabList, options: .prettyPrinted)
@@ -527,7 +540,7 @@ class BrowserToolExecutor {
             return "Tab index \(index) out of range (0-\(order.count - 1))"
         }
 
-        controller.select(order[index], in: windowState)
+        controller.asAgent(agent) { controller.select(order[index], in: windowState) }
         return "Switched to tab: \(tabTitle(order[index], in: controller))"
     }
 

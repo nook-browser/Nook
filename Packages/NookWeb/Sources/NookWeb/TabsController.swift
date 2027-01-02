@@ -54,11 +54,16 @@ public final class TabsController {
     @ObservationIgnored var liveRefreshing: Set<UUID> = []
     /// Tabs Air Traffic Control opened from a page, and that page's tab: Back returns there.
     public var routedFrom: [UUID: UUID] = [:]
-    /// The tab DevMCP page tools act on, in the Agent space (see `TabsController+Agent.swift`).
-    public internal(set) var agentItemID: UUID?
+    /// The Agent space tabs each DevMCP agent works in (see `TabsController+Agent.swift`).
+    var agentTabs = AgentTabs()
+    /// The agent whose tool call is opening or choosing a tab right now; nil for the person.
+    @ObservationIgnored var actingAgent: String?
     /// DevMCP tool calls running now; the sidebar's agent row pulses while it is above zero.
-    public var agentCallsInFlight = 0
-    /// The agent's page changed or lost its window; the app keeps it rendering.
+    public private(set) var agentCallsInFlight = 0
+    @ObservationIgnored private var agentCalls: [String: Int] = [:]
+    /// Agents that have called a tool and not been released since.
+    @ObservationIgnored var workingAgents: Set<String> = []
+    /// An agent's page changed or lost its window; the app keeps it rendering.
     @ObservationIgnored public var onAgentPage: ((PageSession) -> Void)?
     /// The app's support folder, set at startup. Look It Up's pages live under it (`LookupStore`).
     @ObservationIgnored public var lookupSupport: URL?
@@ -452,6 +457,19 @@ public final class TabsController {
         owner(ofSpace: spaceID).map { tree($0).tabIDs(inSpace: spaceID) } ?? []
     }
 
+    public func agentCallStarted(_ agent: String) {
+        agentCallsInFlight += 1
+        workingAgents.insert(agent)
+        agentCalls[agent, default: 0] += 1
+    }
+
+    public func agentCallEnded(_ agent: String) {
+        agentCallsInFlight -= 1
+        agentCalls[agent] = agentCalls[agent].flatMap { $0 > 1 ? $0 - 1 : nil }
+    }
+
+    public func hasAgentCall(_ agent: String) -> Bool { agentCalls[agent] != nil }
+
     public func isVisibleInAnyWindow(_ itemID: UUID) -> Bool {
         allWindows.contains { window in
             window.selectedItemID == itemID
@@ -560,7 +578,9 @@ public final class TabsController {
         let active = windowRegistry.activeWindow
         if let active, active.privateTree == nil, canShow(session.itemID, in: active) { return active }
         if let selecting = regularWindows.first(where: { $0.selectedItemID == session.itemID }) { return selecting }
-        return active?.privateTree == nil ? active : regularWindows.first
+        // No window is active yet in an app launched in the background.
+        if let active, active.privateTree == nil { return active }
+        return regularWindows.first
     }
 
     func canShow(_ itemID: UUID, in window: BrowserWindowState) -> Bool {

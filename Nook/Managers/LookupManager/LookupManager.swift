@@ -269,7 +269,7 @@ final class LookupManager {
             try? await Task.sleep(for: .seconds(Self.bookingSettleSeconds))
             // Only on the page this opened, and only while the person is still looking at it.
             guard let window, tabs.session(for: tab) === page, page.webView != nil,
-                  page.isAgentPage ? tabs.agentItem == tab : tabs.selectedSession(in: window) === page,
+                  page.isAgentPage ? tabs.isAgentItem(tab) : tabs.selectedSession(in: window) === page,
                   PageSession.isSameSite(page.url.host, url.host), page.url.path == url.path else { return }
             let labels = await page.readControlLabels()
             if let index = CommitGuard.timeControl(in: labels, for: asked), await page.clickControl(at: index) { return }

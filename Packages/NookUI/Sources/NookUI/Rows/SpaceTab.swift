@@ -92,8 +92,8 @@ public struct SpaceTab: View {
                     .frame(width: NookDesign.Size.favicon, height: NookDesign.Size.favicon)
                     .clipShape(NookDesign.Radius.shape(NookDesign.Radius.xs))
                     .overlay(alignment: .bottomTrailing) {
-                        // The tab DevMCP page tools act on.
-                        if tabs.agentItemID == item.id {
+                        // A tab a DevMCP agent works in.
+                        if tabs.isAgentItem(item.id) {
                             Image(systemName: "sparkle")
                                 .font(NookDesign.Font.micro)
                                 .foregroundStyle(.primary)
